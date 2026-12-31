@@ -6,16 +6,13 @@ import { markdownToEpubZip, type NoteSource } from "../md";
 import { extractBlocks } from "../tts/extract";
 import type { BlockDom } from "../tts/types";
 
-/** Vault files by path: text for notes, bytes for images. A link resolves to itself, or to itself with ".md". */
+/** Vault files by path: text for notes, bytes for images. A link resolves to itself, or to itself with ".md".
+ *  md.ts never reads a picture (A16): the bytes only mark that the file is there. */
 type Files = Map<string, string | Uint8Array>;
 
 function fakeSource(files: Files): NoteSource {
 	return {
 		resolve: (link) => files.has(link) ? link : files.has(`${link}.md`) ? `${link}.md` : null,
-		readBinary: (path) => {
-			const f = files.get(path);
-			return f instanceof Uint8Array ? Promise.resolve(new Uint8Array(f).buffer) : Promise.reject(new Error(`no image ${path}`));
-		},
 		readText: (path) => {
 			const f = files.get(path);
 			return typeof f === "string" ? Promise.resolve(f) : Promise.reject(new Error(`no note ${path}`));
@@ -37,10 +34,6 @@ function tracked(source: NoteSource): { source: NoteSource; reads: string[] } {
 		reads,
 		source: {
 			resolve: (link) => source.resolve(link),
-			readBinary: (path) => {
-				reads.push(path);
-				return source.readBinary(path);
-			},
 			readText: (path) => {
 				reads.push(path);
 				return source.readText(path);
@@ -59,6 +52,8 @@ interface Converted {
 	container: string;
 	/** In spine order. */
 	chapters: Chapter[];
+	/** The vault path of each picture, by its href in the archive. */
+	paths: Map<string, string>;
 }
 
 async function convert(text: string, files: Files = new Map(), title = "T"): Promise<Converted> {
@@ -66,7 +61,7 @@ async function convert(text: string, files: Files = new Map(), title = "T"): Pro
 }
 
 async function convertWith(text: string, source: NoteSource, title = "T"): Promise<Converted> {
-	const zip = await markdownToEpubZip(text, title, source);
+	const { zip, pictures: paths } = await markdownToEpubZip(text, title, source);
 	const read = async (name: string): Promise<string> => {
 		const f = zip.file(name);
 		assert.ok(f, `${name} is in the zip`);
@@ -94,6 +89,7 @@ async function convertWith(text: string, source: NoteSource, title = "T"): Promi
 		nav: await read("nav.xhtml"),
 		container: await read("META-INF/container.xml"),
 		chapters,
+		paths,
 	};
 }
 
@@ -575,45 +571,68 @@ const GIF = new Uint8Array([71, 73, 70, 56, 57, 97, 2]);
 const pictures = (c: Converted): string[][] =>
 	c.chapters.flatMap((ch) => Array.from(ch.root.querySelectorAll("img"), (img) => [img.getAttribute("src") ?? "", img.getAttribute("alt") ?? ""]));
 
-test("MD-7 pictures: packed once each from the vault, remote ones and missing ones left out", async () => {
+test("MD-7 pictures: listed once each by vault path, never packed; remote ones and missing ones left out", async () => {
+	// A16 changed this test on purpose: pictures used to be read and packed, and one that could not be read was left out.
+	// Now none is read or packed, and every picture that exists is listed (broken.png too: drawing it is the webview's business).
 	const files: Files = new Map<string, string | Uint8Array>([["sub dir/p.png", PNG], ["Growth 50% plan.png", GIF], ["Raw%E9.png", PNG],
 		["Upper.PNG", PNG], ["broken.png", "not bytes"]]);
 	const { source, reads } = tracked(fakeSource(files));
 	const c = await convertWith(["![[sub dir/p.png|200]]", "![first](sub%20dir/p.png)", "![second|100x60](<sub dir/p.png>)",
-		"![[sub dir/p.png|A caption]]", "![](<Growth 50% plan.png>)", "![raw](Raw%E9.png)", "![[Upper.PNG]]"].join("\n\n"), source);
-	assert.deepEqual(c.entries.filter((e) => e.startsWith("images/")), ["images/img-0.png", "images/img-1.png", "images/img-2.png", "images/img-3.png"]);
+		"![[sub dir/p.png|A caption]]", "![](<Growth 50% plan.png>)", "![raw](Raw%E9.png)", "![[Upper.PNG]]", "![[broken.png]]"].join("\n\n"), source);
+	assert.ok(!c.entries.some((e) => e.startsWith("images/")), "no picture is in the zip");
 	assert.deepEqual(pictures(c), [["images/img-0.png", ""], ["images/img-0.png", "first"], ["images/img-0.png", "second"], ["images/img-0.png", "A caption"],
-		["images/img-1.png", ""], ["images/img-2.png", "raw"], ["images/img-3.png", ""]], "the size suffix is dropped, the alt kept");
-	assert.deepEqual(await c.bytes("images/img-0.png"), PNG);
-	assert.deepEqual(await c.bytes("images/img-1.png"), GIF, "a % in the name: the decode does not throw");
-	for (const [n, type] of [[0, "png"], [1, "png"], [2, "png"], [3, "png"]] as const) {
-		assert.ok(c.opf.includes(`<item id="img${n}" href="images/img-${n}.${type}" media-type="image/png"/>`), `manifest item ${n}`);
+		["images/img-1.png", ""], ["images/img-2.png", "raw"], ["images/img-3.png", ""], ["images/img-4.png", ""]], "the size suffix is dropped, the alt kept");
+	assert.deepEqual([...c.paths], [["images/img-0.png", "sub dir/p.png"], ["images/img-1.png", "Growth 50% plan.png"],
+		["images/img-2.png", "Raw%E9.png"], ["images/img-3.png", "Upper.PNG"], ["images/img-4.png", "broken.png"]],
+	"each picture once, in the order it first appears; a % in the name: the decode does not throw");
+	for (const n of [0, 1, 2, 3, 4]) {
+		assert.ok(c.opf.includes(`<item id="img${n}" href="images/img-${n}.png" media-type="image/png"/>`), `manifest item ${n}`);
 	}
-	assert.deepEqual(reads, ["sub dir/p.png", "Growth 50% plan.png", "Raw%E9.png", "Upper.PNG"], "each picture is read once");
+	assert.deepEqual(reads, [], "no picture is read");
 	assert.deepEqual(spoken(c), [], "pictures are not spoken");
 	// The book rule for a drop-cap picture: an alt of one or two letters opening a paragraph is read.
 	assert.deepEqual(spoken(await convert("![A](p.png)nd so on.", new Map([["p.png", PNG]]))), ["And so on."]);
+	const types = await convert("![[a.JPG]] ![[b.jpeg]] ![[c.gif]] ![[d.webp]] ![[e.svg]] ![[f.avif]] ![[g.bmp]]",
+		new Map(["a.JPG", "b.jpeg", "c.gif", "d.webp", "e.svg", "f.avif", "g.bmp"].map((n) => [n, PNG])));
+	assert.deepEqual(Array.from(types.opf.matchAll(/<item id="img\d+" href="([^"]+)" media-type="([^"]+)"\/>/g), (m) => `${m[1]} ${m[2]}`),
+		["images/img-0.jpg image/jpeg", "images/img-1.jpeg image/jpeg", "images/img-2.gif image/gif", "images/img-3.webp image/webp",
+			"images/img-4.svg image/svg+xml", "images/img-5.avif image/avif", "images/img-6.bmp image/bmp"], "the media type comes from the extension");
 
 	// Even a lookup that would find something for a web address never gets one.
 	const remote: Files = new Map<string, string | Uint8Array>([...files, ["https://r.org/x.png", PNG], ["//r.org/y.png", PNG],
 		["data:image/png;base64,AAAA", PNG], ["sub dir/p.md", "A note."]]);
 	const goneConverted = await convert(["Before.", "![x](https://r.org/x.png)", "![y](//r.org/y.png)", "![z](data:image/png;base64,AAAA)",
-		"![[missing.png]]", "![m](missing.png)", "![[broken.png]]", "![md](sub%20dir/p.md)", "After ![x](https://r.org/x.png) the text."].join("\n\n"), remote);
+		"![[missing.png]]", "![m](missing.png)", "![md](sub%20dir/p.md)", "After ![x](https://r.org/x.png) the text."].join("\n\n"), remote);
 	const gone = { c: goneConverted, root: goneConverted.chapters[0].root, html: goneConverted.chapters[0].html };
 	assert.equal(gone.root.querySelectorAll("img").length, 0);
 	assert.doesNotMatch(gone.html, /<p>\s*<\/p>/, "a paragraph left empty is removed");
 	assert.doesNotMatch(gone.html, /r\.org|data:/);
 	assert.deepEqual(spoken(gone.c), ["Before.", "After the text."]);
-	assert.ok(!gone.c.entries.some((e) => e.startsWith("images/")), "a picture that cannot be read is not packed");
-
-	const throwing: NoteSource = { ...fakeSource(files), readBinary: () => { throw new Error("gone"); } };
-	const still = await convertWith("Text.\n\n![[sub dir/p.png]]\n\nMore.", throwing);
-	assert.deepEqual(spoken(still), ["Text.", "More."], "a read that throws leaves the picture out and the note converts");
+	assert.equal(gone.c.paths.size, 0, "a picture that is not in the vault is not listed");
+	assert.doesNotMatch(gone.c.opf, /<item id="img/, "and has no manifest item");
 
 	const inline = await convert('See ![a "q" <b>](sub%20dir/p.png) here.', files);
 	assert.equal(inline.chapters[0].root.querySelector("p > img")?.getAttribute("alt"), 'a "q" <b>');
 	assert.match(inline.chapters[0].html, /alt="a &quot;q&quot; &lt;b&gt;"/);
 	assert.deepEqual(spoken(inline), ["See here."]);
+});
+
+test("A16 opening a note reads no picture (V10: 26 pictures)", async () => {
+	const names = Array.from({ length: 26 }, (_, i) => `Attachments/Photo ${i + 1}.jpg`);
+	const files: Files = new Map<string, string | Uint8Array>(names.map((n) => [n, PNG]));
+	files.set("Day.md", "Morning.\n\n![[Attachments/Photo 26.jpg]]");
+	const binary: string[] = [];
+	// A source that could still read bytes: the converter must never ask.
+	const withBytes = { ...tracked(fakeSource(files)).source, readBinary: (path: string) => { binary.push(path); return Promise.resolve(new ArrayBuffer(8)); } };
+	const source: NoteSource = withBytes;
+	const text = ["# Trip", "", ...names.map((n, i) => `Day ${i + 1} ![[${n}]]`), "", "![[Day]]"].join("\n");
+	const c = await convertWith(text, source);
+	assert.deepEqual(binary, [], "no picture is read");
+	assert.ok(!c.entries.some((e) => e.startsWith("images/")), "no picture is in the zip");
+	assert.equal(c.paths.size, 26);
+	assert.deepEqual([...c.paths.values()], names, "the picture inside the embedded note is the one already listed");
+	assert.equal(c.opf.match(/<item id="img\d+" href="images\/img-\d+\.jpg" media-type="image\/jpeg"\/>/g)?.length, 26);
+	assert.equal(c.chapters.flatMap((ch) => Array.from(ch.root.querySelectorAll("img"))).length, 27, "each picture is shown, the embedded one too");
 });
 
 test("MD-8 embedded notes are shown and read in place, one level deep; other files show their name", async () => {
@@ -638,7 +657,8 @@ test("MD-8 embedded notes are shown and read in place, one level deep; other fil
 	assert.equal(whole.root.querySelector('blockquote.md-embed span.tmr-unspoken > a[href="https://a.org/1"]')?.textContent, "View Highlight",
 		"a reference link inside the embed is shown, linked and not spoken");
 	assert.deepEqual(pictures(whole.c), [["images/img-0.png", ""]], "a picture inside the embed is shown");
-	assert.deepEqual(whole.reads, ["Other.md", "pic.png"], "the inner note embed shows its name and is never read");
+	assert.deepEqual([...whole.c.paths], [["images/img-0.png", "pic.png"]], "by the same route as the note's own pictures (A16)");
+	assert.deepEqual(whole.reads, ["Other.md"], "the inner note embed shows its name and is never read; the picture is not read");
 	assert.deepEqual(labels(toc(whole.c.nav)), ["T"], "headings inside an embed are not in the Contents");
 
 	assert.equal(embeds((await run("![[Other|An alias]]")).root)[0].querySelector("p > strong")?.textContent, "An alias");
@@ -819,7 +839,6 @@ function fixtureSource(): NoteSource {
 	};
 	return {
 		resolve,
-		readBinary: (path) => Promise.resolve(new Uint8Array(readFileSync(new URL(path, FIXTURES))).buffer),
 		readText: (path) => Promise.resolve(readFileSync(new URL(path, FIXTURES), "utf8")),
 	};
 }
@@ -839,9 +858,10 @@ test("MD-22 the fixtures end to end: nothing of the syntax is spoken, and every 
 	for (const bad of ["[[", "[!", "%%", "$$", "^abc123", "SCRIPT RAN", "Click to create", "Missing", "http"]) {
 		assert.ok(!words(syntax).includes(bad), bad);
 	}
-	assert.deepEqual(syntax.entries.filter((e) => e.startsWith("images/")), ["images/img-0.png", "images/img-1.png"], "two pictures, each packed once");
+	// A16: two pictures, each listed once, none packed.
+	assert.ok(!syntax.entries.some((e) => e.startsWith("images/")), "no picture is in the zip");
 	assert.deepEqual(pictures(syntax).map(([src]) => src), ["images/img-0.png", "images/img-0.png", "images/img-1.png", "images/img-1.png"]);
-	assert.deepEqual(await syntax.bytes("images/img-0.png"), new Uint8Array(readFileSync(new URL("Obsidian syntax-assets/diagram.png", FIXTURES))));
+	assert.deepEqual([...syntax.paths], [["images/img-0.png", "Obsidian syntax-assets/diagram.png"], ["images/img-1.png", "Obsidian syntax-assets/photo.png"]]);
 	const shown = Array.from(syntax.chapters[0].root.querySelectorAll("blockquote.md-embed"), (b) => b.firstElementChild?.textContent);
 	assert.deepEqual(shown, ["Plain note", "Second section"], "the whole note under its name, and the section");
 	assert.ok(words(syntax).includes("By June the plot is loud with bees."));

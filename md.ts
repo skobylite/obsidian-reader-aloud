@@ -4,12 +4,19 @@ import type { Env, MarkdownIt, StateBlock, StateCore, StateInline, Token } from 
 import footnote from "markdown-it-footnote";
 import mark from "markdown-it-mark";
 
-/** What the converter reads from the vault. main.ts passes Obsidian calls; tests pass fakes. */
+/** What the converter reads from the vault. main.ts passes Obsidian calls; tests pass fakes.
+ *  It reads embedded notes only: a picture is never read (A16). */
 export interface NoteSource {
 	/** Vault path of a link target seen from the note, or null when it does not resolve. */
 	resolve(link: string): string | null;
-	readBinary(path: string): Promise<ArrayBuffer>;
 	readText(path: string): Promise<string>;
+}
+
+/** A note as an EPUB archive. The archive lists each picture but holds none of them. */
+export interface NoteEpub {
+	zip: JSZip;
+	/** The vault path of each picture, by its href in the archive (`images/img-N.ext`). */
+	pictures: Map<string, string>;
 }
 
 const UNSPOKEN = "tmr-unspoken";
@@ -89,11 +96,10 @@ interface RenderContext {
 	refDocs: Map<string, string>;
 }
 
-/** A picture packed into the archive. */
+/** A picture listed in the archive's manifest; its bytes stay in the vault. */
 interface Asset {
 	href: string;
 	mediaType: string;
-	bytes: Uint8Array;
 }
 
 interface WikiRef {
@@ -134,21 +140,22 @@ interface HtmlState {
 
 /** Translates a Markdown note into an in-memory EPUB archive, so the reader's EPUB
  *  path parses, renders, sanitises and anchors it unchanged. Reads, never writes. */
-export async function markdownToEpubZip(text: string, title: string, source: NoteSource): Promise<JSZip> {
+export async function markdownToEpubZip(text: string, title: string, source: NoteSource): Promise<NoteEpub> {
 	const ctx: RenderContext = { defDocs: new Map(), refDocs: new Map() };
 	const md = createParser(ctx);
 	const env: Env = {};
 	const src = preprocess(text);
 	const tokens = md.parse(src, env);
-	// The only reads: embedded notes first, then the pictures of the note and of what was inlined.
+	// The only reads: embedded notes. Then the pictures of the note and of what was inlined are listed.
 	await embedNotes(md, tokens, source);
-	const assets = await loadImages(tokens, source);
+	const assets = listImages(tokens, source);
 	placeMedia(tokens, source, assets);
 	numberHeadings(tokens);
 	const docs = splitDocuments(tokens, src);
 	placeFootnotes(docs, ctx);
 	const chapters = docs.map((d) => ({ href: d.href, html: renderDoc(md, d, title, env) }));
-	return packZip(title, chapters, Array.from(assets.values()), contents(docs, title));
+	const zip = packZip(title, chapters, Array.from(assets.values()), contents(docs, title));
+	return { zip, pictures: new Map(Array.from(assets, ([path, a]) => [a.href, path])) };
 }
 
 /** Byte order mark, Windows and old Mac line ends, then the properties block. */
@@ -1214,26 +1221,21 @@ function blockPart(tokens: Token[], id: string): Token[] | null {
 	return [start, ...block, newToken(list.type.replace("_open", "_close"), list.tag, -1, list.level)];
 }
 
-/** Each picture once, in the order it first appears; one that cannot be read is left out. */
-async function loadImages(tokens: Token[], source: NoteSource): Promise<Map<string, Asset>> {
-	const paths = new Set<string>();
+/** Each picture in the vault once, by its vault path, in the order it first appears. None is read. */
+function listImages(tokens: Token[], source: NoteSource): Map<string, Asset> {
+	const assets = new Map<string, Asset>();
 	for (const t of tokens) {
 		for (const k of t.children ?? []) {
 			const path = isMedia(k) ? mediaTarget(k, source) : null;
-			if (path && IMAGE_TYPES.has(extension(path))) paths.add(path);
+			const ext = path ? extension(path) : "";
+			const mediaType = IMAGE_TYPES.get(ext);
+			if (path && mediaType && !assets.has(path)) assets.set(path, { href: `images/img-${assets.size}.${ext}`, mediaType });
 		}
 	}
-	const reads = await Promise.all(Array.from(paths, (path) => attempt(() => source.readBinary(path))));
-	const assets = new Map<string, Asset>();
-	Array.from(paths).forEach((path, i) => {
-		const bytes = reads[i];
-		const ext = extension(path);
-		if (bytes) assets.set(path, { href: `images/img-${assets.size}.${ext}`, mediaType: IMAGE_TYPES.get(ext) ?? "", bytes: new Uint8Array(bytes) });
-	});
 	return assets;
 }
 
-/** Pictures point into the archive; other embeds show their name, or nothing when missing.
+/** Pictures point at their manifest href; other embeds show their name, or nothing when missing.
  *  A paragraph left empty (a remote or missing picture) is removed. */
 function placeMedia(tokens: Token[], source: NoteSource, assets: Map<string, Asset>): void {
 	tokens.forEach((t, i) => {
@@ -1318,7 +1320,6 @@ function packZip(title: string, chapters: { href: string; html: string }[], asse
 		'<?xml version="1.0" encoding="UTF-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
 		+ '<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>');
 	for (const c of chapters) zip.file(c.href, c.html);
-	for (const a of assets) zip.file(a.href, a.bytes);
 	zip.file("nav.xhtml", renderNav(title, toc));
 	zip.file("content.opf", renderOpf(title, chapters.map((c) => c.href), assets));
 	return zip;
@@ -1335,7 +1336,7 @@ function renderNav(title: string, toc: TocEntry[]): string {
 function renderOpf(title: string, hrefs: string[], assets: Asset[]): string {
 	const items = ['<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'];
 	hrefs.forEach((href, i) => items.push(`<item id="doc${i}" href="${escapeXml(href)}" media-type="application/xhtml+xml"/>`));
-	// The href is the zip path, so the reader finds the picture by it.
+	// The reader finds the picture by its href; the note path draws it from the vault (epub.ts showNotePictures).
 	assets.forEach((a, i) => items.push(`<item id="img${i}" href="${escapeXml(a.href)}" media-type="${a.mediaType}"/>`));
 	const spine = hrefs.map((_, i) => `<itemref idref="doc${i}"/>`).join("");
 	return '<?xml version="1.0" encoding="UTF-8"?>'

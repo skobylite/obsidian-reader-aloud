@@ -261,7 +261,7 @@ function asyncMethod(signature: string, params: string[]): (...args: unknown[]) 
 test("MD-H2: a note loads through markdownToEpubZip and parseEpubZip, with its stamp taken first and cleared after a failed parse", async () => {
 	const load = asyncMethod("\tprivate async loadFile(", [
 		"file", "initialPos", "READER_EXTENSIONS", "parseBook", "parseEpubZip", "markdownToEpubZip", "noteSource", "stampOf",
-		"verticalPagesOn", "VERTICAL", "PAGED",
+		"verticalPagesOn", "VERTICAL", "PAGED", "showNotePictures", "vaultAddress",
 	]);
 	const calls: string[] = [];
 	const make = (extension: string, parseOk: boolean) => {
@@ -296,20 +296,29 @@ test("MD-H2: a note loads through markdownToEpubZip and parseEpubZip, with its s
 		await load.call(view, file, undefined, ["epub", "fb2", "fbz"],
 			() => { calls.push("parseBook"); return "book"; },
 			(zip: unknown) => { calls.push(`parseEpubZip ${String(zip)}`); if (!parseOk) throw new Error("bad"); return "note book"; },
-			(text: string, title: string, source: unknown) => { calls.push(`convert ${text} ${title} ${String(source)}`); return Promise.resolve("zip"); },
+			(text: string, title: string, source: unknown) => {
+				calls.push(`convert ${text} ${title} ${String(source)}`);
+				return Promise.resolve({ zip: "zip", pictures: "pictures" });
+			},
 			(app: unknown, f: unknown) => { calls.push(`noteSource ${app === view.app} ${f === file}`); return "source"; },
 			(f: { stat: { mtime: number; size: number } }) => `${f.stat.mtime}:${f.stat.size}`,
-			() => false, "vertical", "paged");
+			() => false, "vertical", "paged",
+			(book: string, pictures: string, address: (path: string) => string | null) => {
+				calls.push(`showNotePictures ${book} ${pictures} ${String(address("Notes/p.png"))}`);
+				return `${book} with pictures`;
+			},
+			(app: unknown, path: string) => { calls.push(`vaultAddress ${app === view.app} ${path}`); return `app://x/${path}`; });
 		return view;
 	};
 
 	const ok = await run("md", true);
-	assert.equal(ok.book, "note book");
+	assert.equal(ok.book, "note book with pictures");
 	assert.equal(ok.noteStamp, "5:10");
 	assert.deepEqual(calls, [
 		"renderShell", "toggleClass tmr-note true", "adoptCapitals", "stamp before load 5:10",
 		"cachedRead true", "noteSource true true", "convert # Text My note source", "parseEpubZip zip",
-	]);
+		"vaultAddress true Notes/p.png", "showNotePictures note book pictures app://x/Notes/p.png",
+	], "A16: the note's pictures are drawn from the vault by address");
 
 	const failed = await run("md", false);
 	assert.equal(failed.book, "old", "a failed parse leaves the old book");
@@ -321,6 +330,7 @@ test("MD-H2: a note loads through markdownToEpubZip and parseEpubZip, with its s
 	assert.ok(calls.includes("toggleClass tmr-note false"));
 	assert.ok(calls.includes("parseBook") && calls.includes("readBinary"));
 	assert.ok(!calls.some((c) => c.startsWith("convert") || c.startsWith("cachedRead")), "a book never goes through md.ts");
+	assert.ok(!calls.some((c) => c.startsWith("showNotePictures") || c.startsWith("vaultAddress")), "a book never gets the picture hook");
 
 	const error = body("\tprivate async loadEpub(");
 	assert.match(error, /this\.showError\(`\$\{this\.isNote \? "Couldn't open this note" : "Failed to open epub"\}: \$\{\(err as Error\)\.message\}`\);/);
@@ -332,7 +342,7 @@ test("MD-H2: a note's links resolve from its own path with the #subpath dropped,
 	const src = main.slice(main.indexOf("{", at) + 1, main.indexOf("\n}\n", at))
 		.replace("const read = <T>(path: string, how: (file: TFile) => Promise<T>): Promise<T> =>", "const read = (path, how) =>");
 	const make = compileFunction(src, ["app", "note", "getLinkpath"]) as (app: unknown, note: unknown, getLinkpath: (l: string) => string) => {
-		resolve(link: string): string | null; readBinary(path: string): Promise<ArrayBuffer>; readText(path: string): Promise<string>;
+		resolve(link: string): string | null; readText(path: string): Promise<string>;
 	};
 	const lookups: string[] = [];
 	const files = new Map([["Notes/pic.png", { path: "Notes/pic.png" }], ["Notes/Other.md", { path: "Notes/Other.md" }]]);
@@ -345,7 +355,7 @@ test("MD-H2: a note's links resolve from its own path with the #subpath dropped,
 		},
 		vault: {
 			getFileByPath: (p: string) => files.get(p) ?? null,
-			readBinary: (f: unknown) => Promise.resolve(f === files.get("Notes/pic.png") ? new ArrayBuffer(3) : new ArrayBuffer(0)),
+			readBinary: () => { throw new Error("A16: a note never reads a picture"); },
 			cachedRead: (f: unknown) => Promise.resolve(f === files.get("Notes/Other.md") ? "other text" : ""),
 		},
 	};
@@ -355,10 +365,25 @@ test("MD-H2: a note's links resolve from its own path with the #subpath dropped,
 	assert.equal(source.resolve("Missing"), null);
 	assert.equal(source.resolve("#Part"), null, "a link to the note's own heading is not a file to read");
 	assert.deepEqual(lookups, ["Other from Notes/Note.md", "Missing from Notes/Note.md"]);
-	assert.equal((await source.readBinary("Notes/pic.png")).byteLength, 3);
+	assert.deepEqual(Object.keys(source).sort(), ["readText", "resolve"], "A16: the source has no picture read");
 	assert.equal(await source.readText("Notes/Other.md"), "other text");
-	await assert.rejects(source.readBinary("Notes/gone.png"));
 	await assert.rejects(source.readText("Notes/gone.md"));
+});
+
+test("A16: a picture's vault address is the vault's resource path of the file, or null when it is gone", () => {
+	const at = main.indexOf("function vaultAddress(app: App, path: string): string | null {");
+	assert.ok(at >= 0);
+	const address = compileFunction(main.slice(main.indexOf("{", at) + 1, main.indexOf("\n}\n", at)), ["app", "path"]) as (app: unknown, path: string) => string | null;
+	const pic = { path: "Notes/pic.png" };
+	const app = {
+		vault: {
+			getFileByPath: (p: string) => p === pic.path ? pic : null,
+			getResourcePath: (f: unknown) => f === pic ? "app://local/vault/Notes/pic.png?7" : "wrong",
+			readBinary: () => { throw new Error("never read"); },
+		},
+	};
+	assert.equal(address(app, "Notes/pic.png"), "app://local/vault/Notes/pic.png?7");
+	assert.equal(address(app, "Notes/gone.png"), null);
 });
 
 test("MD-H3: a note has no annotation note, so nothing finds or creates one for it", () => {

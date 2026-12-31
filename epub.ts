@@ -47,6 +47,9 @@ export interface EpubBook {
 	cssCache: Record<string, string>;  // manifest-relative href → css text
 	citations: Record<number, EpubCitation>;  // citation number → text + navigable target
 	zip: JSZip;  // the book's backing archive — every raw read goes through it
+	/** reader-aloud: set only for a note (showNotePictures). Asked first by `imageUrl`: the
+	 *  vault address of a picture, or null. Books never set it, so their pictures come from the zip. */
+	imageSource?: (href: string) => string | null;
 }
 
 export interface ResolvedEpubHref {
@@ -73,6 +76,11 @@ const imageRootsInFlight = new WeakMap<EpubBook, Set<ParentNode>>();
 
 export function imageUrl(book: EpubBook, href: string): Promise<string | null> {
 	let url = book.imageUrls.get(href);
+	// reader-aloud: a note's picture is drawn from the vault by address; nothing is read.
+	if (!url && book.imageSource) {
+		url = Promise.resolve(book.imageSource(href));
+		book.imageUrls.set(href, url);
+	}
 	if (!url) {
 		const mediaType = book.images[href];
 		const file = mediaType ? book.zip.file(book.opfDir + href) : null;
@@ -97,6 +105,20 @@ export async function attachImages(book: EpubBook, root: ParentNode): Promise<vo
 	} finally {
 		inFlight.delete(root);
 	}
+}
+
+/** reader-aloud: a note's archive lists its pictures but holds none, so they are indexed from the
+ *  manifest here, and each is drawn from the vault address `address` gives for its path at draw
+ *  time (null when the file is gone). Revoking such an address does nothing: it is not a blob URL. */
+export function showNotePictures(book: EpubBook, pictures: Map<string, string>, address: (path: string) => string | null): EpubBook {
+	for (const item of Object.values(book.manifest)) {
+		if (pictures.has(item.href)) book.images[item.href] = item.mediaType;
+	}
+	book.imageSource = (href) => {
+		const path = pictures.get(href);
+		return path === undefined ? null : address(path);
+	};
+	return book;
 }
 
 /** Revokes every image URL not referenced under `keep` or a render still in flight. */

@@ -40,6 +40,7 @@ import {
 	READER_EXTENSIONS,
 	renderSpineRange,
 	renderSpineInert, // reader-aloud
+	showNotePictures, // reader-aloud
 	expandSelfClosingTags,
 	revokeImageUrls,
 	releaseImages,
@@ -849,7 +850,8 @@ interface CapacitorGlobal {
 	registerPlugin?: (name: string) => CapacitorStatusBar;
 }
 
-/** What md.ts reads from the vault for one note. Links resolve from the note's own folder. */
+/** What md.ts reads from the vault for one note: embedded notes, never a picture (A16).
+ *  Links resolve from the note's own folder. */
 function noteSource(app: App, note: TFile): NoteSource {
 	const read = <T>(path: string, how: (file: TFile) => Promise<T>): Promise<T> => {
 		const file = app.vault.getFileByPath(path);
@@ -861,9 +863,15 @@ function noteSource(app: App, note: TFile): NoteSource {
 			const path = getLinkpath(link);
 			return path ? app.metadataCache.getFirstLinkpathDest(path, note.path)?.path ?? null : null;
 		},
-		readBinary: (path) => read(path, (file) => app.vault.readBinary(file)),
 		readText: (path) => read(path, (file) => app.vault.cachedRead(file)),
 	};
+}
+
+/** reader-aloud: the address the webview draws a note's picture from, so no picture passes
+ *  through JavaScript; null when the file is gone. */
+function vaultAddress(app: App, path: string): string | null {
+	const file = app.vault.getFileByPath(path);
+	return file ? app.vault.getResourcePath(file) : null;
 }
 
 /** Changes when the note's file changes. */
@@ -3026,8 +3034,10 @@ export class ReaderView extends ItemView {
 			const before = this.book;
 			// Taken first, so a second open during this load does not load it again.
 			this.noteStamp = stampOf(file);
-			await this.loadEpub(async () => parseEpubZip(await markdownToEpubZip(
-				await this.app.vault.cachedRead(file), file.basename, noteSource(this.app, file))), initialPos);
+			await this.loadEpub(async () => {
+				const note = await markdownToEpubZip(await this.app.vault.cachedRead(file), file.basename, noteSource(this.app, file));
+				return showNotePictures(await parseEpubZip(note.zip), note.pictures, (path) => vaultAddress(this.app, path));
+			}, initialPos);
 			// A failed parse leaves the old book in place.
 			if (this.book === before) this.noteStamp = "";
 		} else {
