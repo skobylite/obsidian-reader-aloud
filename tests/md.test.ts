@@ -1373,3 +1373,18 @@ test("R-CONV-06 an escaped character is that character: no tag, task, callout, b
 	assert.equal(real.root.querySelector("blockquote")?.className, "md-callout");
 	assert.doesNotMatch(real.html, /\^id1/);
 });
+
+test("R-CONV-07 a block that is only a short label and an address is not spoken, also inside bold, italic or a callout title", async () => {
+	const bold = await page("**Source: https://example.org/a**");
+	assert.deepEqual(spoken(bold.c), []);
+	assert.equal(bold.root.querySelector('a[href="https://example.org/a"]')?.textContent, "example.org", "still shown");
+	assert.deepEqual(spoken(await convert("> [!info] Source: https://example.org/x\n> body")), ["body"]);
+	assert.deepEqual(spoken(await convert("*URL: https://a.org*")), []);
+	for (const [text, said] of [
+		["**Source: https://a.org** and more", "Source: a.org and more"],
+		["**One two three four: https://a.org**", "One two three four: a.org"],
+		["**Source: https://a.org https://b.org**", "Source: a.org b.org"],
+		["Source: [paper](https://a.org)", "Source: paper"],
+	]) assert.deepEqual(spoken(await convert(text)), [said], text);
+	assert.deepEqual(spoken(await convert("> [!info] Source:\n> body")), ["Source:", "body"], "a label with nothing after it");
+});

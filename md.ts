@@ -926,7 +926,7 @@ function labelAndAddress(state: StateCore, kids: Token[]): void {
 	for (let k = 0; k < kids.length; k++) {
 		const t = kids[k];
 		if (t.type === "link_open") {
-			if (t.meta?.address !== true || addresses++ || kids.slice(closeOf(kids, k) + 1).some((c) => !isBlank(c))) return;
+			if (t.meta?.address !== true || addresses++ || kids.slice(closeOf(kids, k) + 1).some((c) => !isBlank(c) && !FORMATTING.has(c.type))) return;
 			k = closeOf(kids, k);
 		} else if (t.type === "text" || t.type === "md_escaped") {
 			label += t.content;
