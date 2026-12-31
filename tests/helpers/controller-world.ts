@@ -5,6 +5,7 @@
 import type { App, Component } from "obsidian";
 import type { ControllerDeps, SetupProblem } from "../../tts/controller";
 import type { MediaInfo } from "../../tts/media";
+import { clock } from "./controller-env";
 import {
 	DEFAULT_DEVICE, DEFAULT_READ_ALOUD,
 	type BlockDom, type ChunkPolicy, type DeviceSettings, type DeviceStore, type EngineAvailability, type EngineCaps,
@@ -121,6 +122,8 @@ export class FakeHost implements ReadAloudHost {
 	bookLanguage(): string | null { return "en"; }
 	spineCount(): number { return this.spines.length; }
 	isNavSpine(spine: number): boolean { return this.navSpines.has(spine); }
+	isNonLinearSpine?: (spine: number) => boolean;
+	recordVoicePosition?: (path: string, spine: number, range: Range) => void;
 	topLevelSection(spine: number): number { return this.sectionOf(spine); }
 	chapterLabel(spine: number): string { return `Chapter ${spine + 1}`; }
 
@@ -322,11 +325,16 @@ export class FakeUi {
 	actions: PlayerActions | null = null;
 	states: PlayerState[] = [];
 	mounts = 0;
-	make = (actions: PlayerActions): { mount(root: HTMLElement, shell: Component): void; update(state: PlayerState): void } => {
+	/** What pillRect() returns. */
+	pill: DOMRect | null = null;
+	make = (actions: PlayerActions): {
+		mount(root: HTMLElement, shell: Component): void; update(state: PlayerState): void; pillRect(): DOMRect | null;
+	} => {
 		this.actions = actions;
 		return {
 			mount: () => { this.mounts++; },
 			update: (state) => { this.states.push(state); },
+			pillRect: () => this.pill,
 		};
 	};
 	get state(): PlayerState | null { return this.states[this.states.length - 1] ?? null; }
@@ -398,6 +406,8 @@ export function makeRig(opts: {
 		voicePicker: (_env, lang, onChanged) => { pickers.push({ lang, onChanged }); },
 		wakeLock: () => wake.ok,
 		stopSample: () => { sampleStops.count++; },
+		// The manual clock: listening time counts elapsed time, not ticks.
+		now: () => clock.now,
 	};
 	return { host, engine, device, painter, ui, notes, engineRef, deps, setups, media, pickers, wake, sampleStops };
 }

@@ -2,7 +2,7 @@
 // No obsidian import: the window comes in by injection, and only its own constructors are used.
 
 import type { ClipSink, PlatformInfo, SinkClip, SinkEvents } from "./types";
-import { parseWav, silentWav } from "./wav";
+import { mp3Duration, parseWav, silentWav } from "./wav";
 
 type Win = Window & { Audio: typeof Audio; URL: typeof URL; Blob: typeof Blob; MediaSource?: MediaSourceClass };
 
@@ -16,12 +16,21 @@ interface ManagedSource extends MediaSource {
 	readonly streaming?: boolean;
 }
 
+/** A clip whose bytes do not decode: a content problem, not a stream failure (HttpEngine tells them apart). */
+function decodeError(): Error {
+	const e = new Error("The audio could not be decoded.");
+	e.name = "DecodeError";
+	return e;
+}
+
 const TICK_MS = 50;
 const SOURCE_OPEN_MS = 4000;
 const STUCK_MS = 3000;
 const EVICTED_MS = 1000;
 const RESET_GAP = 2;
 const LAST_END_SLACK = 0.3;
+/** After endOfStream() the tail plays and the element ends; past this, the last clip counts as over anyway. */
+const EOS_WAIT_MS = 1000;
 const HOLD_AHEAD = 10;
 const WAIT_REPORT_MS = 150;
 
@@ -45,85 +54,6 @@ export function streamSupported(win: Window): boolean {
 	} catch {
 		return false;
 	}
-}
-
-/* ── MP3 frames ──────────────────────────────────────────────────────────── */
-
-const BITRATES: Record<string, number[]> = {
-	"1-1": [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
-	"1-2": [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
-	"1-3": [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
-	"2-1": [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
-	"2-2": [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
-	"2-3": [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
-};
-
-interface Mp3Frame {
-	length: number;
-	samples: number;
-	rate: number;
-}
-
-function mp3Frame(b: Uint8Array, off: number): Mp3Frame | null {
-	if (off + 4 > b.length || b[off] !== 0xff || (b[off + 1] & 0xe0) !== 0xe0) return null;
-	const version = (b[off + 1] >> 3) & 3; // 0: 2.5, 2: 2, 3: 1
-	const layerBits = (b[off + 1] >> 1) & 3; // 1: III, 2: II, 3: I
-	const brIndex = b[off + 2] >> 4;
-	const srIndex = (b[off + 2] >> 2) & 3;
-	if (version === 1 || layerBits === 0 || brIndex === 0 || brIndex === 15 || srIndex === 3) return null;
-	const layer = 4 - layerBits;
-	const v1 = version === 3;
-	const kbps = BITRATES[`${v1 ? 1 : 2}-${layer}`][brIndex];
-	const rate = [44100, 48000, 32000][srIndex] / (v1 ? 1 : version === 2 ? 2 : 4);
-	const pad = (b[off + 2] >> 1) & 1;
-	const samples = layer === 1 ? 384 : layer === 3 && !v1 ? 576 : 1152;
-	const length = layer === 1 ? (Math.floor((12 * kbps * 1000) / rate) + pad) * 4 : Math.floor(((samples / 8) * kbps * 1000) / rate) + pad;
-	return length > 4 ? { length, samples, rate } : null;
-}
-
-function hasTag(b: Uint8Array, from: number, to: number): boolean {
-	for (let i = from; i + 4 <= to; i++) {
-		const t = String.fromCharCode(b[i], b[i + 1], b[i + 2], b[i + 3]);
-		if (t === "Xing" || t === "Info" || t === "VBRI") return true;
-	}
-	return false;
-}
-
-/** Seconds of MPEG audio in the bytes, or null when they are not MP3. Walks the frames, so no element is needed. */
-function mp3Duration(bytes: ArrayBuffer): number | null {
-	const b = new Uint8Array(bytes);
-	let start = 0;
-	while (start + 10 <= b.length && b[start] === 0x49 && b[start + 1] === 0x44 && b[start + 2] === 0x33) {
-		const size = ((b[start + 6] & 0x7f) << 21) | ((b[start + 7] & 0x7f) << 14) | ((b[start + 8] & 0x7f) << 7) | (b[start + 9] & 0x7f);
-		start += 10 + size + (b[start + 5] & 0x10 ? 10 : 0);
-	}
-	// The first frame must chain to a second one (or end the data), so random bytes are not taken for audio.
-	let first = -1;
-	const scanTo = Math.min(b.length, start + 8192);
-	for (let i = start; i < scanTo; i++) {
-		const f = mp3Frame(b, i);
-		if (!f) continue;
-		const next = i + f.length;
-		if (next === b.length || mp3Frame(b, next)) {
-			first = i;
-			break;
-		}
-	}
-	if (first < 0) return null;
-	let off = first;
-	let seconds = 0;
-	let frames = 0;
-	while (off < b.length) {
-		const f = mp3Frame(b, off);
-		if (!f || off + f.length > b.length) break;
-		// A Xing, Info or VBRI frame carries no sound.
-		if (!(frames === 0 && hasTag(b, off + 4, Math.min(off + f.length, off + 64)))) seconds += f.samples / f.rate;
-		frames++;
-		off += f.length;
-	}
-	const covered = off - first;
-	if (seconds <= 0 || covered < 0.8 * (b.length - start - 128)) return null;
-	return seconds;
 }
 
 function wavDuration(bytes: ArrayBuffer): number | null {
@@ -330,11 +260,15 @@ abstract class BaseSink implements ClipSink {
 			return;
 		}
 		this.wantPlaying = true;
+		this.onExternalPlayed();
 		this.startTimer();
 		this.events.onExternalPlay();
 	}
 
 	protected onExternalPaused(): void {}
+
+	/** A headset, lock screen or OS resume: the audio device may take a moment to start. */
+	protected onExternalPlayed(): void {}
 
 	/** A new source drops the element's queued events, our own pause and play among them. */
 	protected sourceChanged(): void {
@@ -400,7 +334,7 @@ export class SwapSink extends BaseSink {
 	append(clip: SinkClip): Promise<number> {
 		if (this.disposed) return Promise.reject(new Error("The sink is closed."));
 		const duration = clip.format === "wav" ? wavDuration(clip.bytes) : mp3Duration(clip.bytes);
-		if (duration === null) return Promise.reject(new Error("The audio could not be decoded."));
+		if (duration === null) return Promise.reject(decodeError());
 		const url = this.w.URL.createObjectURL(new this.w.Blob([clip.bytes], { type: clip.format === "wav" ? "audio/wav" : "audio/mpeg" }));
 		this.clips.push({ id: clip.id, url, duration });
 		const idx = this.clips.length - 1;
@@ -559,16 +493,25 @@ export class StreamSink extends BaseSink {
 	private maxEnd = 0;
 	private waiting = false;
 	private waitingAt = 0;
+	/** performance.now() when the current wait began. */
+	private waitingSince = 0;
 	private waitReported = false;
 	private waitTimer: number | null = null;
 	private failedSent = false;
 	private lastT = -1;
 	private lastMove = 0;
 	private evictedSince = 0;
+	/** Operations queued on the source buffer and not yet finished. */
+	private queued = 0;
+	/** performance.now() of the endOfStream() that flushes the last clip's tail; null when none. */
+	private eosAt: number | null = null;
+	/** The element ended at the flushed end of the stream; play() would start again from 0. */
+	private endedAtEos = false;
 
 	constructor(win: Window, events: SinkEvents, platform: PlatformInfo) {
 		super(win, events, platform);
 		this.audio.disableRemotePlayback = true;
+		this.on(this.audio, "ended", () => this.onStreamEnded());
 		this.on(this.audio, "waiting", () => this.onWaitingEvent());
 		this.on(this.audio, "playing", () => this.setWaiting(false));
 		this.on(this.audio, "seeked", () => {
@@ -597,6 +540,8 @@ export class StreamSink extends BaseSink {
 		this.fresh = true;
 		this.setWaiting(false);
 		this.evictedSince = 0;
+		this.eosAt = null;
+		this.endedAtEos = false;
 		if (this.maxEnd > 0) {
 			this.base = this.maxEnd + RESET_GAP;
 			// Silence whatever the decoder still holds until the new run's first seek lands.
@@ -606,7 +551,8 @@ export class StreamSink extends BaseSink {
 		if (!sb) return;
 		void this.enqueue(async () => {
 			if (!this.isOpen() || this.sb !== sb) return;
-			sb.abort();
+			// abort() is refused on an ended source; nothing is mid-parse there.
+			if (this.ms?.readyState === "open") sb.abort();
 			// The media source duration can stay NaN with MP3 in sequence mode: use the buffered end.
 			const b = sb.buffered;
 			if (b.length) await this.removeRange(0, b.end(b.length - 1) + 1);
@@ -616,7 +562,7 @@ export class StreamSink extends BaseSink {
 	append(clip: SinkClip): Promise<number> {
 		if (this.disposed) return Promise.reject(new Error("The sink is closed."));
 		if (clip.format !== "mp3") return Promise.reject(new Error("The stream plays MP3 only."));
-		if (mp3Duration(clip.bytes) === null) return Promise.reject(new Error("The audio could not be decoded."));
+		if (mp3Duration(clip.bytes) === null) return Promise.reject(decodeError());
 		const gen = this.gen;
 		try {
 			this.ensureSource();
@@ -631,8 +577,10 @@ export class StreamSink extends BaseSink {
 			if (gen !== this.gen || this.disposed || !sb) throw new Error("The sink was reset.");
 			const fresh = this.fresh;
 			let start: number;
+			// More data after the tail was flushed: the append reopens the source.
+			this.eosAt = null;
 			if (fresh) {
-				sb.abort();
+				if (this.ms?.readyState === "open") sb.abort();
 				sb.timestampOffset = this.base;
 				start = this.base;
 			} else {
@@ -646,15 +594,21 @@ export class StreamSink extends BaseSink {
 			}
 			if (gen !== this.gen || this.disposed) throw new Error("The sink was reset.");
 			const end = this.rangeEndFrom(start);
-			if (!(end > start)) throw new Error("The audio could not be decoded.");
+			// The bytes passed the MP3 frame walk: nothing buffered is the stream's fault, so the engine falls back to the swap sink.
+			if (!(end > start)) throw new Error("The audio stream buffered nothing.");
 			this.clips.push({ id: clip.id, start, end, endSent: false });
 			this.maxEnd = Math.max(this.maxEnd, end);
+			// New data after an underrun: the element needs a moment to move again, so the stuck clock starts over.
+			this.lastMove = this.w.performance.now();
 			if (fresh) {
 				this.fresh = false;
-				this.lastMove = this.w.performance.now();
 				if (Math.abs(this.audio.currentTime - start) > 0.001) this.audio.currentTime = start;
 				else this.audio.muted = false;
+			} else if (this.endedAtEos) {
+				// An ended element replays from the start on play(): place it at the new clip first.
+				this.audio.currentTime = start;
 			}
+			this.endedAtEos = false;
 			// The listener is still listening: the element resumes by itself, unless it was stopped.
 			if (this.wantPlaying && this.audio.paused) this.autoPlay();
 			return end - start;
@@ -671,6 +625,8 @@ export class StreamSink extends BaseSink {
 		} catch {
 			return Promise.reject(new Error("The audio stream could not start."));
 		}
+		// Ended at the end of everything buffered: play() would replay from 0. The next append starts it.
+		if (this.endedAtEos) return Promise.resolve();
 		if (this.position() === null) {
 			// Nothing to hear yet: leave the element running so the next clip starts by itself.
 			this.autoPlay();
@@ -713,6 +669,8 @@ export class StreamSink extends BaseSink {
 		this.setWaiting(false);
 		this.lastMove = this.w.performance.now();
 		this.audio.currentTime = c.start + offset;
+		// Inside the buffered sound again: the element is no longer at its end.
+		this.endedAtEos = false;
 		return true;
 	}
 
@@ -744,7 +702,13 @@ export class StreamSink extends BaseSink {
 			const c = this.clips[i];
 			if (c.endSent) continue;
 			const next = this.clips[i + 1];
-			const done = next ? t >= next.start - 0.01 : (this.waiting && t >= c.end - LAST_END_SLACK) || t >= c.end - 0.02;
+			let done: boolean;
+			if (next) done = t >= next.start - 0.01;
+			else if (t >= c.end - 0.02) done = true;
+			// The element waits about 0.1 s short of the buffered end. With nothing appended after it,
+			// endOfStream() lets that tail play; the clip ends on "ended" (or after EOS_WAIT_MS).
+			else if (this.waiting && t >= c.end - LAST_END_SLACK) done = !this.flushTail(now);
+			else done = false;
 			if (!done) break;
 			c.endSent = true;
 			this.events.onClipEnd(c.id);
@@ -765,10 +729,29 @@ export class StreamSink extends BaseSink {
 		} else {
 			this.evictedSince = 0;
 		}
+		// The platform dropped sound ahead of the play head (ManagedMediaSource eviction): the element waits
+		// short of a hole that no later append fills. Waiting inside a clip that should run on past the data.
+		if (this.waiting && now - this.waitingSince > EVICTED_MS) {
+			const c = this.clips.find((x) => t >= x.start && t < x.end);
+			const end = this.bufferedEnd(t);
+			if (c && end !== null && c.end > end + 0.2) this.fail("The audio stream lost its buffered sound.");
+		}
+	}
+
+	/** End of the buffered range that holds `t`, or null. */
+	private bufferedEnd(t: number): number | null {
+		const b = this.sb?.buffered;
+		if (!b) return null;
+		for (let i = 0; i < b.length; i++) if (t >= b.start(i) - 0.05 && t < b.end(i) + 0.05) return b.end(i);
+		return null;
 	}
 
 	protected onExternalPaused(): void {
 		this.setWaiting(false);
+	}
+
+	protected onExternalPlayed(): void {
+		this.lastMove = this.w.performance.now();
 	}
 
 	protected release(): void {
@@ -847,7 +830,14 @@ export class StreamSink extends BaseSink {
 	}
 
 	private enqueue<T>(op: () => Promise<T>): Promise<T> {
-		const p = this.chain.then(op);
+		this.queued++;
+		const p = this.chain.then(async () => {
+			try {
+				return await op();
+			} finally {
+				this.queued--;
+			}
+		});
 		this.chain = p.catch(() => undefined);
 		return p;
 	}
@@ -877,8 +867,36 @@ export class StreamSink extends BaseSink {
 		}
 	}
 
+	/** Open, or ended by flushTail (the next append or remove reopens it). */
 	private isOpen(): boolean {
-		return !!this.ms && this.ms.readyState === "open";
+		return !!this.ms && (this.ms.readyState === "open" || this.ms.readyState === "ended");
+	}
+
+	/** True while the last clip's tail is being flushed; false when its end should be sent now. */
+	private flushTail(now: number): boolean {
+		if (this.eosAt !== null) return now - this.eosAt < EOS_WAIT_MS;
+		const ms = this.ms;
+		if (!ms || ms.readyState !== "open" || this.queued > 0 || this.sb?.updating) return false;
+		try {
+			ms.endOfStream();
+		} catch {
+			return false;
+		}
+		this.eosAt = now;
+		return true;
+	}
+
+	/** Everything buffered has played: every clip not yet ended is over. */
+	private onStreamEnded(): void {
+		if (this.disposed || this.fresh) return;
+		this.endedAtEos = true;
+		this.setWaiting(false);
+		for (const c of this.clips) {
+			if (this.disposed) return;
+			if (c.endSent) continue;
+			c.endSent = true;
+			this.events.onClipEnd(c.id);
+		}
 	}
 
 	private rangeEndFrom(start: number): number {
@@ -912,6 +930,7 @@ export class StreamSink extends BaseSink {
 	}
 
 	private setWaiting(waiting: boolean): void {
+		if (waiting && !this.waiting) this.waitingSince = this.w.performance.now();
 		this.waiting = waiting;
 		if (!waiting) {
 			if (this.waitTimer !== null) this.w.clearTimeout(this.waitTimer);

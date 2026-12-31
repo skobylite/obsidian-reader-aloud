@@ -7,7 +7,7 @@ import {
 	type ChunkPolicy, type EngineAvailability, type EngineCaps, type EngineEnv, type PausePoint,
 	type SpeakCallbacks, type SpeakRequest, type TtsEngine, type TtsError,
 } from "./types";
-import { chooseSystemVoice, toVoiceInfo, type SystemVoiceInfo } from "./voices";
+import { chooseSystemVoice, primaryLanguage, toVoiceInfo, type SystemVoiceInfo } from "./voices";
 
 export interface SpeechBackend {
 	synth: SpeechSynthesis;
@@ -43,8 +43,6 @@ const START_TRIES = 3;
 const VOICE_WAIT_MS = 2000;
 // An utterance of ours that ended this recently explains synth.speaking on its own.
 const OWN_END_GRACE_MS = 250;
-// A language without a voice is mentioned again only after this long, not at every skip or chapter.
-const NO_VOICE_NOTICE_MS = 30 * 60 * 1000;
 
 const MSG_NO_START = "System speech did not start. Check that Obsidian is not muted.";
 const MSG_STOPPED = "System speech stopped responding.";
@@ -87,7 +85,7 @@ function isSpace(ch: string): boolean {
 }
 
 function primaryOf(tag: string): string {
-	return (tag || "").toLowerCase().split(/[-_]/)[0];
+	return primaryLanguage(tag || "");
 }
 
 /** "Welsh" for "cy"; the tag itself when the platform has no names. */
@@ -112,7 +110,8 @@ export class SystemEngine implements TtsEngine {
 	private latestToken = -1;
 	private voiceWaiters: (() => void)[] = [];
 	/** When each primary language without a voice was last mentioned. */
-	private noVoiceSaid = new Map<string, number>();
+	/** Languages already told "no system voice": once for each language while the plugin runs. */
+	private noVoiceSaid = new Set<string>();
 	private readonly onVoices = (): void => {
 		this.longWait = true;
 		for (const w of this.voiceWaiters.splice(0)) w();
@@ -368,10 +367,8 @@ export class SystemEngine implements TtsEngine {
 		if (!want || want === "und" || (choice && primaryOf(choice.lang) === want)) return;
 		const backend = this.backend;
 		if (!backend?.notify) return;
-		const now = backend.now();
-		const said = this.noVoiceSaid.get(want);
-		if (said !== undefined && now - said < NO_VOICE_NOTICE_MS) return;
-		this.noVoiceSaid.set(want, now);
+		if (this.noVoiceSaid.has(want)) return;
+		this.noVoiceSaid.add(want);
 		backend.notify(`No system voice for ${languageName(lang)}. Reading with the default voice.`);
 	}
 

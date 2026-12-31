@@ -67,7 +67,7 @@ Reading starts at your text selection if you have one. Otherwise it starts where
 | `,` / `.` | Slower or faster (0.5× to 3×) |
 | `Shift`+`↑` / `↓` | Volume (not on iPhone or iPad) |
 
-The player also has a speed menu, a sleep timer, a voice picker and a switch for automatic page turns. Every action is also in the command palette, with no hotkey set, so you can add your own.
+The player also has a speed menu, a sleep timer, a voice picker and a switch for automatic page turns. These are in the command palette, with no hotkey set, so you can add your own: play or pause, stop, skip back and forward, faster and slower, choose a voice, **Return**, **Read here** and automatic page turns. The sleep timer and the speed menu are in the player only.
 
 ### Voices
 
@@ -80,7 +80,7 @@ Choose the voice source in **Settings → Reader Aloud → Read aloud**. The cho
   - **Custom** works with any server that speaks the OpenAI `/audio/speech` format. Set the address (ending in `/v1`), the model, the voice and the audio format.
 - **OpenRouter.** Cloud voices from [OpenRouter](https://openrouter.ai). You need an OpenRouter API key, which is kept in Obsidian's secret storage, never in the plugin's data file. These voices cost money: the model picker shows an estimate for an hour of listening (about 54,000 characters), and the first time you play a paid voice the plugin tells you the price. **The text being read is sent to OpenRouter**, and from there to the model's provider.
 
-Use **Play sample** in the settings to hear a voice before you choose it.
+In the voice picker, each voice has a **Play sample** button, so you can hear it before you choose it. **Test voice** in the settings plays the voice you chose.
 
 ### Phones and tablets
 
@@ -196,8 +196,11 @@ Reader Aloud is not in the Obsidian community plugin list. For now, build it fro
 1. Clone [skobylite/obsidian-reader-aloud](https://github.com/skobylite/obsidian-reader-aloud).
 2. Run `npm ci`, then `npm run build`.
 3. Copy `main.js`, `manifest.json` and `styles.css` into `<vault>/.obsidian/plugins/reader-aloud/`.
-4. In Obsidian, go to **Settings → Community plugins** and enable **Reader Aloud**.
-5. Open any `.epub` in your vault to start reading, and press **P** to hear it read aloud.
+4. If Third Mind Reader is installed, turn it off first (**Settings → Community plugins**). Both plugins open the same book files, so only one can be on.
+5. In Obsidian, go to **Settings → Community plugins** and enable **Reader Aloud**.
+6. Open any `.epub` in your vault to start reading, and press **P** to hear it read aloud.
+
+Third Mind Reader's settings, reading positions and hotkeys do not carry over automatically. To bring its settings across, copy its `data.json` from `.obsidian/plugins/third-mind-reader/` into `.obsidian/plugins/reader-aloud/` before you turn Reader Aloud on. Hotkeys need setting again.
 
 ## Keys
 

@@ -129,3 +129,11 @@ test("desktop: a deny-listed default voice ranks below every normal voice", () =
 	// Still used when nothing else exists.
 	assert.equal(chooseSystemVoice([voices[0]], "en-US", {}, MAC)?.name, "Eddy (English (United States))");
 });
+
+test("TXT-7: three-letter language codes (eng, fre, ger) match voices and store under the two-letter key", () => {
+	assert.equal(rankSystemVoices(MAC_VOICES, "eng", MAC)[0].lang.slice(0, 2), "en");
+	assert.equal(rankSystemVoices(MAC_VOICES, "fre", MAC)[0].name, "Amélie");
+	const stored = { en: { name: "Karen", lang: "en-AU", uri: "Karen" } };
+	assert.equal(chooseSystemVoice(MAC_VOICES, "eng", stored, MAC)?.name, "Karen");
+	assert.equal(chooseSystemVoice([v("Anna", "de-DE")], "ger", {}, IOS)?.name, "Anna");
+});

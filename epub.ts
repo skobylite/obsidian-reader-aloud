@@ -11,6 +11,8 @@ export interface EpubManifestItem {
 	properties?: string;
 	/** Characters of source, for judging a chapter's share of the book before its pages are counted. */
 	size?: number;
+	/** reader-aloud: the spine itemref says linear="no" (endnotes, pop-ups): continuous play may pass it by. */
+	nonLinear?: boolean;
 }
 
 export interface EpubTocItem {
@@ -1318,7 +1320,9 @@ function parseOpf(xml: string, _opfDir: string): {
 	const spine: EpubManifestItem[] = [];
 	doc.querySelectorAll("spine > itemref").forEach((el) => {
 		const idref = el.getAttribute("idref") ?? "";
-		if (manifest[idref]) spine.push(manifest[idref]);
+		if (!manifest[idref]) return;
+		// reader-aloud: a copy, so a manifest item listed twice keeps each itemref's own linear value.
+		spine.push(el.getAttribute("linear")?.trim().toLowerCase() === "no" ? { ...manifest[idref], nonLinear: true } : manifest[idref]);
 	});
 
 	const coverMeta = doc.querySelector('metadata > meta[name="cover"], metadata *|meta[name="cover"]')?.getAttribute("content") ?? null;

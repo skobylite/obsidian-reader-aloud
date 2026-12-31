@@ -224,3 +224,15 @@ export class SettingGroup {
 	addClass(_cls: string): this { return this; }
 	addSetting(build: (setting: Setting) => unknown): this { build(new Setting()); return this; }
 }
+
+/* ── Modal machinery for tests that open a picker ─────────────────────────────
+ * Correction to the note above: tests do open pickers (tests/sample.test.ts). These are the members of
+ * Obsidian's modals that the pickers use, as no-ops, so no test has to patch the prototypes itself. */
+
+const modalProto = Modal.prototype as unknown as Record<string, unknown>;
+modalProto.onOpen = function (): void {};
+modalProto.onClose = function (): void {};
+modalProto.contentEl = { empty: (): void => undefined };
+const suggestProto = SuggestModal.prototype as unknown as Record<string, unknown>;
+suggestProto.scope = { register: (): void => undefined };
+suggestProto.inputEl = { dispatchEvent: (): boolean => true };

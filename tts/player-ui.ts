@@ -17,12 +17,16 @@ interface PlayerEls {
 	here: HTMLButtonElement;
 	speed: HTMLButtonElement;
 	speedLabel: HTMLElement;
+	flash: HTMLElement;
 	more: HTMLButtonElement;
 	close: HTMLButtonElement;
 }
 
 /** Below this gap, a click on the button whose menu just closed means "close it", not "open again". */
 const MENU_REOPEN_MS = 300;
+
+/** At or below this reader width the pill takes its narrow placement, whatever the window width. */
+export const NARROW_PX = 550;
 
 export class PlayerUi {
 	private els: PlayerEls | null = null;
@@ -50,13 +54,15 @@ export class PlayerUi {
 		toggle.setAttribute("aria-pressed", "false");
 		toggle.setAttribute("aria-keyshortcuts", "P");
 		putIcon(toggle, icons, "headphones");
+		// Drawn left of the bookmark, so it comes before it in Tab order too.
 		const bookmark = root.querySelector(":scope > .tmr-bookmark-toggle");
-		if (bookmark) bookmark.after(toggle);
+		if (bookmark) bookmark.before(toggle);
 
 		const pill = root.createDiv({ cls: "tmr-tts-player tmr-hidden" });
 		pill.setAttribute("role", "group");
 		pill.setAttribute("aria-label", "Read aloud");
-		toggle.after(pill);
+		// The centred pill sits left of the toggle on screen: Tab reaches it first.
+		toggle.before(pill);
 
 		const back = createButton(pill, "tmr-tts-btn tmr-tts-back", "Skip back");
 		back.setAttribute("aria-keyshortcuts", "Shift+ArrowLeft");
@@ -68,20 +74,25 @@ export class PlayerUi {
 		const forward = createButton(pill, "tmr-tts-btn tmr-tts-forward", "Skip forward");
 		forward.setAttribute("aria-keyshortcuts", "Shift+ArrowRight");
 		putIcon(forward, icons, "fast-forward");
-		const here = createButton(pill, "tmr-tts-btn tmr-tts-text tmr-tts-here tmr-hidden", "Read from this page");
+		// The accessible name starts with the visible words, for voice control (WCAG 2.5.3).
+		const here = createButton(pill, "tmr-tts-btn tmr-tts-text tmr-tts-here tmr-hidden", "Read here, from this page");
 		here.setText("Read here");
 		const speed = createButton(pill, "tmr-tts-btn tmr-tts-speed", "Speed 1×");
 		speed.setAttribute("aria-haspopup", "menu");
+		speed.setAttribute("aria-expanded", "false");
 		const speedLabel = speed.createSpan({ cls: "tmr-tts-speed-label", text: "1×" });
 		const more = createButton(pill, "tmr-tts-btn tmr-tts-more", "More");
 		more.setAttribute("aria-haspopup", "menu");
+		more.setAttribute("aria-expanded", "false");
 		putIcon(more, icons, "more-horizontal", "ellipsis");
 		more.createSpan({ cls: "tmr-tts-dot" }).setAttribute("aria-hidden", "true");
 		const close = createButton(pill, "tmr-tts-btn tmr-tts-close", "Stop");
 		close.setAttribute("aria-keyshortcuts", "Shift+P");
 		putIcon(close, icons, "x");
+		// Volume and other short messages: outside the pill's flow, so no button moves while it shows.
+		const flash = pill.createDiv({ cls: "tmr-tts-flash tmr-hidden", attr: { role: "status", "aria-live": "polite" } });
 
-		const els: PlayerEls = { root, toggle, pill, back, ret, play, forward, here, speed, speedLabel, more, close };
+		const els: PlayerEls = { root, toggle, pill, back, ret, play, forward, here, speed, speedLabel, flash, more, close };
 
 		// Taps on the pill, its gaps or its border never reach the reader's page-turn handlers.
 		shell.registerDomEvent(pill, "click", (e) => e.stopPropagation());
@@ -107,6 +118,7 @@ export class PlayerUi {
 			this.hideMenu();
 			this.els = null;
 		});
+		watchWidth(root, shell);
 
 		this.els = els;
 		if (this.state) this.draw(this.state);
@@ -167,14 +179,30 @@ export class PlayerUi {
 		});
 
 		const rate = formatRate(state.rate);
-		this.set("speedLabel", state.flash ?? rate, (v) => els.speedLabel.setText(v));
+		this.set("speedLabel", rate, (v) => els.speedLabel.setText(v));
 		this.set("speedAria", `Speed ${rate}`, (v) => els.speed.setAttribute("aria-label", v));
+		this.set("flash", state.flash ?? "", (v) => {
+			els.flash.setText(v);
+			els.flash.toggleClass("tmr-hidden", !v);
+		});
 
 		const sleeping = state.sleep.kind !== "off";
 		this.set("sleeping", String(sleeping), () => {
 			els.pill.toggleClass("tmr-tts-sleeping", sleeping);
 			els.more.setAttribute("aria-label", sleeping ? "More, sleep timer on" : "More");
 		});
+	}
+
+	/** Where the pill is on screen, or null while it is hidden. The controller keeps the spoken word out from under it. */
+	pillRect(): DOMRect | null {
+		const els = this.els;
+		if (!els || !els.pill.isConnected || els.pill.hasClass("tmr-hidden")) return null;
+		const r = els.pill.getBoundingClientRect();
+		if (r.width <= 0 || r.height <= 0) return null;
+		// Hidden by CSS (search, a pane, the GlossBar): it covers nothing.
+		const style = els.pill.win.getComputedStyle(els.pill);
+		if (style.visibility === "hidden" || style.display === "none") return null;
+		return r;
 	}
 
 	private set(key: string, value: string, apply: (value: string) => void): void {
@@ -205,8 +233,10 @@ export class PlayerUi {
 	private showMenu(menu: Menu, owner: HTMLElement): void {
 		this.menu = menu;
 		this.menuOwner = owner;
+		owner.setAttribute("aria-expanded", "true");
 		menu.onHide(() => {
 			if (this.menu !== menu) return;
+			owner.setAttribute("aria-expanded", "false");
 			this.menu = null;
 			this.menuOwner = null;
 			this.menuClosed = { owner, at: Date.now() };
@@ -220,6 +250,7 @@ export class PlayerUi {
 
 	private hideMenu(): void {
 		const menu = this.menu;
+		this.menuOwner?.setAttribute("aria-expanded", "false");
 		this.menu = null;
 		this.menuOwner = null;
 		menu?.hide();
@@ -329,6 +360,20 @@ class SpeedModal extends Modal {
 }
 
 /* ── Helpers ─────────────────────────────────────────────────────────────── */
+
+/** Window media queries cannot see a narrow reader pane in a wide window, so mark it on the root. */
+function watchWidth(root: HTMLElement, shell: Component): void {
+	const win = root.win as Window & { ResizeObserver?: typeof ResizeObserver };
+	const Observer = win.ResizeObserver ?? (typeof ResizeObserver === "undefined" ? undefined : ResizeObserver);
+	const apply = (width: number): void => {
+		if (width > 0) root.toggleClass("tmr-tts-narrow", width <= NARROW_PX);
+	};
+	apply(root.getBoundingClientRect().width);
+	if (!Observer) return;
+	const observer = new Observer(() => apply(root.getBoundingClientRect().width));
+	observer.observe(root);
+	shell.register(() => observer.disconnect());
+}
 
 function createButton(parent: HTMLElement, cls: string, label: string): HTMLButtonElement {
 	const button = parent.createEl("button", { cls });

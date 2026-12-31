@@ -11,7 +11,7 @@ import type {
 	TtsEngine, TtsError, TtsErrorKind, WordTime,
 } from "./types";
 import { CHARS_PER_SECOND, RATE_MAX, RATE_MIN } from "./types";
-import { base64ToBytes, detectAudio, fixWavSizes, headerValue, parseWav, pcmRateFromContentType, pcmToWav } from "./wav";
+import { base64ToBytes, detectAudio, fixWavSizes, headerValue, mp3Duration, parseWav, pcmRateFromContentType, pcmToWav } from "./wav";
 
 export type SinkFactory = (kind: "swap" | "stream", events: SinkEvents) => ClipSink;
 
@@ -53,11 +53,17 @@ const CACHE_MOBILE = 6;
 const SEEN_MAX = 64;
 const APPEND_AHEAD = 2;
 const REQUEST_CHARS = 1000;
+/** After a 503 that a request without timestamps fixed, that model is asked without them for this long. */
+const NO_TIMESTAMPS_MS = 5 * 60 * 1000;
+/** Book text shorter than this in a server message is ordinary words, not a copy of the request. */
+const SCRUB_MIN_RUN = 12;
+/** Copies of a key are removed down to this length, in any case. */
+const SCRUB_KEY_RUN = 12;
 
 const FORBIDDEN_KEYS: readonly string[] = ["speed", "instructions", "output_delivery", "stream_format", "user", "session_id"];
 const OPENROUTER_HOST = "openrouter.ai";
 
-const MSG_NO_SECRET = "Add an OpenRouter API key in Read aloud settings to use this voice.";
+const MSG_NO_SECRET = "To use this voice, add an OpenRouter API key in Read aloud settings.";
 const MSG_NOT_ALLOWED = "Audio is blocked until you press play.";
 const MSG_PLAY_FAILED = "Server audio could not play.";
 const MSG_DAILY = "The free daily limit for this voice model is used up.";
@@ -190,40 +196,56 @@ function kindForStatus(status: number): TtsErrorKind {
 }
 
 function dailyLimit(message: string): boolean {
+	// A per-minute cap (OpenRouter's "free-models-per-min") clears in a minute: an ordinary rate limit.
+	if (/per[- ]?min|minute/i.test(message)) return false;
 	return /daily|per[ -]?day|\bfree\b/i.test(message);
 }
 
-/** Removes every stretch of the request text (12 characters or more) and anything that looks like a key. */
-function scrub(message: string, texts: readonly string[]): string {
-	let s = message.replace(/\s+/g, " ").trim().slice(0, 600);
-	for (const raw of texts) {
-		const t = raw.replace(/\s+/g, " ").trim();
-		if (!t) continue;
-		s = s.split(t).join(" ");
-		const lowS = s.toLowerCase();
-		const lowT = t.toLowerCase();
-		const hay = lowS.length === s.length ? lowS : s;
-		const needle = lowS.length === s.length ? lowT : t;
-		let out = "";
-		let i = 0;
-		while (i < s.length) {
-			let len = 0;
-			if (i + 12 <= s.length && needle.indexOf(hay.slice(i, i + 12)) >= 0) {
-				len = 12;
-				while (i + len < s.length && needle.indexOf(hay.slice(i, i + len + 1)) >= 0) len++;
-			}
-			if (len) {
-				out += " ";
-				i += len;
-			} else {
-				out += s.charAt(i);
-				i++;
-			}
+/** Removes every stretch of `s` of `minRun` characters or more that also appears in `t` (any case). */
+function removeRuns(s: string, t: string, minRun: number): string {
+	const lowS = s.toLowerCase();
+	const lowT = t.toLowerCase();
+	const hay = lowS.length === s.length ? lowS : s;
+	const needle = lowS.length === s.length ? lowT : t;
+	const run = Math.min(minRun, t.length);
+	let out = "";
+	let i = 0;
+	while (i < s.length) {
+		let len = 0;
+		if (i + run <= s.length && needle.indexOf(hay.slice(i, i + run)) >= 0) {
+			len = run;
+			while (i + len < s.length && needle.indexOf(hay.slice(i, i + len + 1)) >= 0) len++;
 		}
-		s = out;
+		if (len) {
+			out += " ";
+			i += len;
+		} else {
+			out += s.charAt(i);
+			i++;
+		}
 	}
+	return out;
+}
+
+function squash(s: string): string {
+	return s.replace(/\s+/g, " ").trim();
+}
+
+/** Removes the request text (whole copies, and stretches of SCRUB_MIN_RUN characters or more), every copy of a
+ *  key, and anything that looks like a key. When partial matches took more than half of what was left, the
+ *  server's own words have lost their meaning: nothing is kept. */
+function scrub(message: string, texts: readonly string[], secrets: readonly string[] = []): string {
+	let s = squash(message).slice(0, 600);
+	for (const raw of secrets) {
+		if (raw.length >= 4) s = removeRuns(s.split(raw).join(" "), raw, SCRUB_KEY_RUN);
+	}
+	const cleaned = texts.map(squash).filter((t) => t);
+	for (const t of cleaned) s = s.split(t).join(" ");
+	const before = squash(s).length;
+	for (const t of cleaned) s = removeRuns(s, t, SCRUB_MIN_RUN);
+	if (squash(s).length * 2 < before) return "";
 	s = s.replace(/Bearer\s+\S+/gi, " ").replace(/\bsk-[A-Za-z0-9_-]{6,}/g, " ");
-	s = s.replace(/\s+/g, " ").trim();
+	s = squash(s);
 	if (s.length > MESSAGE_MAX) s = s.slice(0, MESSAGE_MAX - 1).trimEnd() + "…";
 	return s;
 }
@@ -247,8 +269,9 @@ function withoutSecret(res: HttpResponse, secret: string): HttpResponse {
 	return { status: res.status, headers: res.headers, bytes: out };
 }
 
-function makeError(kind: TtsErrorKind, serverText: string, texts: readonly string[], status?: number, sentence?: string): TtsError {
-	const own = scrub(serverText, texts);
+function makeError(kind: TtsErrorKind, serverText: string, texts: readonly string[], status?: number, sentence?: string,
+	secrets: readonly string[] = []): TtsError {
+	const own = scrub(serverText, texts, secrets);
 	const fixed = sentence ?? SENTENCE[kind];
 	const err: TtsError = { kind, message: own ? `${fixed} ${own}` : fixed };
 	if (status !== undefined) err.status = status;
@@ -283,59 +306,9 @@ function readWords(obj: Obj): ServerWord[] | null {
 	return out.length ? out : null;
 }
 
-/* ── MP3 duration (frame walk, so a short clip is caught before it reaches the sink) ── */
-
-const KBPS: Record<string, readonly number[]> = {
-	"1-1": [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
-	"1-2": [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
-	"1-3": [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
-	"2-1": [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
-	"2-2": [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
-	"2-3": [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
-};
-
-function frameAt(b: Uint8Array, off: number): { length: number; seconds: number } | null {
-	if (off + 4 > b.length || b[off] !== 0xff || (b[off + 1] & 0xe0) !== 0xe0) return null;
-	const version = (b[off + 1] >> 3) & 3;
-	const layerBits = (b[off + 1] >> 1) & 3;
-	const br = b[off + 2] >> 4;
-	const sr = (b[off + 2] >> 2) & 3;
-	if (version === 1 || layerBits === 0 || br === 0 || br === 15 || sr === 3) return null;
-	const layer = 4 - layerBits;
-	const v1 = version === 3;
-	const kbps = KBPS[`${v1 ? 1 : 2}-${layer}`][br];
-	const rate = [44100, 48000, 32000][sr] / (v1 ? 1 : version === 2 ? 2 : 4);
-	const pad = (b[off + 2] >> 1) & 1;
-	const samples = layer === 1 ? 384 : layer === 3 && !v1 ? 576 : 1152;
-	const length = layer === 1 ? (Math.floor((12 * kbps * 1000) / rate) + pad) * 4 : Math.floor(((samples / 8) * kbps * 1000) / rate) + pad;
-	return length > 4 ? { length, seconds: samples / rate } : null;
-}
-
-function mp3Seconds(bytes: ArrayBuffer): number | null {
-	const b = new Uint8Array(bytes);
-	let off = 0;
-	while (off + 10 <= b.length && b[off] === 0x49 && b[off + 1] === 0x44 && b[off + 2] === 0x33) {
-		const size = ((b[off + 6] & 0x7f) << 21) | ((b[off + 7] & 0x7f) << 14) | ((b[off + 8] & 0x7f) << 7) | (b[off + 9] & 0x7f);
-		off += 10 + size + (b[off + 5] & 0x10 ? 10 : 0);
-	}
-	let first = -1;
-	const scanTo = Math.min(b.length, off + 8192);
-	for (let i = off; i < scanTo; i++) {
-		const f = frameAt(b, i);
-		if (f && (i + f.length === b.length || frameAt(b, i + f.length))) {
-			first = i;
-			break;
-		}
-	}
-	if (first < 0) return null;
-	let seconds = 0;
-	for (let i = first; i < b.length;) {
-		const f = frameAt(b, i);
-		if (!f || i + f.length > b.length) break;
-		seconds += f.seconds;
-		i += f.length;
-	}
-	return seconds;
+function startsWithId3(bytes: ArrayBuffer): boolean {
+	const b = new Uint8Array(bytes, 0, Math.min(3, bytes.byteLength));
+	return b.length === 3 && b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33;
 }
 
 function wordAt(words: readonly WordTime[], time: number): number {
@@ -386,6 +359,8 @@ export class HttpEngine implements TtsEngine {
 	private readonly cache = new Map<string, Clip>();
 	private readonly seen = new Map<string, SpeechChunk>();
 	private readonly noTimestamps = new Set<string>();
+	/** Models asked without timestamps until this time (clock.now()), after a 503. */
+	private readonly noTimestampsUntil = new Map<string, number>();
 	private readonly captionOff = new Set<string>();
 	private readonly warmOrigins = new Set<string>();
 	private streamFailed = false;
@@ -441,7 +416,8 @@ export class HttpEngine implements TtsEngine {
 	policy(): ChunkPolicy {
 		const profile = this.profileFor(this.lastLang);
 		const maxChars = Math.min(profile ? profile.maxChars : REQUEST_CHARS, REQUEST_CHARS);
-		const merge = profile && this.exactWords(profile) ? 700 : 400;
+		// Not the 5-minute no-timestamps window: a policy change re-chunks, which drops clips already fetched.
+		const merge = profile && this.exactWords(profile, false) ? 700 : 400;
 		return { maxChars, mergeUpTo: Math.min(merge, maxChars) };
 	}
 
@@ -568,7 +544,10 @@ export class HttpEngine implements TtsEngine {
 	private speakNow(req: SpeakRequest, cb: SpeakCallbacks): void {
 		this.clearHush();
 		this.held = false;
+		const rateBefore = this.rate;
 		this.rate = req.rate > 0 ? Math.min(RATE_MAX, Math.max(RATE_MIN, req.rate)) : this.rate;
+		// A continuation keeps the sink: a new rate must reach the sound now, not at the next jump.
+		if (this.rate !== rateBefore) this.sink?.setRate(this.rate);
 		this.volume = Number.isFinite(req.volume) ? Math.min(1, Math.max(0, req.volume)) : this.volume;
 		this.lastLang = req.chunk.lang || "und";
 		this.remember(req.chunk);
@@ -737,18 +716,18 @@ export class HttpEngine implements TtsEngine {
 			(duration) => {
 				if (this.appendingRun === run) this.appendingRun = null;
 				if (this.disposed || run !== this.run || sink !== this.sink) return;
-				this.onAppended(chunk, clip, duration, isCurrent);
+				this.onAppended(chunk, clip, duration);
 				this.pump();
 			},
-			() => {
+			(e: unknown) => {
 				if (this.appendingRun === run) this.appendingRun = null;
 				if (this.disposed || run !== this.run || sink !== this.sink) return;
-				this.onAppendFailed(sink, chunk, isCurrent);
+				this.onAppendFailed(sink, chunk, isCurrent, errorName(e) === "DecodeError");
 			},
 		);
 	}
 
-	private onAppended(chunk: SpeechChunk, clip: Clip, appended: number, isCurrent: boolean): void {
+	private onAppended(chunk: SpeechChunk, clip: Clip, appended: number): void {
 		const sink = this.sink;
 		if (!sink) return;
 		const duration = appended > 0 && isFinite(appended) ? appended : clip.duration;
@@ -756,7 +735,8 @@ export class HttpEngine implements TtsEngine {
 		const entry: Entry = { chunk, duration, words, token: null, everBound: false, started: false, lastWord: -1, ended: false };
 		this.queue.push(entry);
 		const cur = this.cur;
-		if (!isCurrent || !cur || cur.chunk.id !== chunk.id || this.token === null) return;
+		// Appended as a prefetch while the clip before it ended: the controller already waits for this one.
+		if (!cur || cur.chunk.id !== chunk.id || this.token === null) return;
 		entry.token = this.token;
 		entry.everBound = true;
 		const token = this.token;
@@ -778,8 +758,9 @@ export class HttpEngine implements TtsEngine {
 		}
 	}
 
-	private onAppendFailed(sink: ClipSink, chunk: SpeechChunk, isCurrent: boolean): void {
-		if (sink.kind === "stream") {
+	private onAppendFailed(sink: ClipSink, chunk: SpeechChunk, isCurrent: boolean, badClip: boolean): void {
+		// A clip that does not decode fails on every sink: only a stream-level failure switches to the swap sink.
+		if (sink.kind === "stream" && !badClip) {
 			this.recover();
 			return;
 		}
@@ -825,11 +806,9 @@ export class HttpEngine implements TtsEngine {
 			.then((out) => {
 				this.flights.delete(first.key);
 				if (!("clip" in out) || this.disposed) return out;
-				// Cached under the key the engine would build now, and the key that answered.
-				const now = this.profileFor(chunk.lang);
-				const nowKey = now ? this.build(now, chunk).key : first.key;
-				this.cachePut(nowKey, out.clip);
-				if (out.clip.key !== nowKey) this.cachePut(out.clip.key, out.clip);
+				// Cached under the keys of this request only: the profile may have changed while it was in flight.
+				this.cachePut(first.key, out.clip);
+				if (out.clip.key !== first.key) this.cachePut(out.clip.key, out.clip);
 				return out;
 			});
 		this.flights.set(first.key, flight);
@@ -842,6 +821,7 @@ export class HttpEngine implements TtsEngine {
 		let triedRate = false;
 		let triedTimestamps = false;
 		let triedInvalid = false;
+		let after503 = false;
 		const live = (): boolean => !this.disposed && flight.run === this.run;
 		for (;;) {
 			const sent = await this.send(req);
@@ -852,7 +832,11 @@ export class HttpEngine implements TtsEngine {
 			let message = "";
 			if (status >= 200 && status < 300) {
 				const parsed = this.parse(res, req, chunk);
-				if ("clip" in parsed) return { clip: parsed.clip };
+				if ("clip" in parsed) {
+					// The provider fails with timestamps only: stop asking for them for a while (and stop calling the timing exact).
+					if (after503) this.noTimestampsUntil.set(req.profile.model, this.clock.now() + NO_TIMESTAMPS_MS);
+					return { clip: parsed.clip };
+				}
 				if ("error" in parsed) return { error: parsed.error };
 				if ("invalid" in parsed) {
 					if (triedInvalid || !live()) return triedInvalid ? { error: makeError("server", "", [], undefined, MSG_BAD_AUDIO) } : { abandoned: true };
@@ -866,6 +850,8 @@ export class HttpEngine implements TtsEngine {
 			}
 			const kind = kindForStatus(status);
 			const texts = [req.input, chunk.text];
+			// The decoded message can hold a key that the raw-bytes check missed (JSON escapes, another case).
+			const secrets = sent.secret ? [sent.secret] : [];
 
 			if (status === 404 && req.caption && req.profile.captionUrl) {
 				this.captionOff.add(req.profile.captionUrl);
@@ -882,12 +868,13 @@ export class HttpEngine implements TtsEngine {
 			}
 			if (status === 503 && req.timestamps && !triedTimestamps) {
 				triedTimestamps = true;
+				after503 = true;
 				if (!live()) return { abandoned: true };
 				req = this.build(req.profile, chunk, true);
 				continue;
 			}
 			if (status === 429) {
-				if (dailyLimit(message)) return { error: makeError("rate", message, texts, status, MSG_DAILY) };
+				if (dailyLimit(message)) return { error: makeError("rate", message, texts, status, MSG_DAILY, secrets) };
 				if (!triedRate) {
 					triedRate = true;
 					if (!live()) return { abandoned: true };
@@ -903,7 +890,7 @@ export class HttpEngine implements TtsEngine {
 				if (!live()) return { abandoned: true };
 				continue;
 			}
-			return { error: makeError(kind, message, texts, status) };
+			return { error: makeError(kind, message, texts, status, undefined, secrets) };
 		}
 	}
 
@@ -913,7 +900,8 @@ export class HttpEngine implements TtsEngine {
 		});
 	}
 
-	private async send(b: Built): Promise<{ response: HttpResponse } | { error: TtsError }> {
+	/** `secret` is the key that was sent, kept in memory only so error text can be cleaned of it. */
+	private async send(b: Built): Promise<{ response: HttpResponse; secret: string } | { error: TtsError }> {
 		const headers: Record<string, string> = {};
 		let origin = "";
 		let parsed: URL | null = null;
@@ -944,7 +932,7 @@ export class HttpEngine implements TtsEngine {
 			this.warmOrigins.add(origin);
 			// A server may echo the key in its error text ("Invalid key: ..."); it must never reach a message.
 			const secret = headers.Authorization ? headers.Authorization.slice(7) : "";
-			return { response: secret ? withoutSecret(response, secret) : response };
+			return { response: secret ? withoutSecret(response, secret) : response, secret };
 		} catch (e) {
 			if (errorName(e) === "TimeoutError") return { error: { kind: "timeout", message: SENTENCE.timeout } };
 			return { error: { kind: "network", message: SENTENCE.network } };
@@ -990,8 +978,11 @@ export class HttpEngine implements TtsEngine {
 		let format: AudioFormat;
 		let duration: number;
 		const pcmMime = !!mime && /audio\/(pcm|l16)/i.test(mime);
+		const pcmWanted = b.profile.format === "pcm" || pcmMime;
+		let seconds = kind === "mp3" ? mp3Duration(bytes) : null;
+		// Raw PCM can start with bytes that look like an MPEG header (FF FF near silence): no ID3 and no frame walk.
+		if (kind === "mp3" && seconds === null && pcmWanted && !startsWithId3(bytes)) kind = "unknown";
 		if (kind === "mp3") {
-			const seconds = mp3Seconds(bytes);
 			if (seconds === null) return { invalid: true };
 			format = "mp3";
 			duration = seconds;
@@ -1001,7 +992,7 @@ export class HttpEngine implements TtsEngine {
 			if (!info || info.dataLength <= 0) return { invalid: true };
 			format = "wav";
 			duration = info.duration;
-		} else if (kind === "unknown" && (b.profile.format === "pcm" || pcmMime)) {
+		} else if (kind === "unknown" && pcmWanted) {
 			const rate = pcmRateFromContentType(mime) ?? b.profile.pcmRate;
 			if (!rate) return { error: makeError("request", "", [], undefined, "The server sent raw audio with no sample rate.") };
 			bytes = pcmToWav(bytes, rate);
@@ -1048,9 +1039,14 @@ export class HttpEngine implements TtsEngine {
 		}
 	}
 
-	private exactWords(profile: ServerProfile): boolean {
+	/** `withWindow` false: whether timestamps are wanted at all, ignoring the temporary window after a 503. */
+	private exactWords(profile: ServerProfile, withWindow = true): boolean {
 		if (!profile.wordTimestamps) return false;
-		if (profile.source === "openrouter") return !this.noTimestamps.has(profile.model);
+		if (profile.source === "openrouter") {
+			const until = this.noTimestampsUntil.get(profile.model);
+			if (withWindow && until !== undefined && this.clock.now() < until) return false;
+			return !this.noTimestamps.has(profile.model);
+		}
 		return !!profile.captionUrl && !this.captionOff.has(profile.captionUrl);
 	}
 

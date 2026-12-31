@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { sleepTitle } from "../tts/player-ui";
-import { onThisPage } from "../tts/settings-page";
+import { Component, Menu } from "obsidian";
+import { PlayerUi, sleepTitle } from "../tts/player-ui";
+import { endpointHint, existingOpenRouterKeyId, onThisPage, voiceLabel } from "../tts/settings-page";
+import { voiceGroupHeading } from "../tts/pickers";
+import type { PlayerActions, PlayerState, ReadAloudSettings } from "../tts/types";
+import { DEFAULT_READ_ALOUD } from "../tts/types";
+import { obsidianDom } from "./helpers/obsidian-dom";
 
 test("the sleep timer item says how many minutes are left", () => {
 	assert.equal(sleepTitle({ kind: "minutes", minutes: 15 }), "Sleep timer: 15 minutes left");
@@ -15,4 +20,358 @@ test("on the settings page a sample error points up, not to the page it is on", 
 		"OpenRouter did not accept this API key. Check the key above.");
 	assert.equal(onThisPage("Add an OpenRouter API key in Read aloud settings."), "Add an OpenRouter API key above.");
 	assert.equal(onThisPage("The speech server had a problem."), "The speech server had a problem.");
+});
+
+/* ── The pill itself, on a linkedom root ─────────────────────────────────── */
+
+
+const gw = globalThis as unknown as Record<string, unknown>;
+if (gw.window === undefined) gw.window = globalThis;
+
+// The stub Menu has no onHide and keeps no record of what was shown; give it both.
+const shownMenus: Menu[] = [];
+const menuProto = Menu.prototype as unknown as Record<string, unknown>;
+menuProto.onHide = function (this: { hideCb?: () => void }, cb: () => void): void { this.hideCb = cb; };
+menuProto.showAtPosition = function (this: Menu): Menu { shownMenus.push(this); return this; };
+menuProto.hide = function (this: { hideCb?: () => void }): unknown { const cb = this.hideCb; this.hideCb = undefined; cb?.(); return this; };
+/** What tests/stubs/obsidian.ts records for each menu item. */
+interface StubMenuItem { title: string; checked: boolean | null; disabled: boolean; click: (() => void) | null }
+const itemsOf = (m: Menu): StubMenuItem[] => (m as unknown as { items: StubMenuItem[] }).items;
+
+function state(patch: Partial<PlayerState> = {}): PlayerState {
+	return {
+		status: "idle", stalled: false, away: false, rate: 1, rateRange: { min: 0.5, max: 3 },
+		sleep: { kind: "off" }, autoTurn: true, flash: null, ...patch,
+	};
+}
+
+function mountPill(): {
+	ui: PlayerUi; root: HTMLElement; shell: Component; calls: string[];
+	q: (cls: string) => HTMLElement; doc: Document;
+} {
+	const dom = obsidianDom();
+	const root = dom.root();
+	root.createDiv({ cls: "tmr-toc-toggle" });
+	root.createEl("button", { cls: "tmr-bookmark-toggle" });
+	root.createDiv({ cls: "tmr-highlights-toggle" });
+	const calls: string[] = [];
+	const actions: PlayerActions = {
+		captureSelection: () => calls.push("capture"),
+		toggle: () => calls.push("toggle"),
+		stop: () => calls.push("stop"),
+		skip: (d) => calls.push(`skip ${d}`),
+		returnToVoice: () => calls.push("return"),
+		readHere: () => calls.push("here"),
+		setRate: (r) => calls.push(`rate ${r}`),
+		setSleep: (c) => calls.push(`sleep ${JSON.stringify(c)}`),
+		toggleAutoTurn: () => calls.push("autoTurn"),
+		openVoicePicker: () => calls.push("voice"),
+		openSettings: () => calls.push("settings"),
+	};
+	const ui = new PlayerUi(actions, {} as never);
+	const shell = new Component();
+	shell.load();
+	ui.mount(root, shell);
+	const q = (cls: string): HTMLElement => {
+		const el = root.querySelector(`.${cls}`);
+		assert.ok(el, cls);
+		return el as HTMLElement;
+	};
+	return { ui, root, shell, calls, q, doc: dom.document };
+}
+
+const click = (el: HTMLElement): void => { el.dispatchEvent(new (el.win as unknown as { Event: typeof Event }).Event("click", { bubbles: true })); };
+
+test("pill: hidden while idle, shown otherwise; idle moves focus out of the pill to the toggle", () => {
+	const { ui, q, doc } = mountPill();
+	const pill = q("tmr-tts-player");
+	ui.update(state());
+	assert.ok(pill.hasClass("tmr-hidden"));
+	ui.update(state({ status: "playing" }));
+	assert.ok(!pill.hasClass("tmr-hidden"));
+	q("tmr-tts-close").focus();
+	ui.update(state());
+	assert.ok(pill.hasClass("tmr-hidden"));
+	assert.equal(doc.activeElement, q("tmr-tts-toggle"));
+});
+
+test("pill: aria-pressed, the play label and the busy state follow the status", () => {
+	const { ui, q } = mountPill();
+	const toggle = q("tmr-tts-toggle");
+	const play = q("tmr-tts-play");
+	const pill = q("tmr-tts-player");
+	ui.update(state({ status: "loading" }));
+	assert.equal(toggle.getAttribute("aria-pressed"), "true");
+	assert.equal(play.getAttribute("aria-label"), "Loading");
+	assert.equal(play.getAttribute("aria-busy"), "true");
+	assert.ok(pill.hasClass("tmr-tts-loading"));
+	ui.update(state({ status: "playing" }));
+	assert.equal(play.getAttribute("aria-label"), "Pause");
+	assert.equal(play.getAttribute("aria-busy"), null);
+	assert.ok(!pill.hasClass("tmr-tts-loading"));
+	ui.update(state({ status: "playing", stalled: true }));
+	assert.equal(play.getAttribute("aria-busy"), "true");
+	ui.update(state({ status: "paused" }));
+	assert.equal(toggle.getAttribute("aria-pressed"), "false");
+	assert.equal(play.getAttribute("aria-label"), "Play");
+	assert.equal(play.getAttribute("aria-busy"), null);
+});
+
+test("pill: away swaps the skips for Return and Read here, and focus goes with them", () => {
+	const { ui, q, doc } = mountPill();
+	ui.update(state({ status: "playing" }));
+	const back = q("tmr-tts-back");
+	const forward = q("tmr-tts-forward");
+	const ret = q("tmr-tts-return");
+	const here = q("tmr-tts-here");
+	back.focus();
+	ui.update(state({ status: "playing", away: true }));
+	assert.ok(back.hasClass("tmr-hidden") && forward.hasClass("tmr-hidden"));
+	assert.ok(!ret.hasClass("tmr-hidden") && !here.hasClass("tmr-hidden"));
+	assert.equal(doc.activeElement, ret);
+	ui.update(state({ status: "playing", away: false }));
+	assert.equal(doc.activeElement, back);
+	forward.focus();
+	ui.update(state({ status: "playing", away: true }));
+	assert.equal(doc.activeElement, here);
+});
+
+test("pill: Read here's accessible name starts with its visible text (WCAG 2.5.3)", () => {
+	const { q } = mountPill();
+	const here = q("tmr-tts-here");
+	const name = here.getAttribute("aria-label") ?? "";
+	assert.ok(name.startsWith(here.textContent ?? "-"), name);
+	const ret = q("tmr-tts-return");
+	assert.ok((ret.getAttribute("aria-label") ?? "").startsWith(ret.textContent ?? "-"));
+});
+
+test("pill: the speed label shows the rate; a flash shows apart from it, in a live region", () => {
+	const { ui, q } = mountPill();
+	const label = q("tmr-tts-speed-label");
+	const flash = q("tmr-tts-flash");
+	ui.update(state({ status: "playing", rate: 1.25 }));
+	assert.equal(label.textContent, "1.25×");
+	assert.equal(q("tmr-tts-speed").getAttribute("aria-label"), "Speed 1.25×");
+	assert.ok(flash.hasClass("tmr-hidden"));
+	ui.update(state({ status: "playing", rate: 1.25, flash: "Volume 0%" }));
+	// The speed button keeps its width: its text does not change.
+	assert.equal(label.textContent, "1.25×");
+	assert.equal(flash.textContent, "Volume 0%");
+	assert.ok(!flash.hasClass("tmr-hidden"));
+	assert.equal(flash.getAttribute("role"), "status");
+	assert.equal(flash.getAttribute("aria-live"), "polite");
+	ui.update(state({ status: "playing", rate: 1.25, flash: null }));
+	assert.ok(flash.hasClass("tmr-hidden"));
+});
+
+test("pill: the sleep dot and the More label show a running timer", () => {
+	const { ui, q } = mountPill();
+	ui.update(state({ status: "playing", sleep: { kind: "minutes", minutes: 10 } }));
+	assert.ok(q("tmr-tts-player").hasClass("tmr-tts-sleeping"));
+	assert.equal(q("tmr-tts-more").getAttribute("aria-label"), "More, sleep timer on");
+	ui.update(state({ status: "playing" }));
+	assert.ok(!q("tmr-tts-player").hasClass("tmr-tts-sleeping"));
+	assert.equal(q("tmr-tts-more").getAttribute("aria-label"), "More");
+});
+
+test("toolbar order: pill, Listen, bookmark, so Tab follows the screen from left to right", () => {
+	const { root } = mountPill();
+	const kids = Array.from(root.children).map((el) => el.className.split(" ")[0]);
+	const pill = kids.indexOf("tmr-tts-player");
+	const toggle = kids.indexOf("tmr-tts-toggle");
+	const bookmark = kids.indexOf("tmr-bookmark-toggle");
+	assert.ok(pill >= 0 && pill < toggle && toggle < bookmark, kids.join(","));
+	assert.ok(kids.indexOf("tmr-toc-toggle") < pill);
+});
+
+test("toolbar order without a bookmark: the toggle and pill are still added", () => {
+	const dom = obsidianDom();
+	const root = dom.root();
+	const ui = new PlayerUi({} as PlayerActions, {} as never);
+	const shell = new Component();
+	shell.load();
+	ui.mount(root, shell);
+	const kids = Array.from(root.children).map((el) => el.className.split(" ")[0]);
+	assert.deepEqual(kids, ["tmr-tts-player", "tmr-tts-toggle"]);
+});
+
+test("pill: buttons call their actions; pill clicks never reach the reader; mousedown keeps focus", () => {
+	const { q, root, calls } = mountPill();
+	let reachedRoot = 0;
+	root.addEventListener("click", () => { reachedRoot++; });
+	click(q("tmr-tts-play"));
+	click(q("tmr-tts-back"));
+	click(q("tmr-tts-forward"));
+	click(q("tmr-tts-return"));
+	click(q("tmr-tts-here"));
+	click(q("tmr-tts-close"));
+	assert.deepEqual(calls, ["toggle", "skip -1", "skip 1", "return", "here", "stop"]);
+	assert.equal(reachedRoot, 0);
+	const down = new (root.win as unknown as { Event: typeof Event }).Event("mousedown", { cancelable: true });
+	q("tmr-tts-play").dispatchEvent(down);
+	assert.ok(down.defaultPrevented);
+});
+
+test("pill: pointerdown on the toggle and the play button captures the selection first", () => {
+	const { q, calls } = mountPill();
+	const Ev = (q("tmr-tts-play").win as unknown as { Event: typeof Event }).Event;
+	q("tmr-tts-toggle").dispatchEvent(new Ev("pointerdown"));
+	q("tmr-tts-play").dispatchEvent(new Ev("pointerdown"));
+	q("tmr-tts-back").dispatchEvent(new Ev("pointerdown"));
+	assert.deepEqual(calls, ["capture", "capture"]);
+});
+
+test("speed menu: ticks the current preset, disables presets out of range, and reports aria-expanded", () => {
+	const { ui, q, calls } = mountPill();
+	const speed = q("tmr-tts-speed");
+	assert.equal(speed.getAttribute("aria-expanded"), "false");
+	ui.update(state({ status: "playing", rate: 1.25, rateRange: { min: 0.5, max: 2 } }));
+	shownMenus.length = 0;
+	click(speed);
+	const menu = shownMenus[0];
+	assert.ok(menu);
+	assert.equal(speed.getAttribute("aria-expanded"), "true");
+	const items = itemsOf(menu);
+	assert.deepEqual(items.filter((i) => i.checked).map((i) => i.title), ["1.25×"]);
+	assert.deepEqual(items.filter((i) => i.disabled).map((i) => i.title), ["2.5×", "3×"]);
+	assert.equal(items[items.length - 1].title, "More speeds…");
+	items.find((i) => i.title === "1.5×")?.click?.();
+	assert.deepEqual(calls, ["rate 1.5"]);
+	menu.hide();
+	assert.equal(speed.getAttribute("aria-expanded"), "false");
+});
+
+test("More menu: its items, the sleep submenu, and aria-expanded on the owner", async () => {
+	const { ui, q, calls } = mountPill();
+	const more = q("tmr-tts-more");
+	ui.update(state({ status: "playing", autoTurn: false }));
+	shownMenus.length = 0;
+	click(more);
+	const menu = shownMenus[0];
+	assert.equal(more.getAttribute("aria-expanded"), "true");
+	const items = itemsOf(menu);
+	assert.deepEqual(items.map((i) => i.title), ["Voice…", "Sleep timer…", "Turn pages automatically", "Stop", "Read aloud settings…"]);
+	assert.equal(items[2].checked, false);
+	items[0].click?.();
+	items[2].click?.();
+	items[3].click?.();
+	items[4].click?.();
+	assert.deepEqual(calls, ["voice", "autoTurn", "stop", "settings"]);
+	items[1].click?.();
+	await new Promise((r) => window.setTimeout(r, 5));
+	const sleep = shownMenus[shownMenus.length - 1];
+	assert.notEqual(sleep, menu);
+	assert.equal(more.getAttribute("aria-expanded"), "true");
+	const sleepItems = itemsOf(sleep);
+	assert.deepEqual(sleepItems.map((i) => i.title), ["Off", "5 minutes", "10 minutes", "15 minutes", "30 minutes", "45 minutes", "60 minutes", "End of chapter"]);
+	assert.equal(sleepItems[0].checked, true);
+	sleepItems[3].click?.();
+	assert.equal(calls[calls.length - 1], `sleep ${JSON.stringify({ kind: "minutes", minutes: 15 })}`);
+	sleep.hide();
+	assert.equal(more.getAttribute("aria-expanded"), "false");
+});
+
+test("pillRect: null while idle, a rectangle while the pill shows", () => {
+	const { ui, q } = mountPill();
+	ui.update(state());
+	assert.equal(ui.pillRect(), null);
+	ui.update(state({ status: "playing" }));
+	const pill = q("tmr-tts-player");
+	// linkedom does no layout: give the pill a box.
+	(pill as unknown as { getBoundingClientRect: () => DOMRect }).getBoundingClientRect = () =>
+		({ top: 669, bottom: 718, left: 10, right: 380, width: 370, height: 49 }) as DOMRect;
+	assert.deepEqual(ui.pillRect() && { top: ui.pillRect()?.top, bottom: ui.pillRect()?.bottom }, { top: 669, bottom: 718 });
+});
+
+test("narrow pane: the root is marked at 550px or less, whatever the window width", () => {
+	const dom = obsidianDom();
+	const root = dom.root();
+	let width = 420;
+	(root as unknown as { getBoundingClientRect: () => DOMRect }).getBoundingClientRect = () => ({ width }) as DOMRect;
+	let fire: (() => void) | null = null;
+	let disconnected = 0;
+	(dom.window as unknown as Record<string, unknown>).ResizeObserver = class {
+		constructor(cb: () => void) { fire = cb; }
+		observe(): void {}
+		disconnect(): void { disconnected++; }
+	};
+	const ui = new PlayerUi({} as PlayerActions, {} as never);
+	const shell = new Component();
+	shell.load();
+	ui.mount(root, shell);
+	assert.ok(root.hasClass("tmr-tts-narrow"));
+	width = 900;
+	(fire as unknown as () => void)();
+	assert.ok(!root.hasClass("tmr-tts-narrow"));
+	width = 550;
+	(fire as unknown as () => void)();
+	assert.ok(root.hasClass("tmr-tts-narrow"));
+	shell.unload();
+	assert.equal(disconnected, 1);
+});
+
+/* ── Settings page helpers ───────────────────────────────────────────────── */
+
+function appWith(readAloud: ReadAloudSettings, aiProviders: unknown[]): never {
+	return { plugins: { plugins: { "reader-aloud": { settings: { readAloud, aiProviders } } } } } as never;
+}
+
+test("API key pre-fill takes only a provider on https://openrouter.ai itself", () => {
+	const ra: ReadAloudSettings = { ...DEFAULT_READ_ALOUD };
+	const look = (endpoint: string): string => existingOpenRouterKeyId(appWith(ra, [{ endpoint, apiKeyId: "k1" }]), ra);
+	assert.equal(look("https://openrouter.ai/api/v1"), "k1");
+	assert.equal(look("https://OpenRouter.AI/api/v1"), "k1");
+	// Look-alike host, a path match, plain http and nonsense are not OpenRouter.
+	assert.equal(look("https://openrouter.ai.my-proxy.example/api"), "");
+	assert.equal(look("https://proxy.example/openrouter.ai/v1"), "");
+	assert.equal(look("http://openrouter.ai/api/v1"), "");
+	assert.equal(look("openrouter.ai"), "");
+	// The first real one wins over an earlier look-alike.
+	const app = appWith(ra, [
+		{ endpoint: "https://proxy.example/openrouter.ai/", apiKeyId: "proxy" },
+		{ endpoint: "https://openrouter.ai/api/v1", apiKeyId: "real" },
+	]);
+	assert.equal(existingOpenRouterKeyId(app, ra), "real");
+	// Another plugin's settings object is never used.
+	assert.equal(existingOpenRouterKeyId(appWith({ ...ra }, [{ endpoint: "https://openrouter.ai/api/v1", apiKeyId: "x" }]), ra), "");
+});
+
+test("server address help: iPhone and iPad get a .local example the page accepts; Android keeps the numeric one", () => {
+	const ios = endpointHint({ os: "ios", mobile: true, phone: true }, "http://localhost:8880/v1");
+	assert.equal(ios.placeholder, "http://my-mac.local:8880/v1");
+	assert.match(ios.desc, /my-mac\.local:8880\/v1/);
+	assert.doesNotMatch(ios.desc + ios.placeholder, /192\.168/);
+	const android = endpointHint({ os: "android", mobile: true, phone: true }, "http://localhost:8880/v1");
+	assert.equal(android.placeholder, "http://192.168.1.20:8880/v1");
+	const mac = endpointHint({ os: "mac", mobile: false, phone: false }, "http://localhost:11434/v1");
+	assert.equal(mac.placeholder, "http://localhost:11434/v1");
+});
+
+test("OpenRouter voice row shows the catalogue name, or the id for a typed voice", () => {
+	const model = { voices: [{ id: "af_heart", name: "Heart (US English, female)" }, { id: "bare", name: "" }] };
+	assert.equal(voiceLabel(model, "af_heart"), "Heart (US English, female)");
+	assert.equal(voiceLabel(model, "bare"), "bare");
+	assert.equal(voiceLabel(model, "typed-voice"), "typed-voice");
+	assert.equal(voiceLabel(null, "af_heart"), "af_heart");
+	assert.equal(voiceLabel(model, null), "No voice chosen");
+});
+
+/* ── Voice picker headings ───────────────────────────────────────────────── */
+
+test("voice picker: a current voice moved to the top is labelled Current, and no group heading repeats", () => {
+	// A current French voice moved above the English group.
+	const shown = [
+		{ group: "Other languages" },
+		{ group: "English" }, { group: "English" },
+		{ group: "Other languages" }, { group: "Other languages" },
+		{ group: "Less suited to books" },
+	];
+	const heads = shown.map((_, i) => voiceGroupHeading(shown, i, true)).filter((h) => h);
+	assert.deepEqual(heads, ["Current voice", "English", "Other languages", "Less suited to books"]);
+	// A current English voice moved first: the English group still gets its heading.
+	const mine = [{ group: "English" }, { group: "English" }, { group: "Other languages" }];
+	assert.deepEqual(mine.map((_, i) => voiceGroupHeading(mine, i, true)), ["Current voice", "English", "Other languages"]);
+	// Nothing reordered: plain group headings.
+	assert.deepEqual(mine.map((_, i) => voiceGroupHeading(mine, i, false)), ["English", "", "Other languages"]);
+	assert.equal(voiceGroupHeading(mine, 9, false), "");
 });

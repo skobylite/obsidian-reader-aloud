@@ -3,6 +3,7 @@
 
 import { Platform } from "obsidian";
 import type { App } from "obsidian";
+import { LOCAL_PRESETS as PRESET_INFO } from "./catalog";
 import { DEFAULT_DEVICE, DEFAULT_READ_ALOUD, RATE_MAX, RATE_MIN } from "./types";
 import type {
 	DeviceSettings, DeviceStore, HighlightMode, LastStop, LocalPreset, LocalServerSettings,
@@ -142,7 +143,12 @@ export function normaliseDevice(raw: unknown, platform: PlatformInfo): DeviceSet
 	const base = copyDevice(DEFAULT_DEVICE);
 	// Android's WebView has no speechSynthesis, so a system default would never speak.
 	if (platform.os === "android") base.source = "openrouter";
-	return normaliseDeviceOnto(base, raw);
+	const out = normaliseDeviceOnto(base, raw);
+	// localhost on a phone or tablet means the device itself: a preset's default address is wrong there.
+	if (platform.mobile && LOCAL_PRESETS.some((p) => PRESET_INFO[p].endpoint && PRESET_INFO[p].endpoint === out.local.endpoint)) {
+		out.local.endpoint = "";
+	}
+	return out;
 }
 
 /* ── Store ────────────────────────────────────────────────────────────────── */

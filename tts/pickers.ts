@@ -24,30 +24,6 @@ function voiceKey(lang: string): string {
 	return !p || p === "und" ? "*" : p;
 }
 
-interface PersistingPlugin {
-	settings?: { readAloud?: unknown };
-	persistSettings?: () => unknown;
-}
-
-/** Writes data.json through the plugin that owns these settings. The picker contract carries no
- *  persist hook, so the plugin is found by its settings object rather than by an id. */
-function persistSynced(env: EngineEnv): void {
-	const plugins = (env.app as unknown as { plugins?: { plugins?: Record<string, PersistingPlugin> } }).plugins?.plugins;
-	if (!plugins) return;
-	const target = env.settings();
-	for (const id of Object.keys(plugins)) {
-		const plugin = plugins[id];
-		if (plugin?.settings?.readAloud === target && typeof plugin.persistSettings === "function") {
-			try {
-				void plugin.persistSettings();
-			} catch (e) {
-				console.error("Reader Aloud: saving settings failed", e);
-			}
-			return;
-		}
-	}
-}
-
 function safeRun(fn: () => void): void {
 	try {
 		fn();
@@ -137,6 +113,8 @@ class VoicePickerModal extends SuggestModal<VoiceRow> {
 	private rows: VoiceRow[] = [];
 	/** The last list handed to the chooser, so group labels follow the filter. */
 	private shown: VoiceRow[] = [];
+	/** The current voice was moved to the top of `shown`, out of its group. */
+	private currentFirst = false;
 	private loaded = false;
 	private closed = false;
 	private freeText: boolean;
@@ -279,9 +257,13 @@ class VoicePickerModal extends SuggestModal<VoiceRow> {
 		const q = query.trim();
 		const list = this.rows.filter((r) => matches(q, r.name, r.id, r.detail));
 		// Selecting the current voice first makes Enter a no-op and Tab a sample of what is in use.
+		this.currentFirst = false;
 		if (!q) {
 			const at = list.findIndex((r) => r.current);
-			if (at > 0) list.unshift(list.splice(at, 1)[0]);
+			if (at > 0) {
+				list.unshift(list.splice(at, 1)[0]);
+				this.currentFirst = true;
+			}
 		}
 		if (this.loaded && this.freeText && q && !this.rows.some((r) => r.id === q)) {
 			list.push({ id: q, name: `Use “${q}” as the voice`, detail: "", group: "", free: true, system: null, current: false });
@@ -293,15 +275,17 @@ class VoicePickerModal extends SuggestModal<VoiceRow> {
 	renderSuggestion(row: VoiceRow, el: HTMLElement): void {
 		this.rowOf.set(el, row);
 		el.addClass("tmr-tts-pick-row");
-		const index = this.shown.indexOf(row);
-		const prev = index > 0 ? this.shown[index - 1] : null;
-		if (row.group && (!prev || prev.group !== row.group)) el.createDiv({ cls: "tmr-tts-pick-group", text: row.group });
+		const heading = voiceGroupHeading(this.shown, this.shown.indexOf(row), this.currentFirst);
+		// Visual only: the heading is inside the row, and would otherwise be read as part of its name.
+		if (heading) el.createDiv({ cls: "tmr-tts-pick-group", text: heading, attr: { "aria-hidden": "true" } });
 		const line = el.createDiv({ cls: "tmr-tts-pick-line" });
 		const text = line.createDiv({ cls: "tmr-tts-pick-text" });
-		text.createDiv({ cls: "tmr-tts-pick-name", text: row.name });
+		const name = text.createDiv({ cls: "tmr-tts-pick-name", text: row.name });
 		if (row.detail) text.createDiv({ cls: "tmr-tts-pick-detail", text: row.detail });
 		if (row.current) {
-			const mark = line.createSpan({ cls: "tmr-tts-pick-current", attr: { "aria-label": "Current voice" } });
+			// Screen readers skip an aria-label on a plain span; real text is read with the name.
+			name.createSpan({ cls: "tmr-tts-sr-only", text: " (current)" });
+			const mark = line.createSpan({ cls: "tmr-tts-pick-current", attr: { "aria-hidden": "true" } });
 			setIcon(mark, "check");
 		}
 		const btn = line.createEl("button", {
@@ -360,7 +344,6 @@ class VoicePickerModal extends SuggestModal<VoiceRow> {
 		} else if (this.source === "openrouter") {
 			const settings = this.env.settings();
 			settings.openrouterVoices = { ...settings.openrouterVoices, [key]: row.id };
-			persistSynced(this.env);
 		} else {
 			const local = this.env.device.get().local;
 			this.env.device.update({ local: { ...local, voices: { ...local.voices, [key]: row.id } } });
@@ -369,7 +352,18 @@ class VoicePickerModal extends SuggestModal<VoiceRow> {
 	}
 }
 
-/** Choose a voice of the current voice source for this language. `onChanged` runs after a choice is stored. */
+/** The heading drawn above row `index`, or "" for none. A current voice moved to the top is labelled
+ *  "Current voice", and the row after it starts its own group again. */
+export function voiceGroupHeading(shown: readonly { group: string }[], index: number, currentFirst: boolean): string {
+	const row = shown[index];
+	if (!row) return "";
+	if (currentFirst && index === 0) return "Current voice";
+	const prev = index > 0 && !(currentFirst && index === 1) ? shown[index - 1] : null;
+	return row.group && (!prev || prev.group !== row.group) ? row.group : "";
+}
+
+/** Choose a voice of the current voice source for this language. `onChanged` runs after a choice is stored;
+ *  an OpenRouter voice lives in the synced settings, so the caller saves data.json there. */
 export function openVoicePicker(env: EngineEnv, lang: string, onChanged: () => void): void {
 	new VoicePickerModal(env.app, env, lang, onChanged).open();
 }
@@ -419,7 +413,7 @@ class ModelPickerModal extends SuggestModal<ModelInfo> {
 		el.addClass("tmr-tts-pick-row");
 		const line = el.createDiv({ cls: "tmr-tts-pick-line" });
 		const text = line.createDiv({ cls: "tmr-tts-pick-text" });
-		text.createDiv({ cls: "tmr-tts-pick-name", text: model.name || model.id });
+		const name = text.createDiv({ cls: "tmr-tts-pick-name", text: model.name || model.id });
 		text.createDiv({ cls: "tmr-tts-pick-detail", text: `${model.id} · ${hourlyCostLabel(model)}` });
 		const badges = text.createDiv({ cls: "tmr-tts-pick-badges" });
 		if (model.wordTimestamps) badges.createSpan({ cls: "tmr-tts-badge", text: "Word timing" });
@@ -427,7 +421,8 @@ class ModelPickerModal extends SuggestModal<ModelInfo> {
 		if (model.expires) badges.createSpan({ cls: "tmr-tts-badge mod-warning", text: `Expires ${model.expires}` });
 		if (!badges.childElementCount) badges.remove();
 		if (model.id === this.env.settings().openrouterModel) {
-			const mark = line.createSpan({ cls: "tmr-tts-pick-current", attr: { "aria-label": "Current model" } });
+			name.createSpan({ cls: "tmr-tts-sr-only", text: " (current)" });
+			const mark = line.createSpan({ cls: "tmr-tts-pick-current", attr: { "aria-hidden": "true" } });
 			setIcon(mark, "check");
 		}
 	}
@@ -444,12 +439,11 @@ class ModelPickerModal extends SuggestModal<ModelInfo> {
 			}
 		}
 		settings.openrouterVoices = kept;
-		persistSynced(this.env);
 		safeRun(this.onChanged);
 	}
 }
 
-/** Choose the OpenRouter model. `onChanged` runs after a choice is stored. */
+/** Choose the OpenRouter model. `onChanged` runs after a choice is stored; the caller saves data.json there. */
 export function openModelPicker(env: EngineEnv, onChanged: () => void): void {
 	new ModelPickerModal(env.app, env, onChanged).open();
 }

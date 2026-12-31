@@ -630,7 +630,11 @@ function helpGroups(touch: boolean, settings: GlossHostSettings): { heading: str
 		{
 			heading: "Listening",
 			rows: touch
-				? [{ icon: "headphones", desc: "Listen; the player stays at the bottom while you read" }]
+				? [
+					{ icon: "headphones", desc: "Listen; the player stays on screen while you read" },
+					// A tablet may have a keyboard, where P works as on a computer.
+					...(Platform.isTablet ? [{ key: "p", desc: "With a keyboard: play or pause" }] : []),
+				]
 				: [
 					{ key: "p", desc: "Play or pause" },
 					{ key: "Shift P", desc: "Stop" },
@@ -1167,7 +1171,7 @@ export class ReaderView extends ItemView {
 		const inContent = (spine: number) => `:scope > .tmr-unit > .tmr-spine-item[data-spine-index="${spine}"]`;
 		let topLevel: { book: EpubBook; bySpine: number[] } | null = null;
 		let showing = false;
-		return {
+		const host: ReadAloudHost = {
 			app: this.app,
 			settings: () => this.plugin.settings.readAloud,
 			persistSettings: () => {
@@ -1197,6 +1201,8 @@ export class ReaderView extends ItemView {
 			bookLanguage: () => this.book?.language ?? null,
 			spineCount: () => this.book?.spine.length ?? 0,
 			isNavSpine: (spine) => !!this.book?.spine[spine]?.properties?.split(/\s+/).includes("nav"),
+			isNonLinearSpine: (spine) => !!this.book?.spine[spine]?.nonLinear,
+			recordVoicePosition: (path, spine, range) => this.recordVoicePosition(path, spine, range),
 			topLevelSection: (spine) => {
 				const book = this.book;
 				if (!book) return 0;
@@ -1320,6 +1326,49 @@ export class ReaderView extends ItemView {
 			clearSelection: () => this.dismissGloss(),
 			isShown: () => this.containerEl.isShown(),
 		};
+		return host;
+	}
+
+	/** reader-aloud: store the spoken place as this book's reading position, without moving the
+	 *  page, so a book reopened after listening behind a locked screen opens where the voice was.
+	 *  `path` is the book the voice read: a stop while another book is opening in this tab is ignored.
+	 *  `range` is in the live page, or in the inert parse of a spine item that is not mounted. */
+	private recordVoicePosition(path: string, spine: number, range: Range): void {
+		if (!path || path !== this.currentFile?.path || !this.book) return;
+		const start = range.startContainer;
+		const node = start.nodeType === Node.ELEMENT_NODE ? start as Element : start.parentElement;
+		if (!node) return;
+		let el: HTMLElement | null = null;
+		let para: string | undefined;
+		const live = node.closest<HTMLElement>("[data-para-id]");
+		if (live && this.contentNode?.contains(live)) {
+			el = live;
+			para = live.dataset.paraId;
+		} else {
+			// Not mounted: number the paragraphs as OffsetMap.prepareUnit does when the item mounts.
+			const item = node.closest<HTMLElement>(".tmr-spine-item");
+			if (!item || item.getAttribute("data-spine-index") !== String(spine) || this.contentNode?.contains(item)) return;
+			const blocks = Array.from(item.querySelectorAll<HTMLElement>(REGISTERABLE_BLOCK_SELECTOR)).filter((b) => isRegisterableBlock(b));
+			for (let i = blocks.length - 1; i >= 0; i--) {
+				if (blocks[i].contains(node)) {
+					el = blocks[i];
+					para = `s${spine}-p${i}`;
+					break;
+				}
+			}
+		}
+		if (!el || !para || !para.startsWith(`s${spine}-`)) return;
+		const before = el.ownerDocument.createRange();
+		before.setStart(el, 0);
+		before.setEnd(range.startContainer, range.startOffset);
+		const entry = this.offsetMap.get(para);
+		const text = entry && entry.element === el ? entry.text : el.textContent ?? "";
+		const length = entry && entry.element === el ? this.offsetMap.charLength(para) : text.length;
+		const char = Math.min(before.toString().length, Math.max(0, length - 1));
+		const prefix = text.replace(/\s+/g, " ").trim().slice(0, ANCHOR_PREFIX_LEN);
+		const existing = this.plugin.settings.bookPositions[path] ?? {};
+		this.plugin.settings.bookPositions[path] = { ...existing, anchor: { para, prefix, char }, lastRead: Date.now() };
+		void this.plugin.persistSettings();
 	}
 
 	/** reader-aloud: the open book's language tag, for voice lists and samples in settings. */
@@ -6834,7 +6883,18 @@ export default class ThirdMindReader extends Plugin {
 	 *  Held so settings changes and the pane command can reach attached PDFs. */
 	private pdfGloss: PdfGlossManager | null = null;
 
+	/** reader-aloud: onload stopped because Third Mind Reader is on; onunload must leave its page state alone. */
+	private blockedByUpstream = false;
+
 	async onload(): Promise<void> {
+		// reader-aloud: Third Mind Reader registers the same view type and file extensions, and
+		// Obsidian throws on a second registration. Stop before changing anything instead.
+		const views = (this.app as unknown as { viewRegistry?: { viewByType?: Record<string, unknown> } }).viewRegistry?.viewByType;
+		if (views && Object.prototype.hasOwnProperty.call(views, READER_VIEW_TYPE)) {
+			new Notice("Turn off Third Mind Reader, then reload Reader Aloud.");
+			this.blockedByUpstream = true;
+			return;
+		}
 		await this.loadSettings();
 		this.applyBodyClasses();
 		this.librarySetupPending = !this.hasSeen("library-setup");
@@ -7224,6 +7284,8 @@ export default class ThirdMindReader extends Plugin {
 	}
 
 	onunload(): void {
+		// reader-aloud: nothing was set up, and the body class belongs to Third Mind Reader.
+		if (this.blockedByUpstream) return;
 		disposeReadAloud(); // reader-aloud: module-level speech, highlights and device store
 		disposeCapitals();
 		invalidateMetaCache();

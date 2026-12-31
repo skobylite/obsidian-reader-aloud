@@ -50,6 +50,9 @@ const TEXT = {
 	endpointDesc: "Base address ending in /v1, such as http://localhost:8880/v1.",
 	endpointDescMobile: "Base address ending in /v1. On a phone or tablet, localhost means this device, so use your computer's "
 		+ "address on the network, such as http://192.168.1.20:8880/v1.",
+	// iPhone and iPad refuse plain http to a numeric address (endpointProblem), so suggest a .local name there.
+	endpointDescIos: "Base address ending in /v1. On iPhone and iPad, localhost means this device, so use your computer's "
+		+ "name on the network, such as http://my-mac.local:8880/v1.",
 	localModelDesc: "Model name the server expects.",
 	localVoiceDesc: "Voice name the server expects. Leave empty for the default.",
 	formatDesc: "Auto asks for MP3.",
@@ -69,6 +72,19 @@ const HIGHLIGHT_LABEL: Record<HighlightMode, string> = { both: "Words and senten
 const FORMAT_LABEL: Record<LocalServerSettings["format"], string> = { auto: "Auto", mp3: "MP3", wav: "WAV", pcm: "PCM" };
 const PRESETS: readonly LocalPreset[] = ["kokoro", "ollama", "custom"];
 const MOBILE_ENDPOINT_EXAMPLE = "http://192.168.1.20:8880/v1";
+const IOS_ENDPOINT_EXAMPLE = "http://my-mac.local:8880/v1";
+
+/** The help text and placeholder for the server address on this platform. */
+export function endpointHint(platform: EngineEnv["platform"], presetEndpoint: string): { desc: string; placeholder: string } {
+	if (platform.os === "ios") return { desc: TEXT.endpointDescIos, placeholder: IOS_ENDPOINT_EXAMPLE };
+	if (platform.mobile) return { desc: TEXT.endpointDescMobile, placeholder: MOBILE_ENDPOINT_EXAMPLE };
+	return { desc: TEXT.endpointDesc, placeholder: presetEndpoint || DEFAULT_DEVICE.local.endpoint };
+}
+
+/** playSample with a start callback. A sample.ts without the fourth argument ignores it. */
+const playSampleWithStart: (env: EngineEnv, text: string, lang: string, onStart?: () => void) => Promise<string | null> = playSample;
+/** True once sample.ts calls the start callback (it then declares a fourth parameter). */
+const SAMPLE_REPORTS_START = playSample.length >= 4;
 
 /** Windows that already stop a sample when they close. */
 const watchedWindows = new WeakSet<Window>();
@@ -241,7 +257,7 @@ class ReadAloudPage {
 			?? defaultVoiceFor(model, settings.openrouterModel, lang);
 		const voiceRow = row("Voice");
 		voiceRow.setDesc(createFragment((f) => {
-			f.createDiv({ cls: "tmr-tts-settings-strong", text: model?.voiceRule === "never" ? "This model has one voice" : voice ?? "No voice chosen" });
+			f.createDiv({ cls: "tmr-tts-settings-strong", text: model?.voiceRule === "never" ? "This model has one voice" : voiceLabel(model, voice) });
 			f.createDiv({ text: TEXT.voiceDesc });
 		}));
 		if (model?.voiceRule !== "never") {
@@ -273,7 +289,8 @@ class ReadAloudPage {
 			});
 		});
 
-		const endpointRow = row("Server address", platform.mobile ? TEXT.endpointDescMobile : TEXT.endpointDesc);
+		const hint = endpointHint(platform, preset.endpoint);
+		const endpointRow = row("Server address", hint.desc);
 		const problemEl = endpointRow.descEl.createDiv({ cls: "tmr-tts-settings-problem", attr: { role: "status", "aria-live": "polite" } });
 		const showProblem = (value: string): void => {
 			const msg = value.trim() ? endpointProblem(normaliseEndpoint(value), platform, !!this.host.device.get().local.apiKeyId) : null;
@@ -281,7 +298,7 @@ class ReadAloudPage {
 			problemEl.toggleClass("tmr-hidden", !msg);
 		};
 		endpointRow.addText((t) => {
-			t.setPlaceholder(platform.mobile ? MOBILE_ENDPOINT_EXAMPLE : (preset.endpoint || DEFAULT_DEVICE.local.endpoint));
+			t.setPlaceholder(hint.placeholder);
 			t.setValue(local.endpoint);
 			t.inputEl.setAttr("data-tts-focus", "endpoint");
 			t.inputEl.setAttr("spellcheck", "false");
@@ -399,8 +416,13 @@ class ReadAloudPage {
 				playing = true;
 				watchWindow(b.buttonEl);
 				resultEl.addClass("tmr-hidden");
-				b.setButtonText("Playing…");
-				void playSample(this.env, "", this.lang()).then((message) => {
+				// A server voice can take many seconds before the first sound. Without a start
+				// callback in sample.ts there is no way to tell, so say what a press does.
+				b.setButtonText(SAMPLE_REPORTS_START ? "Loading…" : "Stop sample");
+				const onStart = (): void => {
+					if (playing && b.buttonEl.isConnected) b.setButtonText("Stop sample");
+				};
+				void playSampleWithStart(this.env, "", this.lang(), onStart).then((message) => {
 					playing = false;
 					if (!b.buttonEl.isConnected) return;
 					b.setButtonText("Play sample");
@@ -505,17 +527,33 @@ interface ProviderLike {
 	apiKeyId?: unknown;
 }
 
+/** True only for an https address on openrouter.ai itself, not a look-alike host or a path. */
+function isOpenRouterHost(endpoint: string): boolean {
+	try {
+		const url = new URL(endpoint);
+		return url.protocol === "https:" && url.hostname.toLowerCase() === "openrouter.ai";
+	} catch {
+		return false;
+	}
+}
+
 /** The key id of an OpenRouter AI provider in the same plugin's settings, if there is one. */
-function existingOpenRouterKeyId(app: App, readAloud: ReadAloudSettings): string {
+export function existingOpenRouterKeyId(app: App, readAloud: ReadAloudSettings): string {
 	const plugins = (app as unknown as { plugins?: { plugins?: Record<string, { settings?: { readAloud?: unknown; aiProviders?: unknown } }> } }).plugins?.plugins;
 	if (!plugins) return "";
 	for (const id of Object.keys(plugins)) {
 		const s = plugins[id]?.settings;
 		if (!s || s.readAloud !== readAloud || !Array.isArray(s.aiProviders)) continue;
 		for (const p of s.aiProviders as ProviderLike[]) {
-			if (typeof p?.endpoint === "string" && p.endpoint.indexOf("openrouter.ai") >= 0
+			if (typeof p?.endpoint === "string" && isOpenRouterHost(p.endpoint)
 				&& typeof p.apiKeyId === "string" && p.apiKeyId) return p.apiKeyId;
 		}
 	}
 	return "";
+}
+
+/** The catalogue name of the chosen voice, or its id when it was typed or the list lacks it. */
+export function voiceLabel(model: { voices: readonly { id: string; name: string }[] } | null | undefined, voice: string | null | undefined): string {
+	if (!voice) return "No voice chosen";
+	return model?.voices.find((v) => v.id === voice)?.name || voice;
 }

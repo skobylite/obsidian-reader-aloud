@@ -45,11 +45,28 @@ function normTag(tag: string): string {
 	return tag.trim().replace(/_/g, "-").toLowerCase();
 }
 
-// Private copy of text.primaryLang so this module has no runtime dependency.
-function primary(tag: string): string {
+/** ISO 639-2 codes (B and T forms) that have a two-letter code. Older EPUB 2 files use them. */
+const THREE_TO_TWO: Record<string, string> = {
+	eng: "en", fre: "fr", fra: "fr", ger: "de", deu: "de", spa: "es", ita: "it", por: "pt", rus: "ru",
+	jpn: "ja", chi: "zh", zho: "zh", dut: "nl", nld: "nl", ara: "ar", kor: "ko", pol: "pl", swe: "sv",
+	tur: "tr", dan: "da", nor: "no", nob: "nb", nno: "nn", fin: "fi", gre: "el", ell: "el", heb: "he",
+	hin: "hi", hun: "hu", cze: "cs", ces: "cs", slo: "sk", slk: "sk", rum: "ro", ron: "ro", ukr: "uk",
+	bul: "bg", hrv: "hr", srp: "sr", cat: "ca", wel: "cy", cym: "cy", gle: "ga", ice: "is", isl: "is",
+	ind: "id", may: "ms", msa: "ms", tha: "th", vie: "vi", per: "fa", fas: "fa", lat: "la", baq: "eu",
+	eus: "eu", glg: "gl", est: "et", lav: "lv", lit: "lt", slv: "sl", afr: "af",
+};
+
+/** The primary language subtag, with a three-letter code mapped to its two-letter form ("eng" is "en"). */
+export function primaryLanguage(tag: string): string {
 	const t = normTag(tag);
 	const at = t.indexOf("-");
-	return at < 0 ? t : t.slice(0, at);
+	const p = at < 0 ? t : t.slice(0, at);
+	return THREE_TO_TWO[p] ?? p;
+}
+
+// Private copy of text.primaryLang so this module has no runtime dependency.
+function primary(tag: string): string {
+	return primaryLanguage(tag);
 }
 
 function sameLang(a: string, b: string): boolean {

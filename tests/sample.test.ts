@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Modal, SuggestModal } from "obsidian";
+import { Modal } from "obsidian";
 import type { DeviceSettings, DeviceStore, EngineEnv, ReadAloudSettings } from "../tts/types";
 import { DEFAULT_DEVICE, DEFAULT_READ_ALOUD } from "../tts/types";
 import { onBeforeSample, playSample, sampleErrorText, stopSample } from "../tts/sample";
@@ -76,13 +76,8 @@ g.SpeechSynthesisUtterance = class {
 	constructor(public text: string) {}
 };
 
-// The Node stand-ins build no modal machinery; give the pickers what Obsidian's modals have.
+// The stub's modals have the members the pickers use; keep the modal that open() was called on.
 const proto = Modal.prototype as unknown as Record<string, unknown>;
-proto.onOpen = function (): void {};
-proto.onClose = function (): void {};
-const sproto = SuggestModal.prototype as unknown as Record<string, unknown>;
-sproto.scope = { register: (): void => undefined };
-sproto.inputEl = { dispatchEvent: (): boolean => true };
 let opened: unknown = null;
 proto.open = function (this: unknown): void {
 	// eslint-disable-next-line @typescript-eslint/no-this-alias -- the test keeps the modal that open() was called on
@@ -129,6 +124,18 @@ test("a sample speaks once, at the device rate and volume, and resolves null at 
 	synth.end();
 	assert.equal(await p, null);
 	onBeforeSample(null);
+});
+
+test("R-UI-1: onStart runs once, when the sample's sound starts", async () => {
+	const { env } = makeEnv();
+	let started = 0;
+	const p = playSample(env, "Hello.", "en", () => started++);
+	assert.equal(started, 0);
+	synth.start();
+	assert.equal(started, 1);
+	synth.end();
+	assert.equal(await p, null);
+	assert.equal(started, 1);
 });
 
 test("the sample text is cut at 160 characters on a word boundary", async () => {
@@ -180,12 +187,11 @@ test("no sample starts while the document is hidden", async () => {
 	assert.equal(msg, "Bring Obsidian to the front to hear a sample.");
 });
 
-test("a server sample that cannot reach its server returns a sentence to show", async () => {
+test("a server sample that cannot play returns the engine's sentence, not an empty or raw text", async () => {
 	const { env } = makeEnv({ source: "local" });
 	const msg = await playSample(env, "x", "en");
-	// The stub requestUrl always fails, so the private server engine reports why.
-	assert.equal(typeof msg, "string");
-	assert.notEqual(msg, "Samples for server voices are not ready yet.");
+	// Under Node there is no audio element, so the private server engine reports that the audio cannot play.
+	assert.equal(msg, "Server audio could not play.");
 	stopSample();
 });
 
@@ -284,7 +290,7 @@ test("local voice picker offers a free-text row and stores it per device", async
 	picker.onClose();
 });
 
-test("model picker: a choice is stored, persisted, and voices the model lacks are cleared", () => {
+test("model picker: a choice is stored, handed to the caller to save once, and voices the model lacks are cleared", () => {
 	const { env, settings, persisted } = makeEnv({ source: "openrouter" });
 	settings.openrouterModel = "other/model";
 	settings.openrouterVoices = { en: "af_heart", fr: "not-a-kokoro-voice" };
@@ -299,13 +305,15 @@ test("model picker: a choice is stored, persisted, and voices the model lacks ar
 	picker.onChooseSuggestion(kokoro, null);
 	assert.equal(settings.openrouterModel, "hexgrad/kokoro-82m");
 	assert.deepEqual(settings.openrouterVoices, { en: "af_heart" });
-	assert.equal(persisted(), 1);
+	// The picker writes nothing itself: the caller's onChanged is the one save.
+	assert.equal(persisted(), 0);
 	assert.equal(changed, 1);
 });
 
 test("OpenRouter voice picker lists the model's voices and stores the choice in the synced settings", async () => {
 	const { env, settings, persisted } = makeEnv({ source: "openrouter" });
-	openVoicePicker(env, "en-GB", () => undefined);
+	let changed = 0;
+	openVoicePicker(env, "en-GB", () => { changed++; });
 	const picker = opened as PickerLike<{ id: string; group: string }>;
 	picker.onOpen();
 	await tick();
@@ -315,6 +323,7 @@ test("OpenRouter voice picker lists the model's voices and stores the choice in 
 	const bella = rows.find((r) => r.id === "af_bella") ?? rows[1];
 	picker.onChooseSuggestion(bella, null);
 	assert.equal(settings.openrouterVoices.en, bella.id);
-	assert.equal(persisted(), 1);
+	assert.equal(persisted(), 0);
+	assert.equal(changed, 1);
 	picker.onClose();
 });

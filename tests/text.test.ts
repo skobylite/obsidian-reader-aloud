@@ -59,6 +59,8 @@ describe("language tags", () => {
 		["", "und"], [null, "und"], [undefined, "und"], ["   ", "und"], ["und", "und"], ["zxx", "und"], ["MUL", "und"],
 		["mis", "und"], ["en-", "und"], ["e", "und"], ["english!", "und"], ["x-private", "und"], ["123", "und"],
 		["en-US-u-ca-gregory", "en-US"], ["de-x-private", "de"], ["zh-Hant-t-en", "zh-Hant"], ["en--US", "und"],
+		// TXT-7: ISO 639-2 codes from older EPUB 2 files become their two-letter code.
+		["eng", "en"], ["fre-CA", "fr-CA"], ["GER", "de"],
 	];
 	for (const [input, want] of cases) {
 		test(`normaliseLang(${JSON.stringify(input)}) = ${want}`, () => assert.equal(normaliseLang(input), want));

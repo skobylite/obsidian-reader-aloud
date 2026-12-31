@@ -2,6 +2,7 @@
 // word timing and skip targets. No DOM and no runtime import of "obsidian", so Node
 // unit tests can load it.
 
+import { primaryLanguage } from "./voices";
 import type { BlockInfo, ChunkPiece, ChunkPolicy, ServerWord, SpeechChunk, TextPos, WordTime } from "./types";
 
 /* ── Language tags ────────────────────────────────────────────────────────── */
@@ -16,7 +17,8 @@ export function normaliseLang(tag: string | null | undefined): string {
 	const cut = raw.search(/-[a-z\d](?:-|$)/i);
 	const m = LANG_RE.exec(cut > 0 ? raw.slice(0, cut) : raw);
 	if (!m) return "und";
-	const language = m[1].toLowerCase();
+	// Three-letter ISO 639-2 codes with a two-letter form ("eng", "fre") use it, as voices.ts does.
+	const language = primaryLanguage(m[1].toLowerCase());
 	if (NO_LANG.indexOf(language) >= 0) return "und";
 	let out = language;
 	if (m[2]) out += "-" + m[2].charAt(0).toUpperCase() + m[2].slice(1).toLowerCase();

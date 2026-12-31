@@ -39,7 +39,12 @@ export interface ControllerDeps {
 	positionOf(blocks: readonly BlockDom[], node: Node, offset: number): { blockKey: string; char: number } | null;
 	/** For the landing rect handed to host.showSpine. */
 	firstRect(range: Range): DOMRect | null;
-	ui(actions: PlayerActions): { mount(root: HTMLElement, shell: Component): void; update(state: PlayerState): void };
+	ui(actions: PlayerActions): {
+		mount(root: HTMLElement, shell: Component): void;
+		update(state: PlayerState): void;
+		/** Where the player pill sits on screen; null while it is hidden. */
+		pillRect?(): DOMRect | null;
+	};
 	/** Clock for the age of a selection captured at pointerdown. */
 	now(): number;
 	/** The voice source is not set up. Default: the "Set up a voice" modal. */
@@ -127,6 +132,11 @@ interface Session {
 	point: Point | null;
 	following: boolean;
 	resyncDue: boolean;
+	/** The page should follow the voice but could not (hidden window, page busy): the book position
+	 *  is then the voice's place, not the page's. */
+	behind: boolean;
+	/** The page shown is this page + 1 because the spoken word on this page was under the player pill. */
+	pushedFrom: number | null;
 	stalled: boolean;
 	away: boolean;
 	ahead: Ahead | null;
@@ -160,7 +170,9 @@ const RESTART_DEBOUNCE_MS = 250;
 const RELOCK_DELAY_MS = 400;
 const FLASH_MS = 1200;
 const TICK_MS = 1000;
-const SAVE_EVERY_TICKS = 15;
+const SAVE_EVERY_MS = 15_000;
+/** A longer gap between ticks (a suspended machine) counts as one minute at most. */
+const MAX_TICK_GAP_MS = 60_000;
 const AHEAD_WHEN_LEFT = 5;
 const PREFETCH_COUNT = 2;
 const OFF: SleepChoice = { kind: "off" };
@@ -203,11 +215,13 @@ function serverHost(endpoint: string): string {
 	}
 }
 
-function errorText(err: TtsError, mobile: boolean, source: VoiceSource, endpoint: string): string {
+function errorText(err: TtsError, mobile: boolean, source: VoiceSource, endpoint: string, localKey: boolean): string {
 	const retry = mobile ? "Tap play to try again." : "Press P to try again.";
 	const m = err.message.trim();
 	switch (err.kind) {
-		case "auth": return "Read aloud paused. The server refused the API key. Check it in Read aloud settings.";
+		case "auth": return source === "local" && !localKey
+			? "Read aloud paused. The local server needs an API key. Add one in Read aloud settings."
+			: "Read aloud paused. The server refused the API key. Check it in Read aloud settings.";
 		case "credit": return source === "openrouter"
 			? "Read aloud paused. Your OpenRouter account is out of credit."
 			: "Read aloud paused. The voice server account is out of credit.";
@@ -279,7 +293,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	private flash: string | null = null;
 	private captured: { range: Range | null; at: number } | null = null;
 	private skip: SkipWindow | null = null;
-	private suspended: { pos: TextPos; playing: boolean; reason: PauseReason | null } | null = null;
+	private suspended: { pos: TextPos; playing: boolean; reason: PauseReason | null; sleep: SleepChoice; sleepLeftMs: number } | null = null;
 	private showing = false;
 	private deviceKey: string;
 	private settingsKey: string;
@@ -288,7 +302,11 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	private mediaShown = false;
 
 	private tickTimer: number | null = null;
-	private ticks = 0;
+	/** Listening time since the last lastStop save, and the time of the last tick while playing. */
+	private saveLeftMs = SAVE_EVERY_MS;
+	private lastTickAt: number | null = null;
+	/** The rate the session's sound was last given (speak or setRate). */
+	private appliedRate: number | null = null;
 	private skipTimer: number | null = null;
 	private restartTimer: number | null = null;
 	private relockTimer: number | null = null;
@@ -434,6 +452,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const s = this.session;
 		if (!s) return;
 		s.resyncDue = true;
+		s.pushedFrom = null;
 		this.scheduleFollow();
 	}
 
@@ -452,6 +471,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const s = this.session;
 		if (!s) return;
 		s.following = false;
+		s.behind = false;
+		s.pushedFrom = null;
 		this.clearTimer("relockTimer");
 		this.relockTimer = window.setTimeout(() => {
 			this.relockTimer = null;
@@ -472,7 +493,10 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const s = this.session;
 		if (!s || activeSession !== this) return;
 		const paused = s.status === "paused";
-		this.suspended = { pos: this.stopPos(s), playing: !paused, reason: paused ? s.pauseReason : null };
+		this.suspended = {
+			pos: this.stopPos(s), playing: !paused, reason: paused ? s.pauseReason : null,
+			sleep: this.sleep, sleepLeftMs: this.sleepLeftMs,
+		};
 		this.stopSession(true);
 	}
 
@@ -487,7 +511,14 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		void this.loadPlan(sus.pos.spine, book, engine, sus.pos).then((plan) => {
 			if (this.runId !== run || activeSession || this.host.book() !== book || !plan || plan === LOAD_FAILED) return;
 			const at = posToChunk(plan.chunks, sus.pos);
-			if (at) this.openSession(book, engine, plan, at, sus.playing ? null : sus.reason ?? "user");
+			if (!at) return;
+			this.openSession(book, engine, plan, at, sus.playing ? null : sus.reason ?? "user");
+			// An in-place reload keeps the sleep timer the listener set.
+			if (this.session) {
+				this.sleep = sus.sleep;
+				this.sleepLeftMs = sus.sleepLeftMs;
+				this.render();
+			}
 		});
 	}
 
@@ -550,11 +581,16 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const engine = this.refreshEngine(s);
 		if (!engine) return;
 		engine.prime();
+		// A paused session may be paused by a voice sample: the two must not talk over each other.
+		this.deps.stopSample();
 		const pos = this.firstOnPage();
 		if (!pos) {
 			this.deps.notify(TEXT.nothing);
 			return;
 		}
+		// A skip still collecting presses would undo this newer jump when its window ends.
+		this.clearTimer("skipTimer");
+		this.skip = null;
 		s.following = true;
 		this.restartAt(pos, { play: true });
 	}
@@ -605,6 +641,11 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const blocks = pos ? this.liveBlocks(pos.spine) : null;
 		const plan = pos && blocks ? this.makePlan(pos.spine, blocks, engine, pos) : null;
 		const at = pos && plan ? posToChunk(plan.chunks, pos) : null;
+		if (pos && plan && !at) {
+			// Nothing speakable after the start in its spine item (a selected trailing footnote): the book goes on.
+			this.startAfter(book, engine, pos.spine);
+			return;
+		}
 		if (!plan || !at) {
 			// A primed server engine holds an element in the playing state.
 			engine.stop();
@@ -612,6 +653,39 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			return;
 		}
 		this.openSession(book, engine, plan, at, null);
+	}
+
+	/** Start at the first chunk of the next spine item after `from` that has text; mounted ones without waiting. */
+	private startAfter(book: EpubBook, engine: TtsEngine, from: number): void {
+		const run = this.runId;
+		const nothing = (): void => {
+			engine.stop();
+			this.deps.notify(TEXT.nothing);
+		};
+		let spine = from + 1;
+		for (; spine < this.host.spineCount(); spine++) {
+			if (this.skippedSpine(spine)) continue;
+			const blocks = this.liveBlocks(spine);
+			if (!blocks) break;
+			const plan = this.makePlan(spine, blocks, engine, null);
+			if (plan.chunks.length) {
+				this.openSession(book, engine, plan, { index: 0, char: 0 }, null);
+				return;
+			}
+		}
+		const first = spine;
+		void (async (): Promise<void> => {
+			for (let i = first; i < this.host.spineCount(); i++) {
+				if (this.skippedSpine(i)) continue;
+				const plan = await this.loadPlan(i, book, engine, null);
+				if (this.runId !== run || activeSession || this.host.book() !== book) return;
+				if (plan && plan !== LOAD_FAILED && plan.chunks.length) {
+					this.openSession(book, engine, plan, { index: 0, char: 0 }, null);
+					return;
+				}
+			}
+			nothing();
+		})();
 	}
 
 	private openSession(book: EpubBook, engine: TtsEngine, plan: Plan, at: { index: number; char: number },
@@ -622,7 +696,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			status: "loading", pauseReason: null,
 			plan, index: at.index, fromChar: at.char, char: at.char, word: null,
 			wordPos: chunkToPos(chunk, at.char), token: 0, point: null,
-			following: true, resyncDue: true, stalled: false, away: false, ahead: null, backgrounded: false,
+			following: true, resyncDue: true, behind: false, pushedFrom: null, stalled: false, away: false, ahead: null, backgrounded: false,
 			pending: null, ollamaNoticed: false,
 		};
 		this.session = s;
@@ -803,7 +877,9 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		this.clearTimer("restartTimer");
 		this.ollamaNotice(s, chunk);
 		const device = this.deps.device.get();
-		s.engine.speak({ chunk, fromChar, rate: this.clampRate(device.rate, s.engine), volume: device.volume, token }, this.callbacks);
+		const rate = this.clampRate(device.rate, s.engine);
+		this.appliedRate = rate;
+		s.engine.speak({ chunk, fromChar, rate, volume: device.volume, token }, this.callbacks);
 		// A callback inside speak() may already have moved on, failed or paused.
 		if (s.token !== token || this.session !== s) return;
 		this.deps.painter.setMode(this.host.settings().highlight);
@@ -887,7 +963,10 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			onError: (token, err) => {
 				const s = byToken(token);
 				if (!s || s.status === "paused") return;
-				if (err.kind === "setup") this.setupFailed(s.engine, err);
+				if (err.kind === "setup") {
+					this.saveLastStop(s);
+					this.setupFailed(s.engine, err);
+				}
 				else this.failSession(s, err);
 			},
 		};
@@ -980,7 +1059,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		// A rate or volume change still waiting to restart: the paused sound has the old one.
 		const stale = this.restartTimer !== null;
 		this.clearTimer("restartTimer");
-		const point = { index: s.index, char: p ? p.char : s.fromChar, resumable: !!p && p.resumable && !stale };
+		// While the next spine item loads, the held sound is the clip that already ended: never resumable.
+		const point = { index: s.index, char: p ? p.char : s.fromChar, resumable: !!p && p.resumable && !stale && !s.pending };
 		if (!point.resumable) {
 			this.runId++;
 			// Nothing was being spoken, or the held sound is stale: make sure nothing starts later.
@@ -1008,7 +1088,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		this.setPaused(s, "error", { index: s.index, char: sentenceSpan(chunk, s.char).start, resumable: false });
 		this.saveLastStop(s);
 		const device = this.deps.device.get();
-		this.deps.notify(errorText(err, this.deps.platform.mobile, device.source, device.local.endpoint));
+		this.deps.notify(errorText(err, this.deps.platform.mobile, device.source, device.local.endpoint, !!device.local.apiKeyId));
 		this.render();
 	}
 
@@ -1240,11 +1320,16 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		return ahead;
 	}
 
+	/** Not read on into: the contents page, and a notes file outside the reading order when footnotes are skipped. */
+	private skippedSpine(spine: number): boolean {
+		return this.host.isNavSpine(spine) || (this.host.settings().skipFootnotes && !!this.host.isNonLinearSpine?.(spine));
+	}
+
 	/** A spine item that fails to load is skipped; only when nothing after it loads is that a failure. */
 	private async findPlanAfter(s: Session, from: number, engine: TtsEngine): Promise<Loaded> {
 		let failed = false;
 		for (let spine = from + 1; spine < this.host.spineCount(); spine++) {
-			if (this.host.isNavSpine(spine)) continue;
+			if (this.skippedSpine(spine)) continue;
 			const plan = await this.loadPlan(spine, s.book, engine, null);
 			if (!this.alive(s)) return null;
 			if (plan === LOAD_FAILED) failed = true;
@@ -1302,6 +1387,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const s = this.session;
 		const rate = this.clampRate(Math.round(raw * 20) / 20, s ? s.engine : null);
 		if (rate !== this.deps.device.get().rate) {
+			// onDeviceChange runs inside update(): it must not apply the same rate a second time.
+			if (s) this.appliedRate = rate;
 			this.deps.device.update({ rate });
 			if (s && s.engine.setRate(rate) === "restart") this.needRestart(s);
 		}
@@ -1328,8 +1415,19 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		this.restartTimer = window.setTimeout(() => {
 			this.restartTimer = null;
 			if (!this.alive(s) || s.status === "paused") return;
-			this.restartAt(s.wordPos);
+			this.restartHere(s);
 		}, RESTART_DEBOUNCE_MS);
+	}
+
+	/** Restart where speech is now, or where a pending move is heading (wordPos is still the old place). */
+	private restartHere(s: Session): void {
+		const p = s.pending;
+		if (p) {
+			// A natural advance speaks with the current settings once its spine item loads.
+			if ("at" in p) this.restartAt(p.at);
+			return;
+		}
+		this.restartAt(s.wordPos);
 	}
 
 	private showFlash(text: string): void {
@@ -1367,7 +1465,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		if (s && changed && s.engine.kind === "server" && this.deps.device.get().source === "openrouter") {
 			if (s.status === "paused") this.staleSound(s);
 			else {
-				this.restartAt(s.wordPos);
+				this.playNotices(s, s.plan.chunks[s.index].lang);
+				this.restartHere(s);
 				return;
 			}
 		}
@@ -1389,6 +1488,14 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	private onDeviceChange(): void {
 		const key = this.deviceSignature();
 		const s = this.session;
+		// The settings page writes the rate straight to the device store: apply it to the playing sound.
+		if (s) {
+			const rate = this.clampRate(this.deps.device.get().rate, s.engine);
+			if (rate !== this.appliedRate) {
+				this.appliedRate = rate;
+				if (s.engine.setRate(rate) === "restart") this.needRestart(s);
+			}
+		}
 		if (key === this.deviceKey || !s) {
 			// Rate or volume, maybe from another view: keep this pill current.
 			this.deviceKey = key;
@@ -1409,7 +1516,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			this.render();
 			return;
 		}
-		this.restartAt(s.wordPos);
+		this.playNotices(s, s.plan.chunks[s.index].lang);
+		this.restartHere(s);
 	}
 
 	/** The paused sound no longer matches the settings: drop it so nothing (not even the OS) resumes it. */
@@ -1433,6 +1541,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		this.setAway(s, false);
 		if (!this.host.canAutoTurn() || documentHidden()) {
 			s.resyncDue = true;
+			s.behind = true;
 			return;
 		}
 		const pos = s.wordPos;
@@ -1445,14 +1554,35 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const place = this.host.place();
 		if (page < 0 || !place) {
 			s.resyncDue = true;
+			s.behind = true;
 			return;
 		}
 		s.resyncDue = false;
-		if (page !== place.spread) {
-			void this.host.turnTo(page, place.token).catch(() => {
-				if (this.alive(s)) s.resyncDue = true;
+		s.behind = false;
+		if (s.pushedFrom !== page) s.pushedFrom = null;
+		let target = page;
+		if (s.pushedFrom === page && place.spread === page + 1) {
+			// Already turned past the pill: stay until the voice reaches this page.
+			target = page + 1;
+		} else if (page === place.spread && page + 1 < place.pages && this.underPill(s)) {
+			// The spoken word is on the shown page but under the player pill (phones): show the next page.
+			target = page + 1;
+			s.pushedFrom = page;
+		}
+		if (target !== place.spread) {
+			void this.host.turnTo(target, place.token).catch(() => {
+				if (!this.alive(s)) return;
+				s.resyncDue = true;
+				s.behind = true;
 			});
 		}
+	}
+
+	private underPill(s: Session): boolean {
+		const pill = this.ui.pillRect?.() ?? null;
+		if (!pill) return false;
+		const word = this.wordRect(s);
+		return !!word && word.bottom > pill.top && word.top < pill.bottom && word.right > pill.left && word.left < pill.right;
 	}
 
 	private showVoiceSpine(s: Session): void {
@@ -1461,7 +1591,9 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		s.resyncDue = false;
 		const done = (ok: boolean): void => {
 			this.showing = false;
-			if (this.alive(s) && !ok) s.resyncDue = true;
+			if (!this.alive(s)) return;
+			if (!ok) s.resyncDue = true;
+			s.behind = !ok;
 		};
 		void this.host.showSpine(s.wordPos.spine, () => this.wordRect(s), s.book).then(done, () => done(false));
 	}
@@ -1571,7 +1703,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		return s.status === "paused" && s.point ? chunkToPos(s.plan.chunks[s.point.index], s.point.char) : s.wordPos;
 	}
 
-	private saveLastStop(s: Session): void {
+	/** `fromTick`: the 15 s save while playing, which only writes this device's lastStop. */
+	private saveLastStop(s: Session, fromTick = false): void {
 		if (!s.path) return;
 		const pos = this.stopPos(s);
 		const block = s.plan.blocks.find((b) => b.key === pos.blockKey);
@@ -1579,6 +1712,18 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		this.deps.device.setLastStop(s.path, {
 			spine: pos.spine, blockKey: pos.blockKey, char: pos.char, fp: fingerprint(block.text), at: Date.now(),
 		});
+		// The page should follow the voice but has not caught up (hidden window, locked phone): the book's own
+		// position must still move, or a reopened book starts where the page was. Not when the user reads
+		// elsewhere on purpose (automatic turns off, or turned away).
+		const followed = s.following && this.host.settings().autoTurn;
+		if (!fromTick && followed && (s.behind || documentHidden())) {
+			// Not mounted (read on behind a locked screen): the block from the inert parse the voice read.
+			const mounted = this.host.mountedSpines().indexOf(pos.spine) >= 0;
+			const at = clamp(pos.char, 0, Math.max(0, block.text.length - 1));
+			const range = mounted ? this.rangeAt(pos)
+				: "el" in block ? this.deps.rangeOf(block as BlockDom, at, Math.min(block.text.length, at + 1)) : null;
+			if (range) this.host.recordVoicePosition?.(s.path, pos.spine, range);
+		}
 	}
 
 	private onVisibilityChange(): void {
@@ -1605,15 +1750,27 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	/** Listening time: sleep minutes and the 15 s lastStop save count only while playing. */
 	private startTick(): void {
 		if (this.tickTimer !== null) return;
+		this.lastTickAt = null;
 		this.tickTimer = window.setInterval(() => {
 			const s = this.session;
-			if (!s || !this.alive(s) || s.status !== "playing") return;
-			this.ticks++;
-			if (this.ticks % SAVE_EVERY_TICKS === 0) this.saveLastStop(s);
+			if (!s || !this.alive(s) || s.status !== "playing") {
+				this.lastTickAt = null;
+				return;
+			}
+			// Elapsed time, not the number of ticks: a hidden window or a locked phone delays intervals.
+			const now = this.deps.now();
+			const dt = this.lastTickAt === null ? TICK_MS : clamp(now - this.lastTickAt, 0, MAX_TICK_GAP_MS);
+			this.lastTickAt = now;
+			this.saveLeftMs -= dt;
+			if (this.saveLeftMs <= 0) {
+				this.saveLeftMs = SAVE_EVERY_MS;
+				this.saveLastStop(s, true);
+			}
 			if (this.sleep.kind !== "minutes") return;
-			this.sleepLeftMs -= TICK_MS;
+			const minutesBefore = Math.ceil(this.sleepLeftMs / 60_000);
+			this.sleepLeftMs -= dt;
 			if (this.sleepLeftMs > 0) {
-				if (this.sleepLeftMs % 60_000 === 0) this.render();
+				if (Math.ceil(this.sleepLeftMs / 60_000) !== minutesBefore) this.render();
 				return;
 			}
 			this.sleep = OFF;

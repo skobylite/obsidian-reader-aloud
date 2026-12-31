@@ -38,6 +38,7 @@ const REJECT_CLASSES = new Set(["tmr-capital", "tmr-callout-sep"]);
 const BACKLINK_ROLES = new Set(["doc-backlink"]);
 const CITATION_CLASS = new Set(["tmr-citation"]);
 const HEADING_ROLE = new Set(["heading"]);
+const HEADING_SELECTOR = "h1, h2, h3, h4, h5, h6, [role~=\"heading\"]";
 const BACKLINK_TYPES = new Set(["backlink"]);
 
 /** Collapsible whitespace, Unicode spaces included. */
@@ -58,16 +59,21 @@ const SUP_MARK = /^(?:\d{1,3}|[*†‡§¶]{1,3}|\[\d{1,3}\])$/;
 const LINK_MARK = /^(?:\d{1,3}|[*†‡§¶]{1,3}|\[\d{1,3}\]|\(\d{1,3}\))$/;
 /** The text of the link a note body starts with. */
 const LEAD_MARK = /^[[(]?(?:\d{1,4}|[*†‡§¶]{1,3}|[a-z]{1,2}|[ivxlcdm]{1,6})[\])]?[.):]?$/i;
+/** The lead link of a note in a notes file: digits, symbols, a bracketed mark or a dotted roman
+ *  numeral. A bare short word ("In", "Mix") is ordinary text. */
+const FOREIGN_MARK = /^(?:[[(](?:\d{1,4}|[*†‡§¶]{1,3}|[a-z]{1,2}|[ivxlcdm]{1,6})[\])][.):]?|(?:\d{1,4}|[*†‡§¶]{1,3})[\])]?[.):]?|[ivxlcdm]{1,6}[.)])$/i;
 /** Bracketed numeric citations left as plain text. */
 const CITATION = /\[\d{1,3}(?:[,–-]\s?\d{1,3})*\]/g;
 const URL_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 /** After one of these, a short link is glued to the word before it: a note mark. */
-const GLUED_AFTER = new RegExp("[\\p{L}.,;:!?)\\]”’\"']", "u");
+const GLUED_AFTER = new RegExp("[\\p{L}\\p{N}.,;:!?)\\]”’\"']", "u");
 const CODE_CLASS = /code|listing|source/i;
 const CLOSING = /[.,;:!?)\]”’»]/;
 
 /** Share of a spine item's blocks that must start with a marker link to another file. */
 const NOTES_ITEM_SHARE = 0.8;
+/** Fewer blocks than this are too few to call a file a notes file by that share. */
+const NOTES_ITEM_MIN = 3;
 const NUMERIC_TABLE_CELLS = 12;
 const NUMERIC_TABLE_SHARE = 0.6;
 const LONG_INLINE_CODE = 40;
@@ -178,6 +184,8 @@ class Extractor {
 	private lead: Element | null = null;
 	/** Note containers found by the backlink test: their later paragraphs belong to the note too. */
 	private noteHomes: Element[] = [];
+	/** Inline footnotes of the open block: read as blocks of their own once it is flushed. */
+	private deferred: Array<{ el: Element; pre: boolean }> = [];
 
 	// Separator waiting for the next kept character: 0 none, 1 space, 2 line break.
 	private level = 0;
@@ -237,7 +245,13 @@ class Extractor {
 		}
 		const display = style?.display ?? "";
 		const innerPre = isPreStyle(tag, style, pre);
-		if (boundaryTag || isFootnoteEl(el)) {
+		if (!boundaryTag && isFootnoteEl(el)) {
+			// An inline note must not cut its sentence in two: it becomes a block after this one.
+			if (this.level === 1) this.dropGap = true;
+			this.deferred.push({ el, pre: innerPre });
+			return;
+		}
+		if (boundaryTag) {
 			this.flush();
 			const outer = this.host;
 			this.host = this.hostFor(el, tag, outer);
@@ -409,6 +423,20 @@ class Extractor {
 	}
 
 	private flush(): void {
+		this.flushText();
+		const list = this.deferred;
+		if (!list.length) return;
+		this.deferred = [];
+		for (const d of list) {
+			const outer = this.host;
+			this.host = this.hostFor(d.el, lower(d.el), outer);
+			this.visitChildren(d.el, d.pre);
+			this.flush();
+			this.host = outer;
+		}
+	}
+
+	private flushText(): void {
 		const host = this.host;
 		const lead = this.lead;
 		this.level = 0;
@@ -441,11 +469,12 @@ class Extractor {
 			lang: host.lang,
 			heading: host.heading,
 			verse: host.verse,
-			skipped: host.footnote || this.inNote(host.el) || this.backlinked(lead, host.el) ? "footnote" : null,
+			// A heading that links back to a contents list is a chapter title, not a note.
+			skipped: host.footnote || this.inNote(host.el) || (!host.heading && this.backlinked(lead, host.el)) ? "footnote" : null,
 			runs,
 			el: host.el,
 		});
-		this.foreignLead.push(this.isForeignMarker(lead) && !host.heading);
+		this.foreignLead.push(!host.heading && this.isForeignMarker(lead) && this.isNoteTarget(lead, host.el));
 	}
 
 	/** `[12]` that the reader did not turn into a citation link. */
@@ -528,7 +557,9 @@ class Extractor {
 		if (!back.startsWith("#")) return false;
 		const home = this.idMap().get(back.slice(1));
 		if (!home || !(contains(el, home) || contains(home, el))) return false;
-		if (home !== el && home !== this.root && contains(home, el)) this.noteHomes.push(home);
+		if (home !== el && home !== this.root && contains(home, el) && !home.querySelector(HEADING_SELECTOR)) {
+			this.noteHomes.push(home);
+		}
 		return true;
 	}
 
@@ -536,7 +567,25 @@ class Extractor {
 		if (!lead) return false;
 		const href = lead.getAttribute("href") ?? "";
 		if (!href || href.startsWith("#") || URL_SCHEME.test(href)) return false;
-		return LEAD_MARK.test(trimmedText(lead));
+		return FOREIGN_MARK.test(trimmedText(lead));
+	}
+
+	/** The block can be the target of a note reference: it, its lead link, or a wrapper it opens has an id. */
+	private isNoteTarget(lead: Element | null, el: Element): boolean {
+		if (!lead) return false;
+		if (lead.hasAttribute("id") || el.hasAttribute("id")) return true;
+		const parent = el.parentElement;
+		return !!parent && parent !== this.root && parent.hasAttribute("id") && parent.querySelector("a[href]") === lead;
+	}
+
+	/** A heading with its own note reference into this file: a title page, not a notes title. */
+	private hasOwnNote(el: Element): boolean {
+		if (el.querySelector('[role~="doc-noteref"], [data-tmr-epub-type~="noteref"]')) return true;
+		const links = el.querySelectorAll('a[href^="#"]');
+		for (let i = 0; i < links.length; i++) {
+			if (this.idMap().has((links[i].getAttribute("href") ?? "").slice(1))) return true;
+		}
+		return false;
 	}
 
 	/** A notes file: nearly every block opens with a mark that links into another file. */
@@ -552,8 +601,12 @@ class Extractor {
 		});
 		if (total === 0) return;
 		// A notes file, or a file with nothing but notes: its title alone ("Notes") is not worth reading.
-		if (marked / total >= NOTES_ITEM_SHARE || notes === total) {
+		if (total >= NOTES_ITEM_MIN && marked / total >= NOTES_ITEM_SHARE) {
 			for (const b of this.blocks) b.skipped = "footnote";
+		} else if (notes === total) {
+			for (const b of this.blocks) {
+				if (!(b.heading && this.hasOwnNote(b.el))) b.skipped = "footnote";
+			}
 		}
 	}
 }
@@ -728,6 +781,9 @@ function flatRuns(blocks: readonly BlockDom[]): FlatRun[] {
 			first = false;
 		}
 	});
+	// An inline footnote's block comes after its host block but sits inside it: search in DOM order.
+	const paths = new Map(flat.map((f) => [f, pointPath(f.node, f.run.nodeStart)]));
+	flat.sort((a, b) => comparePaths(paths.get(a) ?? [], paths.get(b) ?? []));
 	flatCache.set(blocks, flat);
 	return flat;
 }

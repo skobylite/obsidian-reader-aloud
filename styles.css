@@ -7230,6 +7230,55 @@ body.theme-light .tmr-root:not(.tmr-3c-mode) .tmr-tts-player,
 	box-shadow: 0 0 0 2px var(--primary);
 }
 
+/* 3C: --hover-popover equals the card in light and nearly so in dark, so hover
+   uses a tint of the text colour. In 3C light the green is 2.1:1 on the card;
+   the play icon's mix (about 3.4:1) also draws the hover and the focus ring. */
+@media (hover: hover) {
+	.tmr-root.tmr-3c-mode .tmr-tts-player button.tmr-tts-btn:hover {
+		background: color-mix(in srgb, var(--foreground) 10%, var(--card));
+	}
+
+	.tmr-root.tmr-3c-mode[data-tmr-theme="light"] .tmr-tts-player button.tmr-tts-play:hover {
+		color: color-mix(in srgb, var(--primary) 35%, var(--foreground));
+	}
+}
+
+.tmr-root.tmr-3c-mode[data-tmr-theme="light"] .tmr-tts-player button.tmr-tts-btn:focus-visible,
+.tmr-root.tmr-3c-mode[data-tmr-theme="light"] button.tmr-tts-toggle:focus-visible {
+	box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 35%, var(--foreground));
+}
+
+/* Volume and other short messages: placed outside the pill so no button moves.
+   Below the pill at the top of the reader, above it at the bottom. */
+.tmr-root .tmr-tts-player .tmr-tts-flash {
+	position: absolute;
+	left: 50%;
+	top: calc(100% + 6px);
+	transform: translateX(-50%);
+	padding: 2px 8px;
+	border-radius: var(--radius-s);
+	background: var(--card);
+	border: 1px solid var(--border);
+	color: var(--foreground);
+	font-family: var(--font-mono);
+	font-size: 12px;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+	pointer-events: none;
+}
+
+.tmr-root.tmr-tts-narrow .tmr-tts-player .tmr-tts-flash {
+	top: auto;
+	bottom: calc(100% + 6px);
+}
+
+@media (max-width: 550px) {
+	.tmr-root .tmr-tts-player .tmr-tts-flash {
+		top: auto;
+		bottom: calc(100% + 6px);
+	}
+}
+
 /* Sleep timer running: a dot on the More button. */
 .tmr-tts-dot {
 	display: none;
@@ -7289,7 +7338,7 @@ body.theme-light .tmr-root:not(.tmr-3c-mode) .tmr-tts-player,
    --tmr-chrome-btn tall here, so the pill hangs from the top edge and never
    covers text. Below the panes (z 20), so they slide over it. */
 @media (min-width: 551px) {
-	.tmr-root .tmr-tts-player {
+	.tmr-root:not(.tmr-tts-narrow) .tmr-tts-player {
 		top: 0;
 		left: 50%;
 		transform: translateX(-50%);
@@ -7298,8 +7347,28 @@ body.theme-light .tmr-root:not(.tmr-3c-mode) .tmr-tts-player,
 		border-radius: 0 0 var(--radius-s) var(--radius-s);
 	}
 
-	.tmr-root.tmr-clear-frame .tmr-tts-player {
+	.tmr-root.tmr-clear-frame:not(.tmr-tts-narrow) .tmr-tts-player {
 		max-width: calc(100% - 2 * (var(--frame-left-space, 0px) + 3 * var(--tmr-chrome-btn) + 1rem + 2 * var(--tmr-chrome-inset)));
+	}
+
+	/* C in a reader pane of 550px or less inside a wider window (player-ui.ts sets
+	   tmr-tts-narrow): between the toolbar buttons the pill has no room, so it
+	   takes the bottom fallback. No navbar is tracked at this window width. */
+	.tmr-root.tmr-tts-narrow .tmr-tts-player {
+		left: 50%;
+		transform: translateX(-50%);
+		bottom: calc(var(--tmr-tts-safe-b) + 1.5rem);
+		max-width: calc(100% - 2 * var(--tmr-chrome-inset));
+		border-radius: var(--radius-L);
+	}
+
+	.tmr-root.tmr-tts-narrow.tmr-back-showing .tmr-tts-player {
+		bottom: calc(var(--tmr-tts-safe-b) + 1.5rem + 28px);
+	}
+
+	/* Return and Read here need the room; Stop stays in the More menu. */
+	.tmr-root.tmr-tts-narrow.tmr-tts-away .tmr-tts-player button.tmr-tts-close {
+		display: none;
 	}
 
 	/* iPad: wider reach, but never below the band onto the first line. */
@@ -7431,9 +7500,13 @@ body.theme-light .tmr-root:not(.tmr-3c-mode) .tmr-tts-player,
 		pointer-events: none;
 	}
 
+	/* visibility also takes the buttons out of Tab order and the accessibility tree;
+	   its delay lets the fade play first. */
 	.tmr-root.tmr-pane-open .tmr-tts-player {
 		opacity: 0;
 		pointer-events: none;
+		visibility: hidden;
+		transition: opacity 200ms ease, visibility 0s linear 200ms;
 	}
 }
 
@@ -7445,10 +7518,22 @@ body.theme-light .tmr-root:not(.tmr-3c-mode) .tmr-tts-player,
 }
 
 /* Yield to open search and to keyboard surfaces; on touch also to the GlossBar. */
+/* visibility also takes the hidden buttons out of Tab order and the accessibility
+   tree; its delay lets the fade play first. Showing again is immediate. */
 .tmr-root:is(.tmr-search-open, .tmr-scrim, .tmr-gloss-input-up) .tmr-tts-player,
 body.is-mobile:has(> .tmr-gloss-bar:not(.tmr-hidden)) .tmr-root .tmr-tts-player {
 	opacity: 0;
 	pointer-events: none;
+	visibility: hidden;
+	transition: opacity 200ms ease, visibility 0s linear 200ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.tmr-root:is(.tmr-search-open, .tmr-scrim, .tmr-gloss-input-up) .tmr-tts-player,
+	body.is-mobile:has(> .tmr-gloss-bar:not(.tmr-hidden)) .tmr-root .tmr-tts-player,
+	.tmr-root.tmr-pane-open .tmr-tts-player {
+		transition: none;
+	}
 }
 
 /* Speed modal. Our label replaces Obsidian's own number, which is not in every version. */
@@ -7570,6 +7655,18 @@ body.is-mobile:has(> .tmr-gloss-bar:not(.tmr-hidden)) .tmr-root .tmr-tts-player 
 .tmr-tts-pick-current {
 	display: inline-flex;
 	color: var(--interactive-accent);
+}
+/* Read by screen readers, not drawn. */
+.tmr-tts-sr-only {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	margin: -1px;
+	padding: 0;
+	overflow: hidden;
+	clip: rect(0 0 0 0);
+	white-space: nowrap;
+	border: 0;
 }
 .tmr-tts-pick-line button.tmr-tts-pick-sample {
 	flex: 0 0 auto;

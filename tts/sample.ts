@@ -74,8 +74,9 @@ export function sampleErrorText(err: TtsError, device: DeviceSettings): string {
 	return err.message.trim() || MSG_FAILED;
 }
 
-/** Speak a short sample with the current voice source. Null when it played (or was stopped), else a sentence to show. */
-export function playSample(env: EngineEnv, text: string, lang: string): Promise<string | null> {
+/** Speak a short sample with the current voice source. Null when it played (or was stopped), else a sentence to show.
+ *  `onStart` runs once, when the sound starts. */
+export function playSample(env: EngineEnv, text: string, lang: string, onStart?: () => void): Promise<string | null> {
 	stopSample();
 	// Sound belongs to the main window, whatever window the click came from.
 	if (document.hidden) return Promise.resolve(MSG_HIDDEN);
@@ -115,7 +116,16 @@ export function playSample(env: EngineEnv, text: string, lang: string): Promise<
 		run.timer = window.setTimeout(() => run.finish(null), SAMPLE_LIMIT_MS);
 		const mine = (t: number): boolean => t === token && !done;
 		const cb: SpeakCallbacks = {
-			onStart: () => undefined,
+			onStart: (t) => {
+				if (!mine(t) || !onStart) return;
+				const f = onStart;
+				onStart = undefined;
+				try {
+					f();
+				} catch (e) {
+					console.error("Reader Aloud: sample start callback failed", e);
+				}
+			},
 			onWord: () => undefined,
 			onEnd: (t) => { if (mine(t)) run.finish(null); },
 			onStalled: () => undefined,

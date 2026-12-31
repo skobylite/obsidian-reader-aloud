@@ -463,7 +463,7 @@ test("key rules: no key id sends no header, a missing secret is a setup error, p
 	await flush();
 	assert.equal(missing.calls.length, 0);
 	assert.deepEqual(d.log.filter((l) => !l.startsWith("stalled:")), ["error:1:setup"]);
-	assert.equal(d.errors[0].message, "Add an OpenRouter API key in Read aloud settings to use this voice.");
+	assert.equal(d.errors[0].message, "To use this voice, add an OpenRouter API key in Read aloud settings.");
 
 	const publicHttp = world({ device: { source: "local" }, local: { preset: "custom", endpoint: "http://speech.example.com/v1", model: "m", apiKeyId: "local-key" } });
 	const d2 = new Driver(publicHttp, CHUNKS);
@@ -713,8 +713,18 @@ test("503 with timestamps retries once without; without timestamps it is a routi
 	await flush();
 	assert.equal(w.calls.length, 2);
 	assert.equal(d.errors.length, 0);
-	assert.equal(w.engine.caps().wordEvents, "exact", "a 503 does not turn timestamps off");
+	// NET-3: the model is asked without timestamps for a while, and the timing is no longer called exact.
+	assert.equal(w.engine.caps().wordEvents, "estimated", "a 503 turns timestamps off for a while");
+	// RL-4: the chunk policy does not change with the window, so fetched clips are not re-chunked away.
+	assert.equal(w.engine.policy().mergeUpTo, 700);
 	assert.equal(w.engine.hasAudio(CHUNKS[0].id), true);
+	d.speak(1, 0, false);
+	await flush();
+	assert.equal(w.calls.length, 3, "one request for the next chunk, not two");
+	assert.equal(w.calls[2].body.timestamp_granularities, undefined);
+	w.clock.advance(5 * 60 * 1000);
+	assert.equal(w.engine.caps().wordEvents, "exact", "tried again after five minutes");
+	assert.equal(w.engine.policy().mergeUpTo, 700);
 
 	const plain = world({ settings: { openrouterModel: "fish-audio/s3-pro" }, answer: () => json({ error: { message: "No provider" } }, 503) });
 	const r = await oneClip(plain);
@@ -1244,4 +1254,362 @@ test("an external pause also stops prefetch requests until an external play", as
 	await flush();
 	assert.equal(w.calls.length, 3);
 	assert.ok(d.log.includes("paused:1:os") && d.log.includes("resumed:1"));
+});
+
+/* ── Review fixes ─────────────────────────────────────────────────────────── */
+
+test("NET-1: the next clip's append is still in flight when the previous clip ends: it starts and ends for the controller", async () => {
+	const p1 = deferred();
+	const w = world({ answer: (_r, body) => (body.input === T1 ? p1.promise : audio(mp3(1))) });
+	const d = new Driver(w, CHUNKS.slice(0, 3));
+	d.speak(0);
+	await flush();
+	const s = w.sink();
+	s.pos = { clipId: CHUNKS[0].id, time: 0.5 };
+	s.events.onTick();
+	const held: Array<(n: number) => void> = [];
+	s.appendResult = () => new Promise<number>((res) => held.push(res));
+	p1.resolve(audio(mp3(1)));
+	await flush();
+	assert.equal(held.length, 1, "chunk 1 is being appended");
+	s.pos = null;
+	s.events.onClipEnd(CHUNKS[0].id);
+	await flush();
+	for (let k = 0; k < 3; k++) {
+		for (const res of held.splice(0)) res(1);
+		await flush();
+	}
+	s.pos = { clipId: CHUNKS[1].id, time: 0.5 };
+	s.events.onTick();
+	s.pos = { clipId: CHUNKS[2].id, time: 0 };
+	s.events.onClipEnd(CHUNKS[1].id);
+	await flush();
+	assert.ok(d.log.includes("start:2"), d.log.join(" "));
+	assert.ok(d.log.includes("end:2"), d.log.join(" "));
+	assert.ok(d.log.includes("stalled:2:false") || !d.log.includes("stalled:2:true"), "a reported wait is cleared");
+});
+
+test("NET-2: a clip made with the old voice is never filed under the new voice", async () => {
+	const waits: Array<{ voice: unknown; p: Deferred }> = [];
+	const w = world({ answer: (_r, body) => { const p = deferred(); waits.push({ voice: body.voice, p }); return p.promise; } });
+	const d = new Driver(w, CHUNKS.slice(0, 1));
+	d.speak(0, 0, false);
+	await flush();
+	w.settings.openrouterVoices = { en: "am_adam" };
+	d.speak(0, 0, false);
+	await flush();
+	assert.deepEqual(waits.map((x) => x.voice), ["af_heart", "am_adam"]);
+	waits[0].p.resolve(audio(mp3(1.11)));
+	await flush();
+	assert.equal(w.sink().clips.length, 0, "the af_heart clip is not played for the am_adam request");
+	waits[1].p.resolve(audio(mp3(1.5)));
+	await flush();
+	assert.equal(w.sink().clips.length, 1);
+	assert.equal(w.sink().clips[0].bytes.byteLength, mp3(1.5).byteLength);
+
+	const waits2: Array<{ voice: unknown; p: Deferred }> = [];
+	const w2 = world({ answer: (_r, body) => { const p = deferred(); waits2.push({ voice: body.voice, p }); return p.promise; } });
+	const d2 = new Driver(w2, CHUNKS.slice(0, 1));
+	d2.speak(0, 0, false);
+	await flush();
+	w2.settings.openrouterVoices = { en: "am_adam" };
+	w2.engine.stop();
+	waits2[0].p.resolve(audio(mp3(1.11)));
+	await flush();
+	d2.speak(0, 0, false);
+	await flush();
+	assert.deepEqual(waits2.map((x) => x.voice), ["af_heart", "am_adam"], "the new voice is requested");
+});
+
+/** s16le PCM: the first sample FF FF, the second 50 00 (passes the MPEG header check), then silence. */
+function pcmLikeMpeg(seconds: number, rate: number): ArrayBuffer {
+	const b = new Uint8Array(Math.round(seconds * rate) * 2);
+	b[0] = 0xff;
+	b[1] = 0xff;
+	b[2] = 0x50;
+	b[3] = 0x00;
+	return b.buffer;
+}
+
+test("NET-4: raw PCM whose first bytes look like an MPEG header is played as PCM", async () => {
+	const w = world({ models: [heygen(44100)], settings: { openrouterModel: "heygen/heygen-voice-1-turbo", openrouterVoices: { en: "v1" } },
+		answer: () => audio(pcmLikeMpeg(3, 44100), "audio/pcm") });
+	const d = new Driver(w, [chunk(0, LONG)]);
+	d.speak(0, 0, false);
+	await flush();
+	assert.equal(w.calls.length, 1);
+	assert.equal(d.errors.length, 0, d.errors.map((e) => e.message).join());
+	assert.equal(w.sink().clips[0].format, "wav");
+	assert.ok(Math.abs((parseWav(w.sink().clips[0].bytes)?.duration ?? 0) - 3) < 0.01);
+});
+
+/** One MP3 file of `seconds` with a 10-byte ID3v2 header. */
+function taggedMp3(seconds: number): Uint8Array {
+	const body = new Uint8Array(mp3(seconds));
+	const out = new Uint8Array(10 + body.length);
+	out.set([0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 0]);
+	out.set(body, 10);
+	return out;
+}
+
+test("NET-5: MP3 segments joined together, each with an ID3 tag, are measured in full", async () => {
+	const parts = Array.from({ length: 10 }, () => taggedMp3(0.6));
+	const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+	let off = 0;
+	for (const p of parts) {
+		all.set(p, off);
+		off += p.length;
+	}
+	const w = world({ answer: () => audio(all.buffer) });
+	const d = new Driver(w, [chunk(0, LONG)]);
+	d.speak(0, 0, false);
+	await flush();
+	assert.equal(w.calls.length, 1);
+	assert.equal(d.errors.length, 0);
+});
+
+test("NET-6, SEC-1: a key the server echoes JSON-escaped or in another case never reaches the message", async () => {
+	const escaped = KEY_VALUE.split("").map((c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")).join("");
+	for (const body of [
+		`{"error":{"message":"Invalid API key ${escaped}"}}`,
+		`{"error":{"message":"Invalid API key ${KEY_VALUE.toUpperCase()}"}}`,
+	]) {
+		const w = world({
+			device: { source: "local" },
+			local: { preset: "custom", endpoint: "http://127.0.0.1:8899/v1", model: "m", apiKeyId: "local-key" },
+			answer: () => ({ status: 401, headers: { "content-type": "application/json" }, bytes: textBytes(body) }),
+		});
+		const d = new Driver(w, CHUNKS);
+		d.speak(0, 0, false);
+		await flush();
+		const msg = d.errors[0].message;
+		assert.ok(!msg.toLowerCase().includes(KEY_VALUE), msg);
+		assert.match(msg, /^The speech service did not accept the API key\. Invalid API key/);
+	}
+});
+
+test("NET-7: the server's own words are kept, or the fixed sentence alone when most of them matched the book", async () => {
+	const short = "Pressing it twice is fine.";
+	const w = world({ answer: () => json({ error: { message: "The button now accepts only 500 characters." } }, 400) });
+	const d = new Driver(w, [chunk(0, short)]);
+	d.speak(0, 0, false);
+	await flush();
+	assert.equal(d.errors[0].message, "The speech server could not use this request. The button now accepts only 500 characters.");
+
+	const text = "She whispered that the input is too long for this voice, and walked away.";
+	const w2 = world({ answer: () => json({ error: { message: "The input is too long for this voice model." } }, 400) });
+	const d2 = new Driver(w2, [chunk(0, text)]);
+	d2.speak(0, 0, false);
+	await flush();
+	assert.equal(d2.errors[0].message, "The speech server could not use this request.");
+});
+
+test("RS-3: a server that echoes 15 to 20 characters of the book does not show them", async () => {
+	const text = "Call me Ishmael. Some years ago, never mind how long precisely, having little or no money in my purse.";
+	for (const slice of ["Some years ago,", "Some years ago, neve"]) {
+		const w = world({ answer: () => json({ error: { message: `Unsupported characters near '${slice}' in input, please remove them and try again.` } }, 400) });
+		const d = new Driver(w, [chunk(0, text)]);
+		d.speak(0, 0, false);
+		await flush();
+		const msg = d.errors[0].message;
+		assert.ok(msg.startsWith("The speech server could not use this request."), msg);
+		assert.ok(!msg.includes("Some years"), msg);
+		assert.ok(!msg.includes("years ago"), msg);
+	}
+});
+
+test("NET-8: a per-minute free-model limit is an ordinary rate limit, retried once", async () => {
+	const w = world({ answer: (_r, _b, n) => (n === 1 ? json({ error: { message: "Rate limit exceeded: free-models-per-min." } }, 429, { "Retry-After": "2" }) : audio(mp3(1))) });
+	const d = new Driver(w, CHUNKS);
+	d.speak(0, 0, false);
+	await flush();
+	assert.equal(w.calls.length, 1);
+	w.clock.advance(2000);
+	await flush();
+	assert.equal(w.calls.length, 2);
+	assert.equal(d.errors.length, 0);
+
+	const daily = world({ answer: () => json({ error: { message: "Rate limit exceeded: free-models-per-day." } }, 429) });
+	const r = await oneClip(daily);
+	assert.equal(daily.calls.length, 1);
+	assert.equal(r.d.errors[0].message.startsWith("The free daily limit for this voice model is used up."), true);
+});
+
+test("PAR-1: a new rate on a continuation reaches the sink at once", async () => {
+	const w = world();
+	const d = new Driver(w, CHUNKS);
+	d.speak(0);
+	await flush();
+	const s = w.sink();
+	s.pos = { clipId: CHUNKS[0].id, time: 0.5 };
+	s.events.onTick();
+	d.auto = false;
+	s.pos = { clipId: CHUNKS[1].id, time: 0 };
+	s.events.onClipEnd(CHUNKS[0].id);
+	d.rate = 2;
+	d.speak(1);
+	assert.ok(s.calls.includes("rate:2"), s.calls.join(" "));
+	assert.ok(!s.actions().slice(-3).includes("reset"), "no jump");
+});
+
+test("TST-2: the engine itself keeps a key off any host but openrouter.ai over https, and off plain http", async () => {
+	const urls = ["https://evil-openrouter.ai/api/v1/audio/speech", "http://openrouter.ai/api/v1/audio/speech",
+		"https://openrouter.ai.example.com/api/v1/audio/speech"];
+	for (const url of urls) {
+		const w = world();
+		const engine = w.engine as unknown as { profileFor(lang: string): unknown };
+		const real = engine.profileFor.bind(engine);
+		engine.profileFor = (lang) => ({ ...(real(lang) as object), speechUrl: url });
+		const priv = w.engine as unknown as { send(b: unknown): Promise<unknown>; build(p: unknown, c: SpeechChunk): unknown };
+		const built = priv.build(engine.profileFor("en"), CHUNKS[0]);
+		const out = await priv.send(built) as { error?: TtsError };
+		assert.equal(out.error?.kind, "setup", url);
+		assert.equal(w.calls.length, 0, url);
+		assert.deepEqual(w.secretReads, [], url);
+	}
+	const local = world({ device: { source: "local" }, local: { preset: "custom", endpoint: "http://127.0.0.1:8899/v1", model: "m", apiKeyId: "local-key" } });
+	const priv = local.engine as unknown as { send(b: unknown): Promise<unknown>; build(p: unknown, c: SpeechChunk): unknown; profileFor(l: string): Record<string, unknown> };
+	const p = { ...priv.profileFor("en"), speechUrl: "http://speech.example.com/v1/audio/speech" };
+	const out = await priv.send(priv.build(p, CHUNKS[0])) as { error?: TtsError };
+	assert.equal(out.error?.kind, "setup");
+	assert.equal(local.calls.length, 0);
+	assert.deepEqual(local.secretReads, []);
+});
+
+test("TST-3: forbidden or overriding profile extras are never sent", async () => {
+	const w = world({ device: { source: "local" }, local: { preset: "custom", endpoint: "http://127.0.0.1:8899/v1", model: "m", voices: { en: "alto" } } });
+	const priv = w.engine as unknown as { build(p: unknown, c: SpeechChunk): { body: Record<string, unknown> }; profileFor(l: string): Record<string, unknown> };
+	const extra = { speed: 2, instructions: "x", output_delivery: "x", stream_format: "sse", user: "u", session_id: "s", model: "x", input: "y", voice: "z", keep: 1 };
+	const body = priv.build({ ...priv.profileFor("en"), extra }, CHUNKS[0]).body;
+	for (const k of ["speed", "instructions", "output_delivery", "stream_format", "user", "session_id"]) assert.ok(!(k in body), k);
+	assert.equal(body.model, "m");
+	assert.equal(body.input, T0);
+	assert.equal(body.voice, "alto");
+	assert.equal(body.keep, 1);
+});
+
+test("TST-5: stop() abandons the 429 wait, the invalid-body retry and the caption 404 fallback", async () => {
+	const rate = world({ answer: () => json({ error: { message: "slow down" } }, 429, { "Retry-After": "3" }) });
+	const d1 = new Driver(rate, CHUNKS);
+	d1.speak(0, 0, false);
+	await flush();
+	rate.engine.stop();
+	rate.clock.advance(4000);
+	await flush();
+	assert.equal(rate.calls.length, 1);
+	assert.deepEqual(d1.log.filter((l) => !l.startsWith("stalled:")), []);
+
+	const p = deferred();
+	const invalid = world({ answer: (_r, _b, n) => (n === 1 ? p.promise : audio(mp3(1))) });
+	const d2 = new Driver(invalid, CHUNKS);
+	d2.speak(0, 0, false);
+	await flush();
+	invalid.engine.stop();
+	p.resolve(audio(new ArrayBuffer(0)));
+	await flush();
+	assert.equal(invalid.calls.length, 1);
+	assert.deepEqual(d2.log.filter((l) => !l.startsWith("stalled:")), []);
+
+	const p404 = deferred();
+	const caption = world({
+		device: { source: "local" },
+		local: { preset: "kokoro", endpoint: "http://127.0.0.1:8880/v1", model: "kokoro" },
+		answer: (_r, _b, n) => (n === 1 ? p404.promise : audio(mp3(1))),
+	});
+	const d3 = new Driver(caption, CHUNKS);
+	d3.speak(0, 0, false);
+	await flush();
+	caption.engine.stop();
+	p404.resolve(json({ detail: "Not Found" }, 404));
+	await flush();
+	assert.equal(caption.calls.length, 1);
+	assert.deepEqual(d3.log.filter((l) => !l.startsWith("stalled:")), []);
+});
+
+test("TST-6: the next queued clip after the previous one ended continues without a jump", async () => {
+	const w = world();
+	const d = new Driver(w, CHUNKS);
+	d.auto = false;
+	d.speak(0);
+	await flush();
+	const s = w.sink();
+	s.pos = { clipId: CHUNKS[0].id, time: 0.5 };
+	s.events.onTick();
+	s.pos = null;
+	s.events.onClipEnd(CHUNKS[0].id);
+	const before = s.actions().length;
+	const token = d.speak(1);
+	await flush();
+	const after = s.actions().slice(before);
+	assert.ok(!after.includes("reset"), after.join(" "));
+	assert.ok(!after.includes(`append:${CHUNKS[1].id}`), after.join(" "));
+	s.pos = { clipId: CHUNKS[1].id, time: 0.2 };
+	s.events.onTick();
+	assert.ok(d.log.includes(`start:${token}`), d.log.join(" "));
+});
+
+test("TST-8: the cache refreshes a clip that is played again, and a clip under two keys survives losing one", async () => {
+	const w = world();
+	const priv = w.engine as unknown as { cacheGet(k: string): unknown; cachePut(k: string, c: unknown): void; cache: Map<string, { bytes: ArrayBuffer }> };
+	const clip = (n: number): { chunkId: string; key: string; bytes: ArrayBuffer } => ({ chunkId: `c${n}`, key: `k${n}`, bytes: mp3(0.1) });
+	for (let i = 0; i < 12; i++) priv.cachePut(`k${i}`, clip(i));
+	assert.ok(priv.cacheGet("k0"), "k0 used again");
+	priv.cachePut("k12", clip(12));
+	assert.ok(priv.cache.has("k0"), "the clip just used is kept");
+	assert.ok(!priv.cache.has("k1"), "the least recently used goes");
+
+	const w2 = world();
+	const p2 = w2.engine as unknown as typeof priv;
+	const shared = clip(99);
+	p2.cachePut("a", shared);
+	p2.cachePut("b", shared);
+	for (let i = 0; i < 11; i++) p2.cachePut(`x${i}`, clip(i));
+	assert.ok(!p2.cache.has("a"));
+	assert.ok(p2.cache.has("b"));
+	assert.ok((p2.cache.get("b") as { bytes: ArrayBuffer }).bytes.byteLength > 0, "bytes kept while another key holds the clip");
+});
+
+test("TST-9: a Retry-After date is honoured, and Bearer or sk- tokens are scrubbed from server text", async () => {
+	const realNow = Date.now;
+	Date.now = () => 1_000_000;
+	try {
+		const at = new Date(1_000_000 + 4000).toUTCString();
+		const w = world({ answer: (_r, _b, n) => (n === 1 ? json({ error: { message: "slow" } }, 429, { "Retry-After": at }) : audio(mp3(1))) });
+		new Driver(w, CHUNKS).speak(0, 0, false);
+		await flush();
+		w.clock.advance(3900);
+		await flush();
+		assert.equal(w.calls.length, 1);
+		w.clock.advance(100);
+		await flush();
+		assert.equal(w.calls.length, 2);
+	} finally {
+		Date.now = realNow;
+	}
+
+	const leak = world({ answer: () => json({ error: { message: "Bad token Bearer abc.def and sk-or-v1-123456789 here" } }, 401) });
+	const r = await oneClip(leak);
+	const msg = r.d.errors[0].message;
+	assert.ok(!msg.includes("abc.def"), msg);
+	assert.ok(!msg.includes("sk-or-v1-123456789"), msg);
+});
+
+test("SNK-1: a clip the stream cannot decode is an error for that clip; the stream stays on", async () => {
+	const w = world({ stream: true });
+	const d = new Driver(w, CHUNKS);
+	w.engine.prime();
+	w.sink().appendResult = () => {
+		const e = new Error("The audio could not be decoded.");
+		e.name = "DecodeError";
+		return Promise.reject(e);
+	};
+	d.speak(0, 0, false);
+	await flush();
+	assert.equal(w.sinks.length, 1, "no switch to the swap sink");
+	assert.equal(d.log[d.log.length - 1], "error:1:engine");
+	w.sink().appendResult = null;
+	d.speak(1, 0, false);
+	await flush();
+	assert.equal(w.sink().kind, "stream");
+	assert.ok(w.sink().clips.some((c) => c.id === CHUNKS[1].id));
 });

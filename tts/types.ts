@@ -448,6 +448,12 @@ export interface ReadAloudHost {
 	bookLanguage(): string | null;
 	spineCount(): number;
 	isNavSpine(spine: number): boolean;
+	/** The spine itemref says linear="no" (often a notes file). Optional: hosts without it read every item. */
+	isNonLinearSpine?(spine: number): boolean;
+	/** Store the voice's place as the reading position of the book at `path`, without moving the visible
+	 *  page. `range` is in the live page when that spine item is mounted, else in the inert parse the voice
+	 *  read from. Does nothing when `path` is not the open book. */
+	recordVoicePosition?(path: string, spine: number, range: Range): void;
 	/** Index of the top-level table-of-contents section that holds this spine item. */
 	topLevelSection(spine: number): number;
 	chapterLabel(spine: number): string;

@@ -260,3 +260,103 @@ export function pcmRateFromContentType(contentType: string | undefined): number 
 	}
 	return null;
 }
+
+/* ── MP3 frames ──────────────────────────────────────────────────────────── */
+
+const BITRATES: Record<string, number[]> = {
+	"1-1": [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
+	"1-2": [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+	"1-3": [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+	"2-1": [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
+	"2-2": [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+	"2-3": [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+};
+
+interface Mp3Frame {
+	length: number;
+	samples: number;
+	rate: number;
+}
+
+function mp3Frame(b: Uint8Array, off: number): Mp3Frame | null {
+	if (off + 4 > b.length || b[off] !== 0xff || (b[off + 1] & 0xe0) !== 0xe0) return null;
+	const version = (b[off + 1] >> 3) & 3; // 0: 2.5, 2: 2, 3: 1
+	const layerBits = (b[off + 1] >> 1) & 3; // 1: III, 2: II, 3: I
+	const brIndex = b[off + 2] >> 4;
+	const srIndex = (b[off + 2] >> 2) & 3;
+	if (version === 1 || layerBits === 0 || brIndex === 0 || brIndex === 15 || srIndex === 3) return null;
+	const layer = 4 - layerBits;
+	const v1 = version === 3;
+	const kbps = BITRATES[`${v1 ? 1 : 2}-${layer}`][brIndex];
+	const rate = [44100, 48000, 32000][srIndex] / (v1 ? 1 : version === 2 ? 2 : 4);
+	const pad = (b[off + 2] >> 1) & 1;
+	const samples = layer === 1 ? 384 : layer === 3 && !v1 ? 576 : 1152;
+	const length = layer === 1 ? (Math.floor((12 * kbps * 1000) / rate) + pad) * 4 : Math.floor(((samples / 8) * kbps * 1000) / rate) + pad;
+	return length > 4 ? { length, samples, rate } : null;
+}
+
+function hasTag(b: Uint8Array, from: number, to: number): boolean {
+	for (let i = from; i + 4 <= to; i++) {
+		const t = String.fromCharCode(b[i], b[i + 1], b[i + 2], b[i + 3]);
+		if (t === "Xing" || t === "Info" || t === "VBRI") return true;
+	}
+	return false;
+}
+
+/** Bytes of an ID3v2 tag at `off` (header, body and footer), or 0 when none starts there. */
+function id3Size(b: Uint8Array, off: number): number {
+	if (off + 10 > b.length || b[off] !== 0x49 || b[off + 1] !== 0x44 || b[off + 2] !== 0x33) return 0;
+	const size = ((b[off + 6] & 0x7f) << 21) | ((b[off + 7] & 0x7f) << 14) | ((b[off + 8] & 0x7f) << 7) | (b[off + 9] & 0x7f);
+	return 10 + size + (b[off + 5] & 0x10 ? 10 : 0);
+}
+
+/** An ID3v1 tag: "TAG" in the last 128 bytes. */
+function isId3v1(b: Uint8Array, off: number): boolean {
+	return off === b.length - 128 && b[off] === 0x54 && b[off + 1] === 0x41 && b[off + 2] === 0x47;
+}
+
+/** Seconds of MPEG audio in the bytes, or null when they are not MP3. Walks the frames, so no element is needed.
+ *  ID3v2 tags between frames (MP3 files joined together) are skipped; a Xing, Info or VBRI frame carries no sound. */
+export function mp3Duration(bytes: ArrayBuffer): number | null {
+	const b = new Uint8Array(bytes);
+	let start = 0;
+	for (let n = id3Size(b, start); n > 0; n = id3Size(b, start)) start += n;
+	// The first frame must chain to a second one (or end the data), so random bytes are not taken for audio.
+	let first = -1;
+	const scanTo = Math.min(b.length, start + 8192);
+	for (let i = start; i < scanTo; i++) {
+		const f = mp3Frame(b, i);
+		if (!f) continue;
+		const next = i + f.length;
+		if (next === b.length || mp3Frame(b, next) || id3Size(b, next) > 0) {
+			first = i;
+			break;
+		}
+	}
+	if (first < 0) return null;
+	let off = first;
+	let seconds = 0;
+	let frames = 0;
+	// Tag bytes between frames: not sound, and not counted against the coverage check.
+	let tags = 0;
+	while (off < b.length) {
+		const tagLen = id3Size(b, off);
+		if (tagLen > 0) {
+			off += tagLen;
+			tags += tagLen;
+			// Each joined file may start with its own Xing or Info frame.
+			frames = 0;
+			continue;
+		}
+		// A trailing ID3v1 tag ends the audio (the check below already allows 128 bytes for it).
+		if (isId3v1(b, off)) break;
+		const f = mp3Frame(b, off);
+		if (!f || off + f.length > b.length) break;
+		if (!(frames === 0 && hasTag(b, off + 4, Math.min(off + f.length, off + 64)))) seconds += f.samples / f.rate;
+		frames++;
+		off += f.length;
+	}
+	const covered = Math.min(off, b.length) - first - tags;
+	if (seconds <= 0 || covered < 0.8 * (b.length - start - tags - 128)) return null;
+	return seconds;
+}

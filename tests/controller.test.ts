@@ -1489,7 +1489,7 @@ describe("review regressions", () => {
 
 /* ── Stage 2: server voices, setup, media, notices ────────────────────── */
 
-describe("stage 2 controller", () => {
+describe("server voices in the controller", () => {
 	function serverRig(opts: { hush?: boolean; source?: "openrouter" | "local" } = {}): Rig & { c: ReadAloudController } {
 		const engine = new FakeEngine("server");
 		if (opts.hush !== false) engine.withHush();
@@ -1791,5 +1791,493 @@ describe("stage 2 controller", () => {
 		r.pickers[0].onChanged();
 		assert.equal(r.host.persists, 1);
 		assert.equal(r.engine.speaks.length, 2, "playing: restarted with the new voice");
+	});
+});
+
+/* ── Review fixes ─────────────────────────────────────────────────────── */
+
+describe("review fixes", () => {
+	/** Like the server engine: after a clip ends its queue still holds it, so pause() is resumable. */
+	class ServerLike extends FakeEngine {
+		constructor() { super("server"); }
+		override pause(): ReturnType<FakeEngine["pause"]> {
+			this.pauses++;
+			return this.speaks.length ? { char: 0, resumable: true } : null;
+		}
+	}
+
+	/** Spine 1 loads only when the test calls the returned function. */
+	function holdSpine(r: Rig, spine = 1): () => Promise<void> {
+		let release: (v: HTMLElement | null) => void = () => {};
+		const original = r.host.spineRoot.bind(r.host);
+		r.host.spineRoot = (n, book) => (n === spine
+			? new Promise<HTMLElement | null>((res) => { release = res; })
+			: original(n, book));
+		return async () => {
+			release(r.host.root(spine));
+			await flush();
+		};
+	}
+
+	t("CON-1: pause at a chapter end while the next one loads: nothing speaks until P, then the next chapter", async () => {
+		const engine = new ServerLike().withHush();
+		const r = setup({ spines: makeSpines([1, 1]), engine });
+		const release = holdSpine(r);
+		r.c.userToggle();
+		engine.start();
+		await next(r);
+		const before = engine.speaks.length;
+		engine.end();
+		await flush();
+		assert.equal(engine.speaks.length, before, "still loading spine 1");
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().status, "paused");
+		await release();
+		assert.equal(engine.speaks.length, before, "no speak() while paused");
+		assert.equal(r.c.snapshot().status, "paused");
+		r.c.userToggle();
+		await flush();
+		assert.equal(engine.last.req.chunk.id, chunkId(1, 0, "a"));
+	});
+
+	t("CON-2: an in-place reload keeps the sleep timer", async () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.ui.act.setSleep({ kind: "minutes", minutes: 10 });
+		r.c.suspend();
+		r.c.resume();
+		await flush();
+		r.engine.start();
+		assert.equal(r.ui.state?.sleep.kind, "minutes");
+		tick(11 * 60_000);
+		assert.equal(r.c.snapshot().status, "paused");
+		assert.equal(r.c.snapshot().pauseReason, "sleep");
+	});
+
+	t("CON-3: a setup error mid-session saves where the voice was", async () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		await next(r, 2);
+		r.engine.word(10, 14);
+		const server = new FakeEngine("server");
+		server.onSpeak = (req, cb) => { void Promise.resolve().then(() => cb.onError(req.token, { kind: "setup", message: "Add a key" })); };
+		r.engineRef.current = server;
+		r.device.update({ source: "openrouter" });
+		await flush();
+		assert.equal(r.c.active, false);
+		assert.equal(r.setups.length, 1);
+		const stop = r.device.stops.get("books/test.epub");
+		assert.ok(stop);
+		assert.equal(stop.blockKey, "b1");
+		assert.equal(stop.char, 10);
+	});
+
+	t("CON-4: Read from here inside a skip window is not undone by the skip", async () => {
+		const r = setup({ spines: makeSpines([12, 1]) });
+		r.host.settingsValue.skipSeconds = 2;
+		r.c.userToggle();
+		r.engine.start();
+		r.c.userSkip(1);
+		r.host.page = 8;
+		r.ui.act.readHere();
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 8, "a"));
+		tick(400);
+		await flush();
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 8, "a"));
+	});
+
+	t("CON-5: a rate change while the next spine item loads keeps the advance and repeats nothing", async () => {
+		const r = setup({ spines: makeSpines([1, 1]) });
+		const release = holdSpine(r);
+		r.c.userToggle();
+		r.engine.start();
+		await next(r);
+		r.engine.word(15, 20);
+		r.engine.end();
+		await flush();
+		const before = r.engine.speaks.length;
+		r.c.userNudgeRate(1);
+		tick(300);
+		await flush();
+		assert.equal(r.engine.speaks.length, before, "the last word of the chapter is not spoken again");
+		await release();
+		assert.equal(r.engine.last.req.chunk.id, chunkId(1, 0, "a"));
+		assert.equal(r.engine.last.req.rate, 1.1);
+	});
+
+	t("CON-5: a rate change while a jump loads restarts at the jump target", async () => {
+		const r = setup({ spines: makeSpines([4, 3]) });
+		const release = holdSpine(r);
+		r.c.userToggle();
+		r.engine.start();
+		r.c.userSkip(1);
+		r.host.settingsValue.skipSeconds = 15;
+		// A jump into spine 1 (not mounted): the pending target is spine 1.
+		r.device.stops.clear();
+		(r.c as unknown as { restartAt(pos: { spine: number; blockKey: string; char: number }): void })
+			.restartAt({ spine: 1, blockKey: "b1", char: 0 });
+		r.c.userNudgeRate(1);
+		tick(300);
+		await release();
+		assert.equal(r.engine.last.req.chunk.id, chunkId(1, 1, "a"));
+	});
+
+	t("CON-6: switching to a paid OpenRouter voice while playing shows the price Notice", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.engineRef.current = new FakeEngine("server").withHush();
+		r.device.update({ source: "openrouter", openrouterKeyId: "openrouter-key" });
+		assert.equal(r.notes.length, 1);
+		assert.match(r.notes[0], /^OpenRouter voices cost money\./);
+		assert.equal(r.device.get().priceNoticeShown, true);
+	});
+
+	t("CON-7: Read from here on a paused session stops a playing sample", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.c.userToggle();
+		const n = r.sampleStops.count;
+		r.ui.act.readHere();
+		assert.equal(r.sampleStops.count, n + 1);
+	});
+
+	t("PAR-1: a speed set in the settings page reaches the playing voice", () => {
+		const engine = new FakeEngine("server").withHush();
+		engine.rateMode = "live";
+		const r = setup({ engine });
+		r.c.userToggle();
+		engine.start();
+		r.device.update({ rate: 2 });
+		r.c.settingsChanged();
+		assert.deepEqual(engine.rates, [2]);
+		r.ui.act.setRate(2.5);
+		assert.deepEqual(engine.rates, [2, 2.5], "the pill's own change is applied once");
+	});
+
+	t("PAR-1: a restart-mode engine restarts at the word after a settings-page speed change", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(10, 14);
+		r.device.update({ rate: 1.5 });
+		tick(300);
+		assert.equal(r.engine.speaks.length, 2);
+		assert.equal(r.engine.last.req.rate, 1.5);
+		assert.equal(r.engine.last.req.fromChar, 10);
+	});
+
+	t("PAR-5: the sleep timer counts elapsed time when ticks are delayed", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.ui.act.setSleep({ kind: "minutes", minutes: 5 });
+		// A throttled window: one tick a minute.
+		for (let i = 0; i < 5; i++) {
+			clock.now += 59_000;
+			tick(1000);
+		}
+		assert.equal(r.c.snapshot().status, "paused");
+		assert.equal(r.c.snapshot().pauseReason, "sleep");
+	});
+
+	t("TXT-4: a selection in a trailing skipped footnote starts at the next spine item (mounted)", () => {
+		const spines = makeSpines([3, 2]);
+		spines[0][2] = { ...spines[0][2], skipped: "footnote" };
+		const r = makeRig({ spines });
+		r.host.mounted = [0, 1];
+		const node = { fakeNode: true } as unknown as Node;
+		r.host.selection = { startContainer: node, startOffset: 0 } as unknown as Range;
+		r.deps.positionOf = (_blocks, n) => (n === node ? { blockKey: "b2", char: 4 } : null);
+		const c = controller(r);
+		c.userToggle();
+		assert.deepEqual(r.notes, []);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(1, 0, "a"));
+	});
+
+	t("TXT-4: the same with the next spine item not mounted: it loads, then reads", async () => {
+		const spines = makeSpines([3, 2]);
+		spines[0][2] = { ...spines[0][2], skipped: "footnote" };
+		const r = makeRig({ spines });
+		const node = { fakeNode: true } as unknown as Node;
+		r.host.selection = { startContainer: node, startOffset: 0 } as unknown as Range;
+		r.deps.positionOf = (_blocks, n) => (n === node ? { blockKey: "b2", char: 4 } : null);
+		const c = controller(r);
+		c.userToggle();
+		await flush();
+		assert.deepEqual(r.notes, []);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(1, 0, "a"));
+	});
+
+	t("TXT-4: a trailing note at the end of the book still says nothing to read", async () => {
+		const spines = makeSpines([3]);
+		spines[0][2] = { ...spines[0][2], skipped: "footnote" };
+		const r = makeRig({ spines });
+		const node = { fakeNode: true } as unknown as Node;
+		r.host.selection = { startContainer: node, startOffset: 0 } as unknown as Range;
+		r.deps.positionOf = (_blocks, n) => (n === node ? { blockKey: "b2", char: 4 } : null);
+		const c = controller(r);
+		c.userToggle();
+		await flush();
+		assert.deepEqual(r.notes, ["Nothing to read on this page."]);
+		assert.equal(r.engine.speaks.length, 0);
+	});
+
+	t("UX-7: a local server without a key that answers 401 says a key is needed", () => {
+		const engine = new FakeEngine("server").withHush();
+		const r = setup({ engine });
+		r.device.data.source = "local";
+		r.c.userToggle();
+		engine.error("auth");
+		assert.deepEqual(r.notes, ["Read aloud paused. The local server needs an API key. Add one in Read aloud settings."]);
+	});
+
+	t("TST-4: skipped footnotes are not spoken, and a page that opens with one starts at the next body sentence", async () => {
+		const spines = makeSpines([4, 1]);
+		spines[0][1] = { ...spines[0][1], skipped: "footnote" };
+		const r = setup({ spines });
+		// Page 1 opens with the note, then b2 starts on it.
+		r.host.pageAt = (_spine, key) => ({ b0: 0, b1: 1, b2: 1, b3: 2 } as Record<string, number>)[key] ?? 9;
+		r.host.page = 1;
+		r.c.userToggle();
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 2, "a"));
+		r.engine.start();
+		await next(r, 4);
+		assert.ok(!r.engine.spokenIds.some((id) => id.startsWith("0:b1:")));
+		assert.equal(r.engine.last.req.chunk.id, chunkId(1, 0, "a"));
+	});
+
+	t("TST-4: turning skip footnotes off mid-play restarts seamlessly at the next chunk", async () => {
+		const spines = makeSpines([4, 1]);
+		spines[0][1] = { ...spines[0][1], skipped: "footnote" };
+		const engine = new FakeEngine("server").withHush();
+		const r = setup({ spines, engine });
+		r.c.userToggle();
+		engine.start();
+		await next(r);
+		assert.equal(r.c.snapshot().planLength, 6);
+		const stops = engine.stops;
+		r.host.settingsValue.skipFootnotes = false;
+		engine.end();
+		await flush();
+		assert.equal(engine.stops, stops, "no engine.stop()");
+		// The next chunk of the old plan, now in a plan that reads the note.
+		assert.equal(engine.last.req.chunk.id, chunkId(0, 2, "a"));
+		assert.equal(r.c.snapshot().planLength, 8);
+	});
+
+	t("TST-7: chapter sleep set after the next chapter was prefetched stops the queued sound", async () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		await next(r, 6);
+		const crossed = r.engine.prefetched[r.engine.prefetched.length - 1].map((c) => c.id);
+		assert.ok(crossed.includes(chunkId(1, 0, "a")), "prefetch crossed into spine 1");
+		r.ui.act.setSleep({ kind: "chapter" });
+		await next(r);
+		const stops = r.engine.stops;
+		const speaks = r.engine.speaks.length;
+		r.engine.end();
+		await flush();
+		assert.ok(r.engine.stops > stops, "engine.stop() drops the prefetched next chapter");
+		assert.equal(r.engine.speaks.length, speaks);
+		assert.equal(r.c.snapshot().pauseReason, "sleep");
+	});
+
+	t("TST-10: an engine that finishes a chunk inside speak(): the newer chunk is painted", () => {
+		const engine = new FakeEngine("server").withHush();
+		let first = true;
+		engine.onSpeak = (req, cb) => {
+			if (!first) return;
+			first = false;
+			cb.onStart(req.token);
+			cb.onEnd(req.token);
+		};
+		const r = setup({ engine });
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().index, 1);
+		const last = r.painter.lastCall;
+		assert.ok(last && last.kind === "paint");
+		assert.deepEqual(last.sentence, { fake: true, spine: 0, key: "b0", start: 21, end: 41 });
+	});
+
+	t("R-TXT-2: with skip footnotes on, a non-linear spine item is not read on into; with it off, it is", async () => {
+		for (const skip of [true, false]) {
+			const r = setup({ spines: makeSpines([1, 1, 1]) });
+			r.host.settingsValue.skipFootnotes = skip;
+			r.host.isNonLinearSpine = (n) => n === 1;
+			r.c.userToggle();
+			r.engine.start();
+			await next(r, 2);
+			assert.equal(r.engine.last.req.chunk.id, chunkId(skip ? 2 : 1, 0, "a"), `skipFootnotes ${skip}`);
+			r.c.userStop();
+		}
+	});
+
+	type Recorded = { path: string; spine: number; range: unknown };
+	function recorder(r: Rig): Recorded[] {
+		const out: Recorded[] = [];
+		r.host.recordVoicePosition = (path, spine, range) => { out.push({ path, spine, range }); };
+		return out;
+	}
+
+	t("PAR-2: a pause while the window is hidden records the voice's place as the book position", () => {
+		const r = setup();
+		const recorded = recorder(r);
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(10, 14);
+		fakeDocument.hidden = true;
+		tick(15_000);
+		assert.equal(recorded.length, 0, "not from the 15 s save");
+		r.c.userToggle();
+		assert.equal(recorded.length, 1);
+		assert.deepEqual(recorded[0], {
+			path: "books/test.epub", spine: 0, range: { fake: true, spine: 0, key: "b0", start: 10, end: 11 },
+		});
+		fakeDocument.hidden = false;
+	});
+
+	t("PAR-2: a pause with the page caught up does not touch the book position", () => {
+		const r = setup();
+		const recorded = recorder(r);
+		r.c.userToggle();
+		r.engine.start();
+		tick(10);
+		r.c.userToggle();
+		assert.equal(recorded.length, 0);
+	});
+
+	t("RL-2: with automatic page turns off, a pause or stop leaves the book position alone", () => {
+		const r = setup();
+		r.host.settingsValue.autoTurn = false;
+		const recorded = recorder(r);
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(10, 14);
+		tick(50);
+		r.c.userToggle();
+		r.c.userToggle();
+		r.engine.start();
+		r.c.onUnitMounted();
+		tick(50);
+		r.c.userStop();
+		assert.equal(recorded.length, 0);
+	});
+
+	t("RL-2: a page that could not follow (page busy) records the voice place on pause", () => {
+		const r = setup();
+		const recorded = recorder(r);
+		r.c.userToggle();
+		r.engine.start();
+		r.host.autoTurnOk = false;
+		r.engine.word(10, 14);
+		tick(10);
+		r.c.userToggle();
+		assert.equal(recorded.length, 1);
+		r.host.autoTurnOk = true;
+	});
+
+	t("RL-3: the voice in a chapter that is not mounted still records its place", async () => {
+		const r = setup({ spines: makeSpines([1, 1]) });
+		const recorded = recorder(r);
+		r.c.userToggle();
+		r.engine.start();
+		fakeDocument.hidden = true;
+		await next(r, 2);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(1, 0, "a"));
+		assert.deepEqual(r.host.mounted, [0], "the page did not follow behind the locked screen");
+		r.engine.word(4, 8);
+		r.c.userToggle();
+		assert.equal(recorded.length, 1);
+		// A range in the inert parse of spine 1, which the host numbers as the reader would.
+		assert.deepEqual(recorded[0], { path: "books/test.epub", spine: 1, range: { fake: true, spine: 1, key: "b0", start: 4, end: 5 } });
+		fakeDocument.hidden = false;
+	});
+
+	t("RS-1: closing the book after browsing elsewhere records nothing, and a record carries the voice's book", () => {
+		const r = setup();
+		const recorded = recorder(r);
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(10, 14);
+		r.c.onUserNavigate();
+		r.c.onUnitMounted();
+		tick(1000);
+		r.host.path = "books/other.epub";
+		r.c.detach("book-closed");
+		assert.equal(recorded.length, 0);
+
+		const r2 = setup();
+		const rec2 = recorder(r2);
+		r2.c.userToggle();
+		r2.engine.start();
+		r2.engine.word(10, 14);
+		fakeDocument.hidden = true;
+		r2.host.path = "books/other.epub";
+		r2.c.detach("book-closed");
+		assert.equal(rec2.length, 1);
+		assert.equal(rec2[0].path, "books/test.epub", "the host compares this with the open book");
+		fakeDocument.hidden = false;
+	});
+
+	t("RL-6: when the start has nothing after it, a non-linear notes file is skipped with skip footnotes on", async () => {
+		for (const mounted of [true, false]) {
+			const spines = makeSpines([3, 2, 2]);
+			spines[0][2] = { ...spines[0][2], skipped: "footnote" };
+			const r = makeRig({ spines });
+			if (mounted) r.host.mounted = [0, 1, 2];
+			r.host.isNonLinearSpine = (n) => n === 1;
+			const node = { fakeNode: true } as unknown as Node;
+			r.host.selection = { startContainer: node, startOffset: 0 } as unknown as Range;
+			r.deps.positionOf = (_blocks, n) => (n === node ? { blockKey: "b2", char: 4 } : null);
+			const c = controller(r);
+			c.userToggle();
+			await flush();
+			assert.equal(r.engine.last.req.chunk.id, chunkId(2, 0, "a"), `mounted ${mounted}`);
+			c.userStop();
+		}
+	});
+
+	t("R-UI-2 (MOB-7): a spoken word under the player pill turns to the next page", () => {
+		const rect = (top: number, bottom: number): DOMRect =>
+			({ top, bottom, left: 0, right: 300, width: 300, height: bottom - top, x: 0, y: top }) as DOMRect;
+		for (const covered of [true, false]) {
+			const r = makeRig();
+			r.deps.firstRect = () => rect(677, 696);
+			r.ui.pill = covered ? rect(669, 718) : rect(720, 760);
+			const c = controller(r);
+			c.userToggle();
+			r.engine.start();
+			r.engine.word(0, 4);
+			tick(10);
+			const turns = r.host.turns.map((x) => x[0]);
+			if (covered) assert.ok(turns.includes(1), JSON.stringify(turns));
+			else assert.deepEqual(turns, []);
+			c.userStop();
+		}
+	});
+
+	t("RL-1: after the pill turn the page stays on the next page while the voice reads the covered lines", () => {
+		const rect = (top: number, bottom: number): DOMRect =>
+			({ top, bottom, left: 0, right: 300, width: 300, height: bottom - top, x: 0, y: top }) as DOMRect;
+		const r = makeRig();
+		r.deps.firstRect = () => rect(677, 696);
+		r.ui.pill = rect(669, 718);
+		const c = controller(r);
+		c.userToggle();
+		r.engine.start();
+		for (let w = 0; w < 5; w++) {
+			r.engine.word(w * 2, w * 2 + 1);
+			tick(10);
+			c.onPageChanged(false);
+			tick(10);
+		}
+		assert.deepEqual(r.host.turns.map((x) => x[0]), [1]);
+		assert.equal(r.host.page, 1);
+		c.userStop();
 	});
 });

@@ -695,5 +695,16 @@ test("a language with no system voice gets one Notice, not one per sentence", ()
 	assert.deepEqual(notices, ["No system voice for Welsh. Reading with the default voice."]);
 	clock.advance(31 * 60 * 1000);
 	engine.speak({ chunk: chunk("Nos da.", "cy"), fromChar: 0, rate: 1, volume: 0, token: 6 }, cb);
-	assert.equal(notices.length, 2, "said again after half an hour");
+	assert.equal(notices.length, 1, "TXT-8: not again half an hour later in the same app session");
+});
+
+test("TST-11: a foreign canceled error (Safari, iOS) pauses with cause external too", () => {
+	const { synth, engine } = setup();
+	const { cb, events } = recorder();
+	engine.speak({ chunk: chunk(TEXT), fromChar: 0, rate: 1, volume: 1, token: 81 }, cb);
+	synth.start();
+	synth.word(17, 3);
+	synth.error("canceled");
+	assert.deepEqual(events.slice(-1), [["paused", 81, "external"]]);
+	assert.deepEqual(engine.pause(), { char: 17, resumable: false });
 });

@@ -313,3 +313,11 @@ test("no test mutated the shared defaults", () => {
 	assert.equal(JSON.stringify(DEFAULT_DEVICE), deviceSnapshot, "DEFAULT_DEVICE was mutated");
 	assert.equal(JSON.stringify(DEFAULT_READ_ALOUD), readAloudSnapshot, "DEFAULT_READ_ALOUD was mutated");
 });
+
+test("MOB-3: on a phone or tablet the preset localhost address starts empty; a typed address is kept", () => {
+	const PHONE: PlatformInfo = { os: "ios", mobile: true, phone: true };
+	assert.equal(normaliseDevice(null, PHONE).local.endpoint, "");
+	assert.equal(normaliseDevice({ local: { endpoint: "http://localhost:11434/v1" } }, PHONE).local.endpoint, "");
+	assert.equal(normaliseDevice({ local: { endpoint: "http://192.168.1.20:8880/v1" } }, PHONE).local.endpoint, "http://192.168.1.20:8880/v1");
+	assert.equal(normaliseDevice(null, MAC).local.endpoint, "http://localhost:8880/v1");
+});

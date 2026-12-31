@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
-	base64ToBytes, detectAudio, fixWavSizes, headerValue, parseWav, pcmRateFromContentType, pcmToWav, silentWav,
+	base64ToBytes, detectAudio, fixWavSizes, headerValue, mp3Duration, parseWav, pcmRateFromContentType, pcmToWav, silentWav,
 } from "../tts/wav";
 
 function buf(...parts: (number[] | string | Uint8Array)[]): ArrayBuffer {
@@ -317,4 +317,58 @@ describe("headerValue and pcmRateFromContentType", () => {
 		assert.equal(pcmRateFromContentType("audio/pcm;rate=-24000"), null);
 		assert.equal(pcmRateFromContentType("audio/pcm;rate"), null);
 	});
+});
+
+/* ── mp3Duration (one frame walker for the engine and the sinks) ──────────── */
+
+function mp3Frames(seconds: number, opts: { id3?: boolean; xing?: boolean } = {}): Uint8Array {
+	const FRAME = 417;
+	const frames = Math.max(2, Math.round(seconds / (1152 / 44100)));
+	const head = opts.id3 ? 10 : 0;
+	const out = new Uint8Array(head + frames * FRAME);
+	if (opts.id3) out.set([0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 0]);
+	for (let i = 0; i < frames; i++) {
+		const o = head + i * FRAME;
+		out.set([0xff, 0xfb, 0x90, 0x64], o);
+	}
+	if (opts.xing) out.set([0x49, 0x6e, 0x66, 0x6f], head + 36);
+	return out;
+}
+
+function join(...parts: Uint8Array[]): ArrayBuffer {
+	const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+	let off = 0;
+	for (const p of parts) {
+		out.set(p, off);
+		off += p.length;
+	}
+	return out.buffer;
+}
+
+const FRAME_S = 1152 / 44100;
+
+test("mp3Duration: MP3 files joined together, each with its own ID3 tag, count in full (SNK-3, NET-5)", () => {
+	const a = mp3Duration(join(mp3Frames(2, { id3: true }), mp3Frames(3, { id3: true })));
+	const b = mp3Duration(join(mp3Frames(3, { id3: true }), mp3Frames(2, { id3: true })));
+	const c = mp3Duration(join(mp3Frames(2, { id3: true }), mp3Frames(2, { id3: true }), mp3Frames(3, { id3: true })));
+	assert.ok(a !== null && Math.abs(a - 5) < 0.05, String(a));
+	assert.ok(b !== null && Math.abs(b - 5) < 0.05, String(b));
+	assert.ok(c !== null && Math.abs(c - 7) < 0.05, String(c));
+});
+
+test("mp3Duration: an Info frame carries no sound, in each joined file too (HYG-3)", () => {
+	const one = mp3Duration(join(mp3Frames(1, { xing: true })));
+	const frames = Math.round(1 / FRAME_S);
+	assert.ok(one !== null && Math.abs(one - (frames - 1) * FRAME_S) < 1e-6, String(one));
+	const two = mp3Duration(join(mp3Frames(1, { id3: true, xing: true }), mp3Frames(1, { id3: true, xing: true })));
+	assert.ok(two !== null && Math.abs(two - 2 * (frames - 1) * FRAME_S) < 1e-6, String(two));
+});
+
+test("mp3Duration: trailing junk is refused; a trailing ID3v1 tag is not (HYG-3)", () => {
+	assert.equal(mp3Duration(join(mp3Frames(0.26), new Uint8Array(3000))), null);
+	const tag = new Uint8Array(128);
+	tag.set([0x54, 0x41, 0x47]);
+	const d = mp3Duration(join(mp3Frames(1), tag));
+	assert.ok(d !== null && Math.abs(d - Math.round(1 / FRAME_S) * FRAME_S) < 1e-6, String(d));
+	assert.equal(mp3Duration(new ArrayBuffer(4000)), null);
 });

@@ -7,6 +7,8 @@ interface Fb2Doc {
 	href: string;
 	title: string;
 	nodes: Element[];
+	/** reader-aloud: the nodes that come from a body named notes or comments. */
+	noteNodes?: Set<Element>;
 }
 
 interface Fb2Image {
@@ -104,7 +106,8 @@ class Fb2Translator {
 		const toc = this.planMain(main);
 		if (extra.length) {
 			const nodes = extra.flatMap((b) => kids(b));
-			this.docs.push({ href: NOTES_DOC, title: text(kid(extra[0], "title")) || "Notes", nodes });
+			const noteNodes = new Set(extra.filter((b) => /^(notes|comments)$/i.test(b.getAttribute("name") ?? "")).flatMap((b) => kids(b)));
+			this.docs.push({ href: NOTES_DOC, title: text(kid(extra[0], "title")) || "Notes", nodes, noteNodes });
 			toc.push({ label: text(kid(extra[0], "title")) || "Notes", href: NOTES_DOC, children: [] });
 		}
 		for (const d of this.docs) this.indexIds(d);
@@ -180,10 +183,13 @@ class Fb2Translator {
 
 	private renderDoc(d: Fb2Doc): string {
 		const body = this.out.createElement("body");
-		for (const node of d.nodes) this.appendBlock(body, node, 0, d.href);
-		// reader-aloud: each section of a notes body is a note, so "Skip footnotes" can leave it out.
-		if (d.href === NOTES_DOC) {
-			for (const el of Array.from(body.children)) {
+		for (const node of d.nodes) {
+			const before = body.children.length;
+			this.appendBlock(body, node, 0, d.href);
+			// reader-aloud: each section of a notes body is a note, so "Skip footnotes" can leave it out.
+			// Other bodies (an appendix, a second work) are read.
+			if (!d.noteNodes?.has(node)) continue;
+			for (const el of Array.from(body.children).slice(before)) {
 				if (el.localName === "section") el.setAttribute("role", "doc-endnote");
 			}
 		}

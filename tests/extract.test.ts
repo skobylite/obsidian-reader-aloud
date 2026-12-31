@@ -263,7 +263,7 @@ test("the 80 percent rule marks a notes file", () => {
 	const notes = (n: number, total: number) => {
 		let html = "<h1>Notes</h1>";
 		for (let i = 1; i <= total; i++) {
-			html += i <= n ? `<p><a href="ch1.xhtml#r${i}">${i}</a> Note ${i}.</p>` : `<p>Plain ${i}.</p>`;
+			html += i <= n ? `<p id="n${i}"><a href="ch1.xhtml#r${i}">${i}</a> Note ${i}.</p>` : `<p>Plain ${i}.</p>`;
 		}
 		return extract(spine(html));
 	};
@@ -525,4 +525,57 @@ test("blocksFor: a text node split inside a middle block makes the cache stale",
 	const second = blocksFor(root, 3, "en");
 	assert.notEqual(second, first);
 	assert.equal(second[1].text, "Opening words here.");
+});
+
+/* ── Review 2 regressions ────────────────────────────────────────────────── */
+
+test("TXT-1 chapter headings that link back to an in-file contents list are read", () => {
+	const roman = extract(spine('<ul><li id="toc1"><a href="#ch1">I</a></li><li id="toc2"><a href="#ch2">II</a></li></ul>'
+		+ '<section id="ch1"><h2><a href="#toc1">I</a></h2><p>It was the best of times.</p><p>Second paragraph of chapter one.</p></section>'
+		+ '<section id="ch2"><h2><a href="#toc2">II</a></h2><p>Chapter two text here.</p></section>'));
+	assert.deepEqual(roman.map((b) => [b.text, b.skipped]), [
+		["I", null], ["II", null], ["I", null], ["It was the best of times.", null],
+		["Second paragraph of chapter one.", null], ["II", null], ["Chapter two text here.", null]]);
+	const numbered = extract(spine('<p id="t1"><a href="#c1">1.</a> Beginnings</p><div id="c1"><h3><a href="#t1">1.</a> Beginnings</h3><p>The body of the chapter.</p></div>'));
+	assert.deepEqual(numbered.map((b) => b.skipped), [null, null, null]);
+	// A real backlinked note is still skipped.
+	const note = extract(spine('<p>Ref<a id="r1" href="#f1">1</a>.</p><div id="f1"><p><a href="#r1">1.</a> Source.</p><p>More.</p></div>'));
+	assert.deepEqual(note.map((b) => b.skipped), [null, "footnote", "footnote"]);
+});
+
+test("TXT-2 a chapter whose paragraphs open with short cross-file links is not a notes file", () => {
+	const one = extract(spine('<h1>Chapter 2</h1><p><a href="ch1.xhtml#x">In</a> the previous chapter we saw much. This continues.</p>'));
+	assert.deepEqual(one.map((b) => b.skipped), [null, null]);
+	let verses = "<h2>Genesis 1</h2>";
+	for (let i = 1; i <= 5; i++) verses += `<p><a href="index.xhtml#gen1-${i}">${i}</a> In the beginning verse ${i}.</p>`;
+	assert.ok(extract(spine(verses)).every((b) => b.skipped === null));
+	// A real notes file: each note carries the id its reference points to.
+	let notes = "<h1>Notes</h1>";
+	for (let i = 1; i <= 4; i++) notes += `<p id="n${i}"><a href="ch1.xhtml#r${i}">${i}</a> Note ${i}.</p>`;
+	assert.ok(extract(spine(notes)).every((b) => b.skipped === "footnote"));
+	// Calibre style: the id sits on the lead link; a wrapper div carries it.
+	let calibre = "<h1>Notes</h1>";
+	for (let i = 1; i <= 3; i++) calibre += `<div id="w${i}"><p><a href="ch1.xhtml#r${i}">[${i}]</a> Note ${i}.</p></div>`;
+	assert.ok(extract(spine(calibre)).every((b) => b.skipped === "footnote"));
+});
+
+test("TXT-3 a part title with its own footnote keeps its title", () => {
+	const blocks = extract(spine('<h1>Part One<a href="#fn1" id="r1" role="doc-noteref">*</a></h1>'
+		+ '<aside role="doc-footnote" id="fn1"><p><a href="#r1" role="doc-backlink">*</a> First published in 1920.</p></aside>'));
+	assert.deepEqual(blocks.map((b) => [b.text, b.skipped]), [["Part One", null], ["First published in 1920.", "footnote"]]);
+});
+
+test("TXT-5 a note link glued to a number is a mark, not part of the number", () => {
+	const blocks = extract(spine('<p>In 1850<a href="#n3" id="r3">3</a> the town grew.</p><p id="n3"><a href="#r3">3</a> Census.</p>'));
+	assert.equal(blocks[0].text, "In 1850 the town grew.");
+});
+
+test("TXT-6 an inline footnote does not split its sentence", () => {
+	const root = spine('<p>Text before<span data-tmr-epub-type="footnote">the note</span> and after.</p><p>Next.</p>');
+	const blocks = extract(root);
+	assert.deepEqual(blocks.map((b) => [b.text, b.skipped]), [["Text before and after.", null], ["the note", "footnote"], ["Next.", null]]);
+	// Points still map in document order: in the note, and in the text after it.
+	assert.deepEqual(positionOf(blocks, textNode(root, " and after."), 3), { blockKey: "b0", char: 14 });
+	assert.deepEqual(positionOf(blocks, textNode(root, "the note"), 2), { blockKey: "b1", char: 2 });
+	assert.deepEqual(positionOf(blocks, textNode(root, "Next."), 1), { blockKey: "b2", char: 1 });
 });
