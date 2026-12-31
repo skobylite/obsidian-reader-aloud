@@ -3,6 +3,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { test } from "node:test";
 import { parseHTML } from "linkedom";
 import { markdownToEpubZip, type NoteSource } from "../md";
+import { compileFunction } from "node:vm";
 import { extractBlocks } from "../tts/extract";
 import type { BlockDom } from "../tts/types";
 
@@ -135,6 +136,18 @@ function assertWellFormed(xml: string, name: string): void {
 	}
 	assert.deepEqual(open, [], `${name}: every element is closed`);
 }
+
+/** The reader's own isRegisterableBlock, compiled from pretext-layer.ts: importing that module pulls in
+ *  the initials worker, which only the plugin build provides. */
+const isRegisterableBlock = ((): ((el: HTMLElement) => boolean) => {
+	const src = readFileSync(new URL("../pretext-layer.ts", import.meta.url), "utf8");
+	const nested = /^const NESTED_BLOCK_SELECTOR = ("[^"]*");$/m.exec(src)?.[1];
+	const at = src.indexOf("export function isRegisterableBlock(el: HTMLElement): boolean {");
+	assert.ok(nested && at >= 0, "pretext-layer.ts has isRegisterableBlock");
+	const body = src.slice(src.indexOf("{", at) + 1, src.indexOf("\n}\n", at));
+	const check = compileFunction(body, ["el", "NESTED_BLOCK_SELECTOR"]) as (el: HTMLElement, selector: string) => boolean;
+	return (el) => check(el, JSON.parse(nested) as string);
+})();
 
 const FIXTURES = new URL("../tests/fixtures/md/", import.meta.url);
 const fixtureNames = readdirSync(FIXTURES).filter((f) => f.endsWith(".md")).sort();
@@ -481,6 +494,11 @@ test("MD-15 comments and raw HTML: structure kept, nothing that runs, no attribu
 		assert.doesNotMatch(html, /<a\b/, text);
 		assert.deepEqual(spoken(c), ["Go t."], text);
 	}
+	const quoted = await page(`Go <a href='https://x.org/"onmouseover="bad()'>t</a> now.`);
+	assert.doesNotMatch(quoted.html, /\sonmouseover=/, "a single-quoted href cannot carry an attribute");
+	assert.match(quoted.html, /<a href="https:\/\/x\.org\/&quot;onmouseover=&quot;bad\(\)">t<\/a>/);
+	assert.deepEqual(Array.from(quoted.root.querySelector("a")?.attributes ?? [], (a) => a.name), ["href"]);
+	for (const text of ['Go <a href="https://x.org"/> now.', "Go <a/> now."]) assert.doesNotMatch((await page(text)).html, /<a\b/, text);
 	assert.match((await page('Open <a href="https://x.org">left open')).html, /<a href="https:\/\/x\.org">left open<\/a>/,
 		"a kept link is closed");
 	assert.match((await page('<div><a href="https://x.org">open block</div>')).html, /<a href="https:\/\/x\.org">open block\n?<\/a>/,
@@ -488,7 +506,9 @@ test("MD-15 comments and raw HTML: structure kept, nothing that runs, no attribu
 	assert.match((await page("<div>1 < 2 &amp; 3</div>")).html, /<p>1 &lt; 2 &amp; 3<\/p>/, "a < that starts no tag, and an entity as written");
 
 	const bad = ["<script>bad()</script>", "<style>bad{}</style>", '<iframe src="x">bad</iframe>', '<svg onload="bad()">bad</svg>',
-		"<template>bad</template>", "<noscript>bad</noscript>", "<script>bad()", "<svg><svg>bad</svg>bad</svg>"];
+		"<template>bad</template>", "<noscript>bad</noscript>", "<script>bad()", "<svg><svg>bad</svg>bad</svg>",
+		"<textarea>bad</textarea>", "<object>bad</object>", "<math><mi>bad</mi></math>", "<select><option>bad</option></select>",
+		"<head>bad</head>", "<title>bad</title>"];
 	for (const tag of bad) {
 		for (const text of [tag, `Text ${tag} more`]) {
 			const { c, html } = await page(text);
@@ -497,6 +517,9 @@ test("MD-15 comments and raw HTML: structure kept, nothing that runs, no attribu
 		}
 	}
 	assert.deepEqual(spoken(await convert("Text <script>bad()</script> more.")), ["Text more."]);
+	assert.deepEqual(spoken(await convert("<svg><svg/>bad</svg>after words")), ["after words"], "a self-closing tag of the dropped element opens nothing");
+	assert.deepEqual(spoken(await convert("Before <textarea>secret words</textarea> <object>obj words</object> <math><mi>x</mi></math> <title>title words</title> after.")),
+		["Before after."]);
 
 	const details = await page("<details><summary>S</summary>T</details>");
 	assert.equal(details.root.querySelectorAll("p").length, 1);
@@ -868,11 +891,10 @@ test("MD-22 the fixtures end to end: nothing of the syntax is spoken, and every 
 
 	const highlights = Array.from(article.chapters[0].root.querySelectorAll("a"), (a) => a).filter((a) => a.textContent === "View Highlight");
 	assert.equal(highlights.length, 29);
-	// The reader gives a paragraph id only to a p or to an li with no block inside (pretext-layer.ts isRegisterableBlock).
+	// The reader gives a paragraph id only to a block that passes its own isRegisterableBlock (R-TEST-6: imported, not copied).
 	for (const a of highlights) {
 		const block = a.closest("p, li");
-		const leaf = block?.localName === "p" || (block?.localName === "li" && !block.querySelector("p, ul, ol, li, div"));
-		assert.ok(leaf, `${block?.textContent ?? ""}: a p or a leaf li`);
+		assert.ok(block && isRegisterableBlock(block as unknown as HTMLElement), `${block?.textContent ?? ""}: a p or a leaf li`);
 	}
 	assert.equal(highlights.filter((a) => a.closest("li > p")).length, 8, "the items with a nested Note or Tags keep a paragraph");
 });
@@ -1431,4 +1453,59 @@ test("R-SEC-07 long paragraphs of note links, of tags with emphasis, and after a
 	assert.deepEqual(spoken(await convert("See [Plan.md](Plan.md), [x](https://a.org/x), <https://b.org/y> and [m](mailto:a@b.org) and #tag [#in](https://c.org).")),
 		["See Plan, x, b.org and m and tag #in."]);
 	assert.deepEqual(spoken(await convert("A <script>bad *x* [l](n.md)</script> B <svg>c</svg> D")), ["A B D"]);
+});
+
+test("R-TEST-4 a heading with inline code keeps the code in its Contents label, and a section embed finds it", async () => {
+	const c = await convert("# Notes\n\n## The `useState` hook\n\nText.\n\n## About [[Jane Doe]]\n\nMore.\n\n![[Other#The useState hook]]",
+		new Map([["Other.md", "## The `useState` hook\n\nHook text.\n\n## Other part\n\nNot this."]]));
+	assert.deepEqual(labels(toc(c.nav)), ["Notes", "The useState hook", "About Jane Doe"]);
+	const embed = c.chapters[0].root.querySelector("blockquote.md-embed");
+	assert.equal(embed?.querySelector("h2")?.textContent, "The useState hook");
+	assert.deepEqual(spoken(c).slice(-2), ["The useState hook", "Hook text."]);
+});
+
+test("R-TEST-5 an item that holds a nested numbered list keeps its own text in a paragraph", async () => {
+	const forms: [string, string][] = [
+		["- Highlight text. ([View Highlight](https://a.org/1))\n    1. first point\n    2. second point", "Highlight text. (View Highlight)"],
+		["1. Parent\n    - child\n2. Next", "Parent"],
+		["- Parent\n\t1. one\n\t2. two", "Parent"],
+		["- Parent\n      1. one\n      2. two", "Parent"],
+	];
+	for (const [text, own] of forms) {
+		const { root } = await page(text);
+		const item = root.querySelector("li");
+		assert.equal(item?.querySelector(":scope > p")?.textContent, own, text);
+		assert.ok(item?.querySelector(":scope > ul, :scope > ol"), `${text}: the nested list is in the item`);
+		for (const li of Array.from(root.querySelectorAll("li"))) {
+			const holds = li.querySelector("ul, ol") !== null;
+			assert.ok(holds ? li.querySelector(":scope > p") : isRegisterableBlock(li), `${li.textContent ?? ""}: a leaf, or it holds a p`);
+		}
+	}
+});
+
+test("R-TEST-9 an unclosed %% inside a list item or a quote ends with that item or quote", async () => {
+	assert.deepEqual(spoken(await convert("- %%open comment\n- second item\n- third item\n\nAfter.")), ["second item", "third item", "After."]);
+	assert.deepEqual(spoken(await convert("> %%open\n> quoted\n\nOutside paragraph.")), ["Outside paragraph."]);
+	assert.equal((await page("- $$ open\n- second item\n- third $$\n\nAfter.")).root.querySelectorAll("li").length, 3, "and $$");
+});
+
+test("R-TEST-10 a block embed of a numbered item keeps its number, and a section holds a heading inside a callout", async () => {
+	const other = "Intro.\n\n1. first\n2. second\n3. third ^c3\n\n## Part\n\nPart text.\n\n> [!note] Box\n> # Inside heading\n> box text\n\nMore part text.\n\n# Next top\n\nNot in part.";
+	const files: Files = new Map([["Other.md", other]]);
+	const c = await convert("![[Other#^c3]]\n\n![[Other#Part]]", files);
+	assert.equal(c.chapters[0].root.querySelector("blockquote.md-embed > ol")?.getAttribute("start"), "3");
+	assert.deepEqual(spoken(c), ["third", "Part", "Part text.", "Box", "Inside heading", "box text", "More part text."]);
+});
+
+test("R-TEST-12 bare words with dots stay words, an empty task box is a task, a byte order mark before a heading, and a removed div separates", async () => {
+	const words = await page("See readme.md and Node.js today.");
+	assert.doesNotMatch(words.html, /<a\b/);
+	const tasks = await page("- [ ]\n- [x]");
+	assert.deepEqual(Array.from(tasks.root.querySelectorAll("li"), (li) => [li.className, li.getAttribute("data-task")]), [["md-task", "todo"], ["md-task", "done"]]);
+	assert.doesNotMatch(tasks.html, /\[ \]|\[x\]/);
+	assert.deepEqual(spoken(tasks.c), []);
+	const bom = await page("\uFEFF# Title\n\nText.");
+	assert.equal(bom.root.querySelector("h1")?.textContent, "Title");
+	assert.deepEqual(spoken(bom.c), ["Title", "Text."]);
+	assert.deepEqual(spoken(await convert("<div>One</div><div>Two</div>")), ["One Two"]);
 });
