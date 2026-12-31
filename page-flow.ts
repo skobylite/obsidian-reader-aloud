@@ -381,6 +381,9 @@ export interface SettlerHost {
 	selecting(): boolean;
 	page(): number;
 	canTurn(direction: 1 | -1): boolean;
+	/** There seems to be no page to turn to: the pages may have been counted before the text
+	 *  settled, so count them again if that can be so (reader-aloud: a note just opened). */
+	recount(): void;
 	/** A swipe has ended. It goes on into the next chapter from the last page. */
 	turn(direction: 1 | -1): void;
 	/** A selection drag has scrolled another page into place. */
@@ -536,6 +539,8 @@ export class PageSettler extends Component {
 			if (Math.abs(down) < SLOP_PX) return;
 			drag.moving = true;
 			drag.y = clientY;
+			// A count from before the text settled would hold the page still and refuse the turn.
+			if (!this.host.canTurn(down < 0 ? 1 : -1)) this.host.recount();
 			stopGlide(this.content);
 			drag.top = this.scroller.scrollTop;
 		}

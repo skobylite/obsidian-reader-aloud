@@ -2352,6 +2352,10 @@ export class ReaderView extends ItemView {
 				selecting: () => !this.isExtending && this.holdsSelection(),
 				page: () => this.currentSpread,
 				canTurn: (direction) => this.canTurn(direction),
+				// reader-aloud: a note's first count can come before its text settled; a book's swipe is as before.
+				recount: () => {
+					if (this.isNote) this.recutPages();
+				},
 				turn: (direction) => {
 					this.clearAfterSwipe();
 					void (direction > 0 ? this.advance() : this.retreat());
