@@ -12,7 +12,7 @@
     "importHelpers": true,
     "isolatedModules": true,
     "skipLibCheck": true,
-    "lib": ["ES6", "DOM", "DOM.Iterable"]
+    "lib": ["ES6", "DOM", "DOM.Iterable", "ES2022.Intl"]
   },
   "include": ["**/*.ts"]
 }

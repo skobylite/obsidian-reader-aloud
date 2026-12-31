@@ -9,3 +9,6 @@ data.json
 
 # Build artifact — BRAT installs from release assets, not the repo tree
 main.js
+
+# Bundled unit tests (npm test)
+.test-out/
