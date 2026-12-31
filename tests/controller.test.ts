@@ -3084,6 +3084,115 @@ describe("review round 3: the pill turn on moving pages", () => {
 		assert.equal(r.host.page, 2);
 	});
 
+	/* S1-LOGIC-1: a user turn glides for the Page turn speed (up to 800 ms), on the smoothstep curve of page-flow.ts;
+	 * place().settled is false until it ends. Vertical and stacked pages move up ("y"), paged pages sideways ("x"). */
+	function glider(r: Rig, axis: "x" | "y", ms: number, at: (key: string, char: number) => Box) {
+		let from = 0;
+		let to = 0;
+		let began = -1;
+		const shown = (): number => {
+			if (began < 0) return r.host.page;
+			const k = Math.min(1, (clock.now - began) / Math.max(1, ms));
+			if (k >= 1) {
+				began = -1;
+				return r.host.page;
+			}
+			const p = k * (2 - k);
+			return to + (from - to) * (1 - p * p * (3 - 2 * p));
+		};
+		r.deps.firstRect = (range) => {
+			const f = asFake(range);
+			if (!f) return null;
+			const d = shown() - r.host.pageOfRange(range);
+			const b = at(f.key, f.start);
+			const dx = axis === "x" ? d * 400 : 0;
+			const dy = axis === "y" ? d * 718 : 0;
+			return box(b.top - dy, b.bottom - dy, b.left - dx, b.right - dx);
+		};
+		const place = r.host.place.bind(r.host);
+		r.host.place = () => {
+			const p = place();
+			return p && { ...p, settled: shown() === r.host.page };
+		};
+		return (c: ReadAloudController, page: number): void => {
+			c.onUserNavigate();
+			from = r.host.page;
+			to = page;
+			began = ms > 0 ? clock.now : -1;
+			r.host.page = page;
+			c.onPageChanged(true);
+		};
+	}
+
+	function speakEvery(r: Rig, c: ReadAloudController, gap: number, words: Array<[number, number]>): void {
+		for (const [a, b] of words) {
+			r.engine.word(a, b);
+			tick(gap);
+			c.onPageChanged(false);
+			tick(gap);
+		}
+	}
+
+	// Block 1: sentence a five lines above the pill, sentence b in the covered line.
+	const b1Lines = (key: string, char: number): Box =>
+		(key === "b1" && char >= 21 ? box(677, 696) : key === "b1" ? box(560, 580) : box(100, 120));
+	for (const [flow, axis] of [["vertical or stacked", "y"], ["paged", "x"]] as const) {
+		for (const ms of [0, 250, 450, 800]) {
+			for (const paused of [false, true]) {
+				t(`S1-LOGIC-1 (${flow}, turn speed ${ms} ms${paused ? ", paused" : ""}): a tap back onto the voice's page with the word under the pill holds`, async () => {
+					const r = makeRig();
+					r.ui.pill = FULL;
+					const turn = glider(r, axis, ms, aSplit);
+					const c = controller(r);
+					c.userToggle();
+					r.engine.start();
+					r.engine.word(0, 4);
+					tick(10);
+					speak(r, c, [[10, 14]]);
+					assert.deepEqual(r.host.turns.map((x) => x[0]), [1], "pushed past the pill");
+					if (paused) c.userToggle();
+					turn(c, 0);
+					tick(100);
+					if (paused) {
+						c.userToggle();
+						r.engine.start();
+					}
+					speak(r, c, [[15, 19]]);
+					tick(300);
+					speakEvery(r, c, 200, [[16, 19], [17, 19]]);
+					await flush();
+					assert.deepEqual(r.host.turns.map((x) => x[0]), [1], "no pill turn on the page the user turned back to");
+					assert.equal(r.host.page, 0);
+				});
+			}
+
+			t(`S1-LOGIC-1 (${flow}, turn speed ${ms} ms): a tap forward onto the voice's page keeps the pill turn for its covered line`, async () => {
+				const r = makeRig();
+				r.ui.pill = FULL;
+				const turn = glider(r, axis, ms, b1Lines);
+				const c = controller(r);
+				c.userToggle();
+				r.engine.start();
+				speak(r, c, [[0, 4]]);
+				await next(r, 2);
+				speak(r, c, [[0, 4]]);
+				assert.deepEqual(r.host.turns.map((x) => x[0]), [1]);
+				turn(c, 0);
+				tick(1500);
+				speak(r, c, [[5, 9]]);
+				turn(c, 1);
+				tick(100);
+				speak(r, c, [[10, 14]]);
+				tick(900);
+				speak(r, c, [[15, 19]]);
+				await next(r);
+				speakEvery(r, c, 100, [[0, 4], [5, 9]]);
+				assert.equal(r.engine.last.req.chunk.id, chunkId(0, 1, "b"));
+				assert.deepEqual(r.host.turns.map((x) => x[0]), [1, 2], "the pill turn for the covered line");
+			});
+		}
+	}
+
 	/* L3-PHONE-3: turnTo() reports the new page at once (onPageChanged runs inside it), the content moves there over
 	 * 250 ms. Block 1 starts on page 1 in the overlap line: with page 0 shown it sits under the raised pill (y 703). */
 	function moving(r: Rig, flow: "paged" | "vertical", c: () => ReadAloudController): void {
@@ -3117,7 +3226,9 @@ describe("review round 3: the pill turn on moving pages", () => {
 		};
 	}
 
-	for (const flow of FLOWS) {
+	// Vertical only (stacked spreads move up the same way): paged pages move sideways under a full-width bottom pill,
+	// so a mid-slide word is never judged covered when it would not be at rest.
+	for (const flow of ["vertical"] as const) {
 		for (const paused of [false, true]) {
 			t(`L3-PHONE-3 (${flow}${paused ? ", paused" : ""}): the voice's turn onto the next page decides the pill turn on the settled page`, async () => {
 				const r = makeRig();

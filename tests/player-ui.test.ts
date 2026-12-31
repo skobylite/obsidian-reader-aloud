@@ -312,28 +312,33 @@ test("L1-PHONE-1, L2-DESKTOP-1: pillRect spans the whole line in every bottom pl
 		return r && { top: r.top, bottom: r.bottom, left: r.left, right: r.right };
 	};
 	let phoneWidth = false;
-	(root.win as unknown as { matchMedia: (q: string) => { matches: boolean } }).matchMedia = (q) =>
-		({ matches: phoneWidth && q === "(max-width: 550px)" });
-	const OWN = { top: 669, bottom: 718, left: 37, right: 353 };
-	const LINE = { top: 669, bottom: 718, left: 0, right: 390 };
-	// Placement A (a wide pane in a wide window): the pill hangs in the top band and keeps its own box.
-	assert.deepEqual(edges(), OWN);
-	// A phone turned sideways tracks the navbar, but its window is wide: placement A too.
-	root.addClass("tmr-navbar-tracked");
-	assert.deepEqual(edges(), OWN);
-	// Placements B1 and B2 (a window of 550px or less): the root's width, the pill's own top and bottom.
-	phoneWidth = true;
-	assert.deepEqual(edges(), LINE);
-	// Placement C in a small window (no navbar: iPad Split View): the root's width too.
-	root.removeClass("tmr-navbar-tracked");
-	assert.deepEqual(edges(), LINE);
-	// L2-DESKTOP-1, placement C in a narrow pane of a wide window: the root's width too.
-	phoneWidth = false;
-	root.addClass("tmr-tts-narrow");
-	assert.deepEqual(edges(), LINE);
-	// Back to a wide pane: read fresh, the pill's own box again.
-	root.removeClass("tmr-tts-narrow");
-	assert.deepEqual(edges(), OWN);
+	const win = root.win as unknown as { matchMedia: (q: string) => { matches: boolean } };
+	const prev = win.matchMedia;
+	win.matchMedia = (q) => ({ matches: phoneWidth && q === "(max-width: 550px)" });
+	try {
+		const OWN = { top: 669, bottom: 718, left: 37, right: 353 };
+		const LINE = { top: 669, bottom: 718, left: 0, right: 390 };
+		// Placement A (a wide pane in a wide window): the pill hangs in the top band and keeps its own box.
+		assert.deepEqual(edges(), OWN);
+		// A phone turned sideways tracks the navbar, but its window is wide: placement A too.
+		root.addClass("tmr-navbar-tracked");
+		assert.deepEqual(edges(), OWN);
+		// Placements B1 and B2 (a window of 550px or less): the root's width, the pill's own top and bottom.
+		phoneWidth = true;
+		assert.deepEqual(edges(), LINE);
+		// Placement C in a small window (no navbar: iPad Split View): the root's width too.
+		root.removeClass("tmr-navbar-tracked");
+		assert.deepEqual(edges(), LINE);
+		// L2-DESKTOP-1, placement C in a narrow pane of a wide window: the root's width too.
+		phoneWidth = false;
+		root.addClass("tmr-tts-narrow");
+		assert.deepEqual(edges(), LINE);
+		// Back to a wide pane: read fresh, the pill's own box again.
+		root.removeClass("tmr-tts-narrow");
+		assert.deepEqual(edges(), OWN);
+	} finally {
+		win.matchMedia = prev;
+	}
 });
 
 test("narrow pane: the root is marked at 550px or less, whatever the window width", () => {

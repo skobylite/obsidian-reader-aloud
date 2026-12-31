@@ -498,9 +498,14 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		s.pushedAt = null;
 		this.clearTimer("relockTimer");
 		const turnPos = { ...s.wordPos };
-		this.relockTimer = window.setTimeout(() => {
+		const decide = (tries: number): void => {
 			this.relockTimer = null;
 			if (!this.alive(s)) return;
+			// A slow Page turn speed (up to 800 ms) still moves the page: wait for it to rest, for about 1.2 s at most.
+			if (this.host.place()?.settled === false && tries < 8) {
+				this.relockTimer = window.setTimeout(() => decide(tries + 1), 100);
+				return;
+			}
 			// A relock while the page slid held the page provisionally: decide it again from the settled page, by the
 			// word spoken at the turn. A word left on another page is not under the pill, wherever its rect sits.
 			const spread = this.host.place()?.spread;
@@ -512,7 +517,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			}
 			this.relock(s);
 			this.updateAway(s);
-		}, RELOCK_DELAY_MS);
+		};
+		this.relockTimer = window.setTimeout(() => decide(0), RELOCK_DELAY_MS);
 	}
 
 	onShown(): void {
@@ -1649,7 +1655,6 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		} else if (page === place.spread && page + 1 < place.pages && page !== s.noPushOn) {
 			// The spoken word is on the shown page but under the player pill (phones): show the next page. While the
 			// page still moves there, the word's rect is where it was: the next word decides.
-			if (place.settled === false) s.resyncDue = true;
 			const word = place.settled === false ? null : this.underPill(s);
 			if (word) {
 				target = page + 1;
