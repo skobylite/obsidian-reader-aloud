@@ -193,6 +193,7 @@ test("MD-19 an empty note and a frontmatter-only note give one document with an 
 		assert.equal(message.length, 1);
 		assert.equal(message[0].textContent, "This note is empty.");
 		assert.equal(message[0].getAttribute("class"), "tmr-unspoken");
+		assert.deepEqual(spoken(c), [], "the message is not read");
 		assert.deepEqual(labels(toc(c.nav)), ["T"]);
 	}
 });

@@ -321,6 +321,11 @@ test("callout separators are not read", () => {
 		["Step one.", "Step two."]);
 });
 
+test("text marked unspoken is shown but not read", () => {
+	assert.deepEqual(texts('<p>Text <span class="tmr-unspoken">hidden</span> more.</p>'), ["Text more."]);
+	assert.deepEqual(texts('<p>A.</p><p class="tmr-unspoken">Gone.</p><p>B.</p>'), ["A.", "B."]);
+});
+
 test("images: alt text is never read, except a leading drop-cap letter", () => {
 	assert.deepEqual(texts('<figure><img alt="A map of the harbour"/><figcaption>The harbour.</figcaption></figure>'), ["The harbour."]);
 	assert.deepEqual(texts('<p>Text <img alt="X"/> on.</p>'), ["Text on."]);
