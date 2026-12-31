@@ -851,19 +851,20 @@ interface CapacitorGlobal {
 }
 
 /** What md.ts reads from the vault for one note: embedded notes, never a picture (A16).
- *  Links resolve from the note's own folder. */
-function noteSource(app: App, note: TFile): NoteSource {
-	const read = <T>(path: string, how: (file: TFile) => Promise<T>): Promise<T> => {
-		const file = app.vault.getFileByPath(path);
-		return file ? how(file) : Promise.reject(new Error(`${path} is not in the vault`));
-	};
+ *  Links resolve from the note's own folder. Each read records the embedded note's stamp in
+ *  `embeds` ("gone" when it is not there), so an edit to it reloads the note (reloadIfChanged). */
+function noteSource(app: App, note: TFile, embeds: Map<string, string>): NoteSource {
 	return {
 		resolve: (link) => {
 			// The lookup fails on a link that still carries its #subpath.
 			const path = getLinkpath(link);
 			return path ? app.metadataCache.getFirstLinkpathDest(path, note.path)?.path ?? null : null;
 		},
-		readText: (path) => read(path, (file) => app.vault.cachedRead(file)),
+		readText: (path) => {
+			const file = app.vault.getFileByPath(path);
+			embeds.set(path, file ? stampOf(file) : "gone");
+			return file ? app.vault.cachedRead(file) : Promise.reject(new Error(`${path} is not in the vault`));
+		},
 	};
 }
 
@@ -877,6 +878,12 @@ function vaultAddress(app: App, path: string): string | null {
 /** Changes when the note's file changes. */
 function stampOf(file: TFile): string {
 	return `${file.stat.mtime}:${file.stat.size}`;
+}
+
+/** The stamp of the file at `path` now, or "gone". */
+function stampAt(app: App, path: string): string {
+	const file = app.vault.getFileByPath(path);
+	return file ? stampOf(file) : "gone";
 }
 
 // ─── REGION: ReaderView — Fields ────────────────────────────────────────────
@@ -1040,6 +1047,8 @@ export class ReaderView extends ItemView {
 	private restoring: Promise<void> | null = null;
 	/** The note's file as it was when it was last loaded; empty after a failed load, so the next open retries. */
 	private noteStamp = "";
+	/** reader-aloud: the stamp of each note the open note embeds, as it was read. */
+	private noteEmbeds = new Map<string, string>();
 	// reader-aloud: the view's read-aloud controller and the state its host needs.
 	readonly readAloud: ReadAloudController;
 	/** Set only around the controller's own synchronous advance/retreat/savePosition calls. */
@@ -2077,7 +2086,11 @@ export class ReaderView extends ItemView {
 		// A released or restoring tab reads the file again on its own; a second load would race it.
 		if (!this.isNote || this.released || this.restoring) return;
 		const file = this.currentFile;
-		if (file && stampOf(file) !== this.noteStamp) this.reloadInPlace(file);
+		if (!file) return;
+		// The note's text holds the text of the notes it embeds: an edit to one of them counts too.
+		const changed = stampOf(file) !== this.noteStamp
+			|| Array.from(this.noteEmbeds).some(([path, stamp]) => stampAt(this.app, path) !== stamp);
+		if (changed) this.reloadInPlace(file);
 	}
 
 	private reloadInPlace(file: TFile): void {
@@ -3034,8 +3047,10 @@ export class ReaderView extends ItemView {
 			const before = this.book;
 			// Taken first, so a second open during this load does not load it again.
 			this.noteStamp = stampOf(file);
+			this.noteEmbeds = new Map();
+			const embeds = this.noteEmbeds;
 			await this.loadEpub(async () => {
-				const note = await markdownToEpubZip(await this.app.vault.cachedRead(file), file.basename, noteSource(this.app, file));
+				const note = await markdownToEpubZip(await this.app.vault.cachedRead(file), file.basename, noteSource(this.app, file, embeds));
 				return showNotePictures(await parseEpubZip(note.zip), note.pictures, (path) => vaultAddress(this.app, path));
 			}, initialPos);
 			// A failed parse leaves the old book in place.
@@ -3201,7 +3216,9 @@ export class ReaderView extends ItemView {
 		const dir = this.plugin.manifest.dir;
 		const adapter = this.app.vault.adapter;
 		const mtime = async (name: string) => (dir ? (await adapter.stat(`${dir}/${name}`))?.mtime ?? 0 : 0);
-		return [this.plugin.manifest.version, await mtime("main.js"), await mtime("styles.css"), file.stat.mtime, file.stat.size, this.capitalLayout].join(":");
+		// reader-aloud: a note's pages hold the notes it embeds, as they were read.
+		const embeds = this.isNote ? Array.from(this.noteEmbeds, ([path, stamp]) => `${path}=${stamp}`) : [];
+		return [this.plugin.manifest.version, await mtime("main.js"), await mtime("styles.css"), file.stat.mtime, file.stat.size, this.capitalLayout, ...embeds].join(":");
 	}
 
 	private readStoredMeasures(path: string): StoredMeasures | null {
@@ -7045,7 +7062,7 @@ export default class ThirdMindReader extends Plugin {
 				.setTitle("Open in Reader Aloud")
 				.setIcon("headphones")
 				.setSection("quick")
-				.onClick(() => void this.openEpubInNewTab(file.path)));
+				.onClick(() => void this.openNoteInReader(file.path)));
 		}));
 
 		// Layout-ready, so the prompt never races Obsidian's own startup UI.
@@ -7484,7 +7501,7 @@ export default class ThirdMindReader extends Plugin {
 			checkCallback: (checking) => {
 				const file = this.app.workspace.getActiveViewOfType(MarkdownView)?.file;
 				if (!file || file.extension !== "md") return false;
-				if (!checking) void this.openEpubInNewTab(file.path);
+				if (!checking) void this.openNoteInReader(file.path);
 				return true;
 			},
 		});
@@ -7681,6 +7698,16 @@ export default class ThirdMindReader extends Plugin {
 		const leaf = this.app.workspace.getLeaf("tab");
 		await leaf.openFile(file);
 		await this.app.workspace.revealLeaf(leaf);
+	}
+
+	/** reader-aloud: edits still in an editor reach the file first, so the reader shows them. */
+	async openNoteInReader(path: string): Promise<void> {
+		for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+			const view = leaf.view;
+			// A failed save still opens the note, as it is on disk.
+			if (view instanceof MarkdownView && view.file?.path === path) await view.save().catch(() => undefined);
+		}
+		await this.openEpubInNewTab(path);
 	}
 
 	async openEpubInNewTab(filePath: string): Promise<void> {

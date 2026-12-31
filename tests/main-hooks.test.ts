@@ -269,6 +269,7 @@ test("MD-H2: a note loads through markdownToEpubZip and parseEpubZip, with its s
 		const view = {
 			book: "old" as unknown,
 			noteStamp: "earlier",
+			noteEmbeds: new Map([["Old.md", "1:1"]]),
 			currentFile: file,
 			get isNote() { return this.currentFile.extension === "md"; },
 			app: {
@@ -300,7 +301,10 @@ test("MD-H2: a note loads through markdownToEpubZip and parseEpubZip, with its s
 				calls.push(`convert ${text} ${title} ${String(source)}`);
 				return Promise.resolve({ zip: "zip", pictures: "pictures" });
 			},
-			(app: unknown, f: unknown) => { calls.push(`noteSource ${app === view.app} ${f === file}`); return "source"; },
+			(app: unknown, f: unknown, embeds: unknown) => {
+				calls.push(`noteSource ${app === view.app} ${f === file} ${embeds instanceof Map && embeds === view.noteEmbeds && embeds.size === 0}`);
+				return "source";
+			},
 			(f: { stat: { mtime: number; size: number } }) => `${f.stat.mtime}:${f.stat.size}`,
 			() => false, "vertical", "paged",
 			(book: string, pictures: string, address: (path: string) => string | null) => {
@@ -316,7 +320,7 @@ test("MD-H2: a note loads through markdownToEpubZip and parseEpubZip, with its s
 	assert.equal(ok.noteStamp, "5:10");
 	assert.deepEqual(calls, [
 		"renderShell", "toggleClass tmr-note true", "adoptCapitals", "stamp before load 5:10",
-		"cachedRead true", "noteSource true true", "convert # Text My note source", "parseEpubZip zip",
+		"cachedRead true", "noteSource true true true", "convert # Text My note source", "parseEpubZip zip",
 		"vaultAddress true Notes/p.png", "showNotePictures note book pictures app://x/Notes/p.png",
 	], "A16: the note's pictures are drawn from the vault by address");
 
@@ -327,6 +331,7 @@ test("MD-H2: a note loads through markdownToEpubZip and parseEpubZip, with its s
 	const book = await run("epub", true);
 	assert.equal(book.book, "book");
 	assert.equal(book.noteStamp, "earlier", "a book never touches the stamp");
+	assert.deepEqual([...book.noteEmbeds], [["Old.md", "1:1"]], "nor the embed stamps");
 	assert.ok(calls.includes("toggleClass tmr-note false"));
 	assert.ok(calls.includes("parseBook") && calls.includes("readBinary"));
 	assert.ok(!calls.some((c) => c.startsWith("convert") || c.startsWith("cachedRead")), "a book never goes through md.ts");
@@ -337,15 +342,15 @@ test("MD-H2: a note loads through markdownToEpubZip and parseEpubZip, with its s
 });
 
 test("MD-H2: a note's links resolve from its own path with the #subpath dropped, and a missing file rejects", async () => {
-	const at = main.indexOf("function noteSource(app: App, note: TFile): NoteSource {");
+	const at = main.indexOf("function noteSource(app: App, note: TFile, embeds: Map<string, string>): NoteSource {");
 	assert.ok(at >= 0);
-	const src = main.slice(main.indexOf("{", at) + 1, main.indexOf("\n}\n", at))
-		.replace("const read = <T>(path: string, how: (file: TFile) => Promise<T>): Promise<T> =>", "const read = (path, how) =>");
-	const make = compileFunction(src, ["app", "note", "getLinkpath"]) as (app: unknown, note: unknown, getLinkpath: (l: string) => string) => {
+	const src = main.slice(main.indexOf("{", at) + 1, main.indexOf("\n}\n", at));
+	const make = compileFunction(src, ["app", "note", "embeds", "getLinkpath", "stampOf"]) as (app: unknown, note: unknown, embeds: Map<string, string>,
+		getLinkpath: (l: string) => string, stampOf: (f: { stat: { mtime: number } }) => string) => {
 		resolve(link: string): string | null; readText(path: string): Promise<string>;
 	};
 	const lookups: string[] = [];
-	const files = new Map([["Notes/pic.png", { path: "Notes/pic.png" }], ["Notes/Other.md", { path: "Notes/Other.md" }]]);
+	const files = new Map([["Notes/pic.png", { path: "Notes/pic.png", stat: { mtime: 1 } }], ["Notes/Other.md", { path: "Notes/Other.md", stat: { mtime: 7 } }]]);
 	const app = {
 		metadataCache: {
 			getFirstLinkpathDest: (link: string, from: string) => {
@@ -360,14 +365,17 @@ test("MD-H2: a note's links resolve from its own path with the #subpath dropped,
 		},
 	};
 	// As Obsidian's getLinkpath: the part before the first "#".
-	const source = make(app, { path: "Notes/Note.md" }, (l) => l.split("#")[0]);
+	const embeds = new Map<string, string>();
+	const source = make(app, { path: "Notes/Note.md" }, embeds, (l) => l.split("#")[0], (f) => `stamp ${f.stat.mtime}`);
 	assert.equal(source.resolve("Other#^abc"), "Notes/Other.md");
 	assert.equal(source.resolve("Missing"), null);
 	assert.equal(source.resolve("#Part"), null, "a link to the note's own heading is not a file to read");
 	assert.deepEqual(lookups, ["Other from Notes/Note.md", "Missing from Notes/Note.md"]);
 	assert.deepEqual(Object.keys(source).sort(), ["readText", "resolve"], "A16: the source has no picture read");
+	assert.deepEqual([...embeds], [], "resolving reads nothing");
 	assert.equal(await source.readText("Notes/Other.md"), "other text");
 	await assert.rejects(source.readText("Notes/gone.md"));
+	assert.deepEqual([...embeds], [["Notes/Other.md", "stamp 7"], ["Notes/gone.md", "gone"]], "R-READ-3: each read records the note's stamp at the read");
 });
 
 test("A16: a picture's vault address is the vault's resource path of the file, or null when it is gone", () => {
@@ -441,9 +449,11 @@ test("MD-H6: the command offers only a note in the editor, and the file menu onl
 	class FakeMarkdownView {}
 	let active: unknown = null;
 	const opened: string[] = [];
+	// R-READ-2: both open through openNoteInReader, which saves the note's editors first.
 	const plugin = {
 		app: { workspace: { getActiveViewOfType: (type: unknown) => (type === FakeMarkdownView ? active : null) } },
-		openEpubInNewTab: (p: string) => { opened.push(p); return Promise.resolve(); },
+		openNoteInReader: (p: string) => { opened.push(p); return Promise.resolve(); },
+		openEpubInNewTab: () => { throw new Error("a note opens through openNoteInReader"); },
 	};
 	const check = make.call(plugin, FakeMarkdownView);
 	assert.equal(check(true), false, "no note in the editor");
@@ -486,20 +496,30 @@ test("MD-H6: the command offers only a note in the editor, and the file menu onl
 });
 
 test("MD-H7: opening a note already in a tab reloads it only when it changed, and never while that tab restores itself", async () => {
-	const reload = compileFunction(inner("\treloadIfChanged(): void {"), ["stampOf"]) as (stampOf: unknown) => void;
+	const reload = compileFunction(inner("\treloadIfChanged(): void {"), ["stampOf", "stampAt"]) as (stampOf: unknown, stampAt: unknown) => void;
 	const stampOf = (f: { stat: { mtime: number } }) => String(f.stat.mtime);
+	const now = new Map([["E.md", "5"]]);
+	const stampAt = (_app: unknown, path: string) => now.get(path) ?? "gone";
 	const reloads: unknown[] = [];
 	const view = (o: Record<string, unknown>) => ({
-		isNote: true, released: false, restoring: null, book: null, noteStamp: "1",
+		isNote: true, released: false, restoring: null, book: null, noteStamp: "1", noteEmbeds: new Map([["E.md", "5"]]), app: {},
 		currentFile: { stat: { mtime: 2 } }, reloadInPlace: (f: unknown) => reloads.push(f), ...o,
 	});
-	reload.call(view({ released: true }), stampOf);
-	reload.call(view({ restoring: Promise.resolve() }), stampOf);
-	reload.call(view({ noteStamp: "2" }), stampOf);
-	reload.call(view({ isNote: false }), stampOf);
+	reload.call(view({ released: true }), stampOf, stampAt);
+	reload.call(view({ restoring: Promise.resolve() }), stampOf, stampAt);
+	reload.call(view({ noteStamp: "2" }), stampOf, stampAt);
+	reload.call(view({ isNote: false }), stampOf, stampAt);
 	assert.equal(reloads.length, 0);
-	reload.call(view({}), stampOf);
+	reload.call(view({}), stampOf, stampAt);
 	assert.equal(reloads.length, 1, "no book guard: after a failed first open the retry reloads");
+	// R-READ-3: an edit to an embedded note reloads too; an unchanged one does not.
+	reload.call(view({ noteStamp: "2", noteEmbeds: new Map([["E.md", "4"]]) }), stampOf, stampAt);
+	assert.equal(reloads.length, 2, "an embedded note changed");
+	reload.call(view({ noteStamp: "2", noteEmbeds: new Map([["Gone.md", "gone"], ["E.md", "5"]]) }), stampOf, stampAt);
+	assert.equal(reloads.length, 2, "embeds unchanged, one still missing");
+	now.set("Gone.md", "9");
+	reload.call(view({ noteStamp: "2", noteEmbeds: new Map([["Gone.md", "gone"]]) }), stampOf, stampAt);
+	assert.equal(reloads.length, 3, "an embedded note that failed to read and is now there");
 
 	const open = asyncMethod("\tasync openEpubInNewTab(filePath: string): Promise<void> {", ["filePath", "READER_VIEW_TYPE", "ReaderView"]);
 	class FakeReader {
@@ -593,4 +613,49 @@ test("R-READ-1: a note whose reader tab was restored in the background (deferred
 	calls.length = 0;
 	await open.call(plugin, "b.epub", "reader", FakeReader);
 	assert.deepEqual(calls, ["new tab", "reveal new"], "a book behaves as before: only a loaded reader tab is found");
+});
+
+test("R-READ-2: a note opens in the reader only after the editors that show it have saved it", async () => {
+	const open = asyncMethod("\tasync openNoteInReader(path: string): Promise<void> {", ["path", "MarkdownView"]);
+	class FakeMarkdownView {
+		constructor(readonly file: { path: string } | null, readonly save: () => Promise<void>) {}
+	}
+	const calls: string[] = [];
+	let finish = (): void => undefined;
+	const slow = new Promise<void>((resolve) => { finish = resolve; });
+	const leaves = [
+		{ view: new FakeMarkdownView({ path: "Notes/a.md" }, () => { calls.push("save a"); return slow.then(() => { calls.push("saved a"); }); }) },
+		{ view: new FakeMarkdownView({ path: "Notes/b.md" }, () => { calls.push("save b"); return Promise.resolve(); }) },
+		{ view: { file: { path: "Notes/a.md" } } },
+		{ view: new FakeMarkdownView({ path: "Notes/a.md" }, () => { calls.push("save a2"); return Promise.reject(new Error("disk")); }) },
+	];
+	const plugin = {
+		app: { workspace: { getLeavesOfType: (type: string) => type === "markdown" ? leaves : [] } },
+		openEpubInNewTab: (p: string) => { calls.push(`open ${p}`); return Promise.resolve(); },
+	};
+	const done = open.call(plugin, "Notes/a.md", FakeMarkdownView);
+	await new Promise((r) => setImmediate(r));
+	assert.deepEqual(calls, ["save a"], "nothing opens before the save lands");
+	finish();
+	await done;
+	assert.deepEqual(calls, ["save a", "saved a", "save a2", "open Notes/a.md"], "only the note's own editors; a failed save still opens");
+	calls.length = 0;
+	await open.call(plugin, "Notes/c.md", FakeMarkdownView);
+	assert.deepEqual(calls, ["open Notes/c.md"], "a note in no editor opens at once");
+});
+
+test("R-READ-3: a note's stored page counts are keyed also by the embedded notes it was built from", async () => {
+	// The one type annotation in the method is taken out so that it compiles as JavaScript.
+	const src = inner("\tprivate async measurementStamp(): Promise<string> {").replace("async (name: string) =>", "async (name) =>");
+	const stamp = compileFunction(`return (async () => {${src}\n})();`, []) as () => Promise<string>;
+	const view = (isNote: boolean, embeds: [string, string][]) => ({
+		isNote, capitalLayout: "off", noteEmbeds: new Map(embeds), currentFile: { stat: { mtime: 3, size: 4 } },
+		plugin: { manifest: { version: "1.1.0", dir: "p" } },
+		app: { vault: { adapter: { stat: () => Promise.resolve({ mtime: 9 }) } } },
+	});
+	const a = await stamp.call(view(true, [["E.md", "5:1"]]));
+	const b = await stamp.call(view(true, [["E.md", "6:1"]]));
+	assert.notEqual(a, b, "an embed that changed changes the stamp");
+	assert.equal(a, await stamp.call(view(true, [["E.md", "5:1"]])));
+	assert.equal(await stamp.call(view(false, [["E.md", "5:1"]])), "1.1.0:9:9:3:4:off", "a book's stamp is as before");
 });
