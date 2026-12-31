@@ -276,8 +276,9 @@ test("MD-3 a source reference at the end of a highlight is shown and still a lin
 	assert.deepEqual(spoken(await convert("Two lines\nand a source ([s](https://a.org))")), ["Two lines\nand a source"]);
 
 	assert.deepEqual(spoken(await convert("Some (see [the docs](https://x.org))")), ["Some (see the docs)"]);
-	assert.deepEqual(spoken(await convert("Read the paper ([Smith 2020](https://doi.org/x)) today.")), ["Read the paper (Smith 2020) today."]);
-	assert.deepEqual(spoken(await convert("A ([ref](https://x.org)) mid-sentence ([end](https://y.org))")), ["A (ref) mid-sentence"]);
+	// A13: a reference in mid-sentence is a reference too.
+	assert.deepEqual(spoken(await convert("Read the paper ([Smith 2020](https://doi.org/x)) today.")), ["Read the paper today."]);
+	assert.deepEqual(spoken(await convert("A ([ref](https://x.org)) mid-sentence ([end](https://y.org))")), ["A mid-sentence"]);
 	assert.deepEqual(spoken(await convert("Two in one place ([a](https://a.org) [b](https://b.org))")), ["Two in one place (a b)"]);
 	assert.deepEqual(spoken(await convert("A note link ([other](Other.md))")), ["A note link (other)"], "only a web link is a reference");
 	assert.deepEqual(spoken(await convert("- first line ([r](https://a.org))\n  lazy second line")), ["first line\nlazy second line"],
@@ -1078,4 +1079,34 @@ test("A12 an address is never spoken in full; host names lose a leading www.", a
 		assert.ok(code.html.includes(kept), `${kept}: never inside code`);
 	}
 	assert.deepEqual(spoken(await convert("[https://x.org/a](Note.md)")), ["x.org"], "also the text of a link that is not a web link");
+});
+
+test("A13 a parenthesis that holds only one web link is a source reference anywhere", async () => {
+	const v7: [string, string[]][] = [
+		["- Quote three ([View Highlight](https://read.example/3)) #tag", ["Quote three tag"]],
+		["- Author Name ([View Highlight](https://read.example/4)) more text", ["Author Name more text"]],
+		["## Heading text ([View Highlight](https://read.example/9))", ["Heading text"]],
+		["Tweet text\nline two ([View Tweet](https://x.example/1))\nnext line", ["Tweet text\nline two\nnext line"]],
+	];
+	for (const [text, expected] of v7) {
+		const { c, root } = await page(text);
+		assert.deepEqual(spoken(c), expected, text);
+		const a = root.querySelector('a[href^="https://"]');
+		assert.equal(a?.parentElement?.getAttribute("class"), "tmr-unspoken", `${text}: faint`);
+		assert.match(a?.parentElement?.textContent ?? "", /^\(View (Highlight|Tweet)\)$/, `${text}: shown with its parentheses`);
+	}
+	for (const { place, c } of await everywhere("Said ( [r](https://a.org) ) then (https://b.org/x) and done")) {
+		assert.deepEqual(said(c), ["Said then and done"], place);
+	}
+	const cell = await page("| A ([r](https://a.org)) b | c |\n|---|---|\n| d | e |");
+	assert.deepEqual(spoken(cell.c), ["A b", "c", "d", "e"], "a table cell");
+	const callout = await page("> [!quote] Title ([r](https://a.org)) here\n> body");
+	assert.deepEqual(spoken(callout.c), ["Title here", "body"], "a callout title");
+
+	for (const text of ["Some (see [x](https://x.org)) here", "A (x [a](https://a.org)) b", "A ([note](Other.md)) b",
+		"A (**[x](https://x.org)**) b", "A ([x](https://x.org) and more) b"]) {
+		assert.ok(!(await page(text)).html.includes("tmr-unspoken"), `${text}: other text in the parenthesis is normal text`);
+	}
+	assert.equal((await page("Two ([a](https://a.org) [b](https://b.org))")).html.includes("tmr-unspoken"), false, "two links are not one");
+	assert.ok(!(await page('A (<a href="https://x.org">r</a>) b')).html.includes("tmr-unspoken"), "raw HTML links are left as they are");
 });

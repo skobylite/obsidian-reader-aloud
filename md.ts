@@ -392,8 +392,7 @@ function obsidianRules(state: StateCore): void {
 			t.content = htmlBlock(t.content);
 		} else if (t.type === "inline" && t.children) {
 			const heading = tokens[i - 1]?.type === "heading_open";
-			const item = tokens[i - 1]?.type === "paragraph_open" && tokens[i - 2]?.type === "list_item_open";
-			const ids = inlineRules(state, t.children, heading, item);
+			const ids = inlineRules(state, t.children, heading);
 			const block = !ids.length ? undefined : heading ? tokens[i - 1] : namedBlock(tokens, i, t.children.every(isBlank));
 			if (block) nameBlock(block, ids);
 		}
@@ -405,18 +404,14 @@ function obsidianRules(state: StateCore): void {
 }
 
 /** Returns the block ids removed from the block's lines. */
-function inlineRules(state: StateCore, kids: Token[], heading: boolean, item: boolean): string[] {
+function inlineRules(state: StateCore, kids: Token[], heading: boolean): string[] {
 	inlineHtml(state, kids);
 	links(state, kids);
 	addresses(state, kids);
 	const ids = lineIds(kids);
+	sourceReferences(state, kids);
 	if (heading) return ids;
 	tags(state, kids);
-	// The end of the block, and in a list item the end of its first line.
-	const ends = [kids.length];
-	const br = kids.findIndex(isBreak);
-	if (item && br >= 0) ends.unshift(br);
-	for (const end of ends.reverse()) sourceReference(state, kids, end);
 	trimEnd(kids);
 	labelAndAddress(state, kids);
 	return ids;
@@ -775,23 +770,24 @@ function trimEnd(kids: Token[]): void {
 	while (kids.length && isBlank(kids[kids.length - 1]) && kids[kids.length - 1].type !== "html_inline") kids.pop();
 }
 
-/** Parentheses holding one web link and nothing else, at the end of a block or of a list item's
- *  first line, are a source reference: shown, still a link, not spoken. The shape decides, never the words. */
-function sourceReference(state: StateCore, kids: Token[], end: number): void {
-	const j = lastBefore(kids, end);
-	const after = kids[j];
-	if (after?.type !== "text" || !/^\)\s*$/.test(after.content) || kids[j - 1]?.type !== "link_close") return;
-	let o = j - 2;
-	while (o >= 0 && kids[o].type !== "link_open") o--;
-	const before = kids[o - 1];
-	// links() has already turned every link that is not a web link into text.
-	if (o < 1 || before.type !== "text") return;
-	const paren = /\(\s*$/.exec(before.content);
-	if (!paren) return;
-	before.content = before.content.slice(0, paren.index);
-	after.content = ")";
-	kids.splice(j + 1, 0, new state.Token("md_unspoken_close", "span", -1));
-	kids.splice(o, 0, new state.Token("md_unspoken_open", "span", 1), textToken(state, "("));
+/** Parentheses holding one web link and nothing else (white space allowed), anywhere, are a source
+ *  reference: shown, still a link, not spoken. The shape decides, never the words. */
+function sourceReferences(state: StateCore, kids: Token[]): void {
+	for (let o = 1; o < kids.length; o++) {
+		// links() has already turned every link that is not a web link into text.
+		if (kids[o].type !== "link_open") continue;
+		const c = closeOf(kids, o);
+		const before = kids[o - 1];
+		const after = kids[c + 1];
+		const open = before.type === "text" ? /\(\s*$/.exec(before.content) : null;
+		const close = after?.type === "text" ? /^\s*\)/.exec(after.content) : null;
+		if (!open || !close) continue;
+		before.content = before.content.slice(0, open.index);
+		after.content = after.content.slice(close[0].length);
+		kids.splice(c + 1, 0, textToken(state, close[0]), new state.Token("md_unspoken_close", "span", -1));
+		kids.splice(o, 0, new state.Token("md_unspoken_open", "span", 1), textToken(state, open[0]));
+		o = c + 4;
+	}
 }
 
 /** A block that is only a short label and an address ("URL: https://...") is metadata: not spoken. */
