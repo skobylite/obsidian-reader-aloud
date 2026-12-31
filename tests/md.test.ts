@@ -1001,6 +1001,20 @@ test("A8 a block id at the end of any line is removed and names the smallest blo
 	assert.deepEqual(spoken(await convert("![[Target#^code]]\n\n![[Target#^glued]]", files)), ["Target", "Target"], "code and a glued caret are no ids");
 });
 
+test("N-PARSE-2-01 a heading that holds only a block id keeps it as its text, and an embed of an empty block shows the note's name", async () => {
+	const own = await page("# Title\n\n## ^h1\n\ntext under");
+	assert.deepEqual(spoken(own.c), ["Title", "^h1", "text under"]);
+	assert.equal(own.root.querySelector("h2")?.textContent, "^h1");
+	const files: Files = new Map([["T.md", "## ^h1\n\ntext\n\n- ^x\n\n> [!note] ^c1\n> body"]]);
+	for (const [text, expected] of [["![[T#^h1]]", ["T"]], ["![[T#^x]]", ["T"]], ["![[T#^c1]]", ["Note", "body"]]] as const) {
+		const c = await convert(text, files);
+		assert.deepEqual(spoken(c), expected, text);
+		const html = /<body>([\s\S]*)<\/body>/.exec(c.chapters[0].html)?.[1] ?? "";
+		assert.doesNotMatch(html, /<h[1-6][^>]*>\s*<\/h[1-6]>|<li[^>]*>\s*<\/li>/, `${text}: no empty heading or item`);
+		assert.doesNotMatch(html, /<blockquote class="md-embed">\s*<\/blockquote>/, `${text}: no empty embed`);
+	}
+});
+
 test("A9 a section embed matches its heading loosely when no heading matches as written", async () => {
 	const target = ["## 1. First steps", "", "Step text.", "", "## Plan, part 2: now", "", "Plan text.", "", "## **Bold** part & more", "",
 		"Bold text.", "", "## About [[Other|Alias]]", "", "About text.", "", "## A-b", "", "Hyphen.", "", "## A b!", "", "Bang.", "",

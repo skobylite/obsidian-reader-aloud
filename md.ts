@@ -454,7 +454,7 @@ function inlineRules(state: StateCore, kids: Token[], opener: string): string[] 
 	inlineHtml(state, kids);
 	links(state, kids);
 	addresses(state, kids);
-	const ids = lineIds(kids);
+	const ids = headingIds(kids, heading);
 	sourceReferences(state, kids);
 	// Headings and table cells are not lines of text.
 	if (opener === "paragraph_open") lineMarkers(state, kids);
@@ -465,6 +465,18 @@ function inlineRules(state: StateCore, kids: Token[], opener: string): string[] 
 	}
 	unpaired(state, kids);
 	return ids;
+}
+
+/** The ids of a block's lines; a heading keeps an id that is all its text, as its text. */
+function headingIds(kids: Token[], heading: boolean): string[] {
+	if (!heading) return lineIds(kids);
+	const saved = kids.slice();
+	const contents = kids.map((k) => k.content);
+	const ids = lineIds(kids);
+	if (!kids.every(isBlank)) return ids;
+	replaceAll(kids, saved);
+	saved.forEach((k, n) => { k.content = contents[n]; });
+	return [];
 }
 
 /** Kept for `![[note#^id]]`, which finds the block by them. */
@@ -1286,8 +1298,15 @@ function boldLine(name: string, level: number): Token[] {
  *  Null when the section or block is not there. The tokens are the parse's own: copy before changing. */
 function notePart(notes: Footnotes, ref: WikiRef): Token[] | null {
 	const sub = ref.sub;
-	const part = !sub ? notes.body : sub.startsWith("^") ? blockPart(notes.body, sub.slice(1)) : sectionPart(notes.body, sub);
+	const found = !sub ? notes.body : sub.startsWith("^") ? blockPart(notes.body, sub.slice(1)) : sectionPart(notes.body, sub);
+	// A block with nothing in it is shown as missing: by the note's name (ruling 1).
+	const part = found && sub?.startsWith("^") && !found.some(holdsContent) ? null : found;
 	return part ? [...part, ...footnoteBlock(footnotesFor(part, notes.defs, new Set()), notes)] : null;
+}
+
+function holdsContent(t: Token): boolean {
+	if (t.type === "inline") return !(t.children ?? []).every(isBlank);
+	return t.nesting === 0 && (t.type === "hr" || t.content.trim() !== "");
 }
 
 /** How headings are matched: by their words, ignoring case, spacing and the characters a link cannot hold. */
