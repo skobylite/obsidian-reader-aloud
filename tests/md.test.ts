@@ -1418,3 +1418,17 @@ test("R-SEC-06 a '<' followed by words and no '>' inside an HTML block stays lin
 	}
 	assert.match((await page("<a title='a<b' href=\"https://x.org\">t</a>")).html, /<a href="https:\/\/x\.org">t<\/a>/, "a quoted value may hold <");
 });
+
+test("R-SEC-07 long paragraphs of note links, of tags with emphasis, and after an unclosed inline <script> stay linear", async () => {
+	const notes = ["x " + "[a](b) ".repeat(50000), "x <script> " + "*a* ".repeat(87500), "x " + "#a *b* ".repeat(50000)];
+	for (const text of notes) {
+		assert.ok(text.length >= 350000, `${text.length}`);
+		const started = Date.now();
+		await markdownToEpubZip(text, "T", fakeSource(new Map()));
+		const ms = Date.now() - started;
+		assert.ok(ms < 1000, `${ms} ms for ${text.slice(0, 12)}`);
+	}
+	assert.deepEqual(spoken(await convert("See [Plan.md](Plan.md), [x](https://a.org/x), <https://b.org/y> and [m](mailto:a@b.org) and #tag [#in](https://c.org).")),
+		["See Plan, x, b.org and m and tag #in."]);
+	assert.deepEqual(spoken(await convert("A <script>bad *x* [l](n.md)</script> B <svg>c</svg> D")), ["A B D"]);
+});

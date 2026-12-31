@@ -566,16 +566,23 @@ function htmlBlock(html: string): string {
 function inlineHtml(state: StateCore, kids: Token[]): void {
 	if (!kids.some((k) => k.type === "html_inline")) return;
 	const html: HtmlState = { drop: "", depth: 0, anchors: [], code: 0, line: true };
-	for (let k = 0; k < kids.length; k++) {
-		if (kids[k].type === "html_inline") kids[k].content = filterHtml(kids[k].content, html);
-		else if (html.drop) kids.splice(k--, 1);
+	const out: Token[] = [];
+	for (const k of kids) {
+		if (k.type === "html_inline") {
+			k.content = filterHtml(k.content, html);
+			out.push(k);
+		} else if (!html.drop) {
+			out.push(k);
+		}
 	}
 	const rest = closeAnchors(html);
 	if (rest) {
 		const t = new state.Token("html_inline", "", 0);
 		t.content = rest;
-		kids.push(t);
+		out.push(t);
 	}
+	// Built once: a splice per removed token would make a long paragraph quadratic.
+	replaceAll(kids, out);
 }
 
 /** A kept `<a>` left open would turn the rest of the page into a link. */
@@ -704,14 +711,17 @@ function closeOf(kids: Token[], open: number): number {
 /** Web links stay links; a link whose text is its own address shows only its host.
  *  Every other link (notes, files, obsidian://, mail) becomes its text, without ".md". */
 function links(state: StateCore, kids: Token[]): void {
+	// Built once: a splice per link would make a long paragraph quadratic.
+	const out: Token[] = [];
 	for (let k = 0; k < kids.length; k++) {
 		const open = kids[k];
-		if (open.type !== "link_open") continue;
-		const close = closeOf(kids, k);
-		if (close < 0) {
-			kids.splice(k--, 1);
+		if (open.type !== "link_open") {
+			out.push(open);
 			continue;
 		}
+		const close = closeOf(kids, k);
+		// An unclosed link_open is dropped.
+		if (close < 0) continue;
 		const href = String(open.attrGet("href") ?? "");
 		const inner = kids.slice(k + 1, close);
 		const text = inner.map((c) => c.type === "text" || c.type === "md_escaped" ? c.content : "").join("");
@@ -719,21 +729,22 @@ function links(state: StateCore, kids: Token[]): void {
 			|| state.md.normalizeLink(text) === href;
 		if (WEB.test(href)) {
 			if (address) {
-				const host = hostOf(text) ?? hostOf(href) ?? text;
-				kids.splice(k + 1, close - k - 1, textToken(state, host));
 				open.meta = { ...open.meta, address: true };
-				k += 2;
+				out.push(open, textToken(state, hostOf(text) ?? hostOf(href) ?? text), kids[close]);
 			} else {
-				k = close;
+				for (let j = k; j <= close; j++) out.push(kids[j]);
 			}
+			k = close;
 			continue;
 		}
 		const last = inner.filter((c) => c.type === "text").pop();
 		// By the scheme, not by whether the text is the address: `[Plan.md](Plan.md)` shows "Plan".
 		if (last) last.content = /^mailto:/i.test(href) ? last.content.replace(/^mailto:/i, "") : last.content.replace(/\.md$/i, "");
-		kids.splice(close, 1);
-		kids.splice(k--, 1);
+		// The link's text without the link; it is read again from here, as before.
+		for (const c of inner) out.push(c);
+		k = close;
 	}
+	replaceAll(kids, out);
 }
 
 /** An address still in text is shown and spoken as its host: inside a link as text, elsewhere
@@ -776,11 +787,22 @@ function addresses(state: StateCore, kids: Token[]): void {
 /** `#tag` is spoken without its "#". Not a tag: a "#" after a letter ("C#", "issue#5"),
  *  in a link or a heading, or followed only by digits. */
 function tags(state: StateCore, kids: Token[]): void {
+	// Built once: a splice per tag would make a long paragraph quadratic.
+	const out: Token[] = [];
 	for (let k = 0; k < kids.length; k++) {
 		const t = kids[k];
-		if (t.type === "link_open") k = Math.max(k, closeOf(kids, k));
-		if (t.type !== "text" || !t.content.includes("#")) continue;
-		const lineStart = tagCanStart(kids, k);
+		if (t.type === "link_open") {
+			const close = Math.max(k, closeOf(kids, k));
+			for (let j = k; j <= close; j++) out.push(kids[j]);
+			k = close;
+			continue;
+		}
+		if (t.type !== "text" || !t.content.includes("#")) {
+			out.push(t);
+			continue;
+		}
+		// The token before, as the output has it.
+		const lineStart = tagCanStart(out, out.length);
 		const parts: Token[] = [];
 		let last = 0;
 		for (const m of t.content.matchAll(TAG)) {
@@ -792,11 +814,14 @@ function tags(state: StateCore, kids: Token[]): void {
 			parts.push(hash, textToken(state, m[2]));
 			last = at + 1 + m[2].length;
 		}
-		if (!parts.length) continue;
+		if (!parts.length) {
+			out.push(t);
+			continue;
+		}
 		parts.push(textToken(state, t.content.slice(last)));
-		kids.splice(k, 1, ...parts);
-		k += parts.length - 1;
+		for (const p of parts) out.push(p);
 	}
+	replaceAll(kids, out);
 }
 
 const OPENING = new Set(["strong_open", "em_open", "s_open", "mark_open"]);
