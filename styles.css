@@ -7021,3 +7021,6 @@ body.theme-light .tmr-root:not(.tmr-3c-mode),
 .tmr-tts-probe-sentence { background-color: var(--tmr-tts-sentence-bg); }
 .tmr-tts-probe-word { background-color: var(--tmr-tts-word-bg); color: var(--tmr-tts-word-fg); }
 /* ── reader-aloud: end ── */
+
+/* ── reader-aloud settings: begin ── */
+/* ── reader-aloud settings: end ── */

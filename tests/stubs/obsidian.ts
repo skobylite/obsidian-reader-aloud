@@ -149,3 +149,70 @@ export class Modal {
 export function requestUrl(_request: unknown): Promise<never> {
 	return Promise.reject(new Error("requestUrl is not available in unit tests"));
 }
+
+/* ── Settings and picker stand-ins ────────────────────────────────────────────
+ * They build no DOM: unit tests never draw the settings page or a picker. They
+ * exist so that modules which import these names can be bundled for Node. */
+
+type AnyFn = (...args: never[]) => unknown;
+
+class StubControl {
+	setValue(_value: unknown): this { return this; }
+	getValue(): unknown { return undefined; }
+	setDisabled(_disabled: boolean): this { return this; }
+	onChange(_callback: AnyFn): this { return this; }
+	onClick(_callback: AnyFn): this { return this; }
+	setPlaceholder(_text: string): this { return this; }
+	setButtonText(_text: string): this { return this; }
+	setCta(): this { return this; }
+	setWarning(): this { return this; }
+	removeCta(): this { return this; }
+	setIcon(_icon: string): this { return this; }
+	setTooltip(_text: string, _options?: unknown): this { return this; }
+	setClass(_cls: string): this { return this; }
+	addOption(_value: string, _label: string): this { return this; }
+	addOptions(_options: Record<string, string>): this { return this; }
+	setLimits(_min: number | null, _max: number | null, _step: number | "any"): this { return this; }
+	setDynamicTooltip(): this { return this; }
+	setInstant(_instant: boolean): this { return this; }
+}
+
+export class ButtonComponent extends StubControl { constructor(_el?: unknown) { super(); } }
+export class ExtraButtonComponent extends StubControl { constructor(_el?: unknown) { super(); } }
+export class TextComponent extends StubControl { constructor(_el?: unknown) { super(); } }
+export class TextAreaComponent extends StubControl { constructor(_el?: unknown) { super(); } }
+export class DropdownComponent extends StubControl { constructor(_el?: unknown) { super(); } }
+export class ToggleComponent extends StubControl { constructor(_el?: unknown) { super(); } }
+export class SliderComponent extends StubControl { constructor(_el?: unknown) { super(); } }
+export class SecretComponent extends StubControl { constructor(_app?: unknown, _el?: unknown) { super(); } }
+
+export class Setting {
+	constructor(_containerEl?: unknown) {}
+	setName(_name: unknown): this { return this; }
+	setDesc(_desc: unknown): this { return this; }
+	setClass(_cls: string): this { return this; }
+	setHeading(): this { return this; }
+	setDisabled(_disabled: boolean): this { return this; }
+	setTooltip(_text: string, _options?: unknown): this { return this; }
+	clear(): this { return this; }
+	addButton(build: (component: ButtonComponent) => unknown): this { build(new ButtonComponent()); return this; }
+	addExtraButton(build: (component: ExtraButtonComponent) => unknown): this { build(new ExtraButtonComponent()); return this; }
+	addText(build: (component: TextComponent) => unknown): this { build(new TextComponent()); return this; }
+	addTextArea(build: (component: TextAreaComponent) => unknown): this { build(new TextAreaComponent()); return this; }
+	addDropdown(build: (component: DropdownComponent) => unknown): this { build(new DropdownComponent()); return this; }
+	addToggle(build: (component: ToggleComponent) => unknown): this { build(new ToggleComponent()); return this; }
+	addSlider(build: (component: SliderComponent) => unknown): this { build(new SliderComponent()); return this; }
+	addComponent<T>(build: (el: unknown) => T): this { build(undefined); return this; }
+}
+
+export class SuggestModal<T> extends Modal {
+	limit = 100;
+	emptyStateText = "";
+	setPlaceholder(_text: string): void {}
+	setInstructions(_instructions: unknown): void {}
+	getSuggestions(_query: string): T[] | Promise<T[]> { return []; }
+	renderSuggestion(_value: T, _el: unknown): void {}
+	onChooseSuggestion(_item: T, _event: unknown): void {}
+}
+
+export class FuzzySuggestModal<T> extends SuggestModal<T> {}

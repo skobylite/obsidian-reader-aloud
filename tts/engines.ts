@@ -3,6 +3,7 @@
 
 import { SystemEngine, browserSpeechBackend } from "./system-engine";
 import type { EngineEnv, ReadAloudSettings, TtsEngine } from "./types";
+import type { SystemVoiceInfo } from "./voices";
 
 let systemEngine: SystemEngine | null = null;
 /** The plugin's settings object, as the latest caller saw it; never a view's closure. */
@@ -25,6 +26,21 @@ export function resolveEngine(env: EngineEnv): TtsEngine | null {
 	if (env.device.get().source !== "system") return null;
 	if (!systemEngine) systemEngine = new SystemEngine(windowEnv(env), browserSpeechBackend(window));
 	return systemEngine;
+}
+
+/** The system voices of this device. Empty when the platform has no speech synthesis. */
+export function systemVoiceList(env: EngineEnv): Promise<SystemVoiceInfo[]> {
+	latestSettings = env.settings();
+	if (!systemEngine) systemEngine = new SystemEngine(windowEnv(env), browserSpeechBackend(window));
+	return systemEngine.listVoices();
+}
+
+/** A private engine of the current voice source, for samples. The caller disposes it.
+ *  Stage 2 placeholder: system voices only; server sources return null until they are wired. */
+export function newSampleEngine(env: EngineEnv): TtsEngine | null {
+	latestSettings = env.settings();
+	if (env.device.get().source !== "system") return null;
+	return new SystemEngine(windowEnv(env), browserSpeechBackend(window));
 }
 
 export function disposeEngines(): void {

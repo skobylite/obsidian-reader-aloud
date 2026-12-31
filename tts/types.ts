@@ -183,6 +183,10 @@ export interface TtsEngine {
 	resume(): boolean;
 	/** Stop sound, drop queued work and prefetch. No callbacks after this for any token. */
 	stop(): void;
+	/** Optional. Silence now and drop queued work and prefetch, but keep the audio path open:
+	 *  a speak() follows shortly (a skip or a jump). No callbacks for older tokens.
+	 *  Engines without it are stopped with stop(). */
+	hush?(): void;
 	/** The chunks that follow the current one, in play order. Replaces the earlier list. */
 	prefetch(chunks: SpeechChunk[]): void;
 	/** Audio for this chunk is ready, so speak() starts without a network wait. */
@@ -217,7 +221,8 @@ export interface SinkEvents {
 	/** Paused or resumed from outside the plugin (headphones, lock screen, a call). */
 	onExternalPause(): void;
 	onExternalPlay(): void;
-	onError(message: string): void;
+	/** not-allowed: the platform wants a user gesture before sound. failed: this sink cannot play. */
+	onError(kind: "not-allowed" | "failed", message: string): void;
 }
 
 /** Plays clips one after the other on one <audio> element. */
@@ -241,6 +246,100 @@ export interface ClipSink {
 	trimBefore(clipId: string): void;
 	dispose(): void;
 }
+
+/* ── Server voices ────────────────────────────────────────────────────────── */
+
+export interface HttpRequest {
+	url: string;
+	method: "GET" | "POST";
+	headers?: Record<string, string>;
+	/** JSON text. Sent with content type application/json. */
+	body?: string;
+	timeoutMs: number;
+}
+
+export interface HttpResponse {
+	status: number;
+	/** Header names as the platform gives them: look them up without regard to case. */
+	headers: Record<string, string>;
+	bytes: ArrayBuffer;
+}
+
+/** Resolves for every HTTP status. Rejects only when no response arrived:
+ *  an Error named "TimeoutError" after `timeoutMs`, any other Error for a network failure. */
+export type Transport = (req: HttpRequest) => Promise<HttpResponse>;
+
+export interface VoiceInfo {
+	id: string;
+	/** Name for the user interface. Same as `id` when the server gives no name. */
+	name: string;
+	/** BCP 47 tag, or "" when the server does not say. */
+	lang: string;
+}
+
+/** required: the request must carry a voice. optional: free text, left out when empty. never: no voice field. */
+export type VoiceRule = "required" | "optional" | "never";
+
+export interface ModelPricing {
+	/** Estimated US dollars for one hour of speech at speed 1. Null when there is no estimate. */
+	hourlyUsd: number | null;
+	free: boolean;
+}
+
+export type RequestFormat = "mp3" | "wav" | "pcm";
+
+export interface ModelInfo {
+	id: string;
+	name: string;
+	/** Usable formats in order of preference: mp3, wav, pcm. pcm only when `pcmRate` is known. Never empty. */
+	formats: RequestFormat[];
+	/** Sample rate of this model's raw PCM, when known. */
+	pcmRate: number | null;
+	/** The model can return word timestamps. */
+	wordTimestamps: boolean;
+	/** Lowest published input limit, in characters. Null when none is published. */
+	maxChars: number | null;
+	voiceRule: VoiceRule;
+	voices: VoiceInfo[];
+	/** Square brackets in the text are stage directions for this model. */
+	bracketTags: boolean;
+	pricing: ModelPricing;
+	/** "YYYY-MM-DD" when the model has an end date. */
+	expires: string | null;
+}
+
+/** Everything one speech request needs, resolved from the settings for one language. No secret values. */
+export interface ServerProfile {
+	source: "openrouter" | "local";
+	/** Short model name for the user interface, such as "Kokoro". */
+	label: string;
+	/** Full address of the speech endpoint. */
+	speechUrl: string;
+	/** Kokoro-FastAPI: address that returns audio with word timestamps. Null elsewhere. */
+	captionUrl: string | null;
+	/** Id of the secret to send as a Bearer token. "" sends no Authorization header. */
+	keyId: string;
+	model: string;
+	/** Null: send no voice field. */
+	voice: string | null;
+	format: RequestFormat;
+	pcmRate: number | null;
+	wordTimestamps: boolean;
+	/** Input limit for one request, in characters. */
+	maxChars: number;
+	/** Swap [ ] for ( ) in the text before sending. */
+	bracketSwap: boolean;
+	/** More body fields for this server (for example `stream: false`). */
+	extra: Record<string, unknown>;
+	/** Speech with this profile costs money. */
+	paid: boolean;
+	/** The server is on this computer or the local network. */
+	local: boolean;
+}
+
+export type ProfileResult =
+	| { ok: true; profile: ServerProfile }
+	| { ok: false; reason: SetupReason; message: string };
 
 /* ── Settings ─────────────────────────────────────────────────────────────── */
 

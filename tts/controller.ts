@@ -255,7 +255,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			rangeOf: deps.rangeOf ?? rangeOf,
 			positionOf: deps.positionOf ?? positionOf,
 			firstRect: deps.firstRect ?? firstRect,
-			ui: deps.ui ?? ((actions) => new PlayerUi(actions)),
+			ui: deps.ui ?? ((actions) => new PlayerUi(actions, host.app)),
 			now: deps.now ?? (() => performance.now()),
 		};
 		this.env = {
@@ -1215,6 +1215,12 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	}
 
 	/** The parts of the device settings that choose the engine or the voice. */
+	/** A synced setting changed in the settings page or a picker. */
+	settingsChanged(): void {
+		this.deps.painter.setMode(this.host.settings().highlight);
+		this.render();
+	}
+
 	private deviceSignature(): string {
 		const d = this.deps.device.get();
 		return JSON.stringify([d.source, d.systemVoices, d.local, d.openrouterKeyId, d.useStream]);
@@ -1536,6 +1542,11 @@ function defaultPainter(): ControllerDeps["painter"] {
 /** The window's one session owner. */
 export function activeReadAloud(): ReadAloudController | null {
 	return activeSession;
+}
+
+/** Settings page and pickers: a synced read-aloud setting changed. */
+export function readAloudSettingsChanged(): void {
+	activeSession?.settingsChanged();
 }
 
 /** Plugin unload: stop the session and free every window-level singleton. */

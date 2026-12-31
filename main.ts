@@ -114,8 +114,9 @@ import { keptText, trimToPage } from "./page-selection";
 import { SpreadSlide } from "./spread-slide";
 import { WheelTurns } from "./wheel-turns";
 // reader-aloud: read-aloud feature.
-import { ReadAloudController, disposeReadAloud } from "./tts/controller";
-import { normaliseReadAloud } from "./tts/device";
+import { ReadAloudController, disposeReadAloud, readAloudSettingsChanged } from "./tts/controller";
+import { deviceStore, normaliseReadAloud, platformInfo } from "./tts/device";
+import { renderReadAloudSettings, type ReadAloudSettingsHost } from "./tts/settings-page";
 import { DEFAULT_READ_ALOUD, type ReadAloudHost, type ReadAloudSettings } from "./tts/types";
 
 export const READER_VIEW_TYPE = "third-mind-reader";
@@ -1297,6 +1298,11 @@ export class ReaderView extends ItemView {
 			clearSelection: () => this.dismissGloss(),
 			isShown: () => this.containerEl.isShown(),
 		};
+	}
+
+	/** reader-aloud: the open book's language tag, for voice lists and samples in settings. */
+	bookLanguage(): string | null {
+		return this.book?.language ?? null;
 	}
 
 	/** reader-aloud: automatic page turns only while the user is not using the page and it has a size. */
@@ -7748,6 +7754,26 @@ export class TmrSettingTab extends PluginSettingTab {
 		});
 	}
 
+	// reader-aloud: what the "Read aloud" settings page needs from the plugin.
+	private readAloudSettingsHost(): ReadAloudSettingsHost {
+		const app = this.app;
+		const device = deviceStore(app);
+		const settings = (): ReadAloudSettings => this.plugin.settings.readAloud;
+		return {
+			app,
+			settings,
+			persist: () => { void this.plugin.persistSettings(); },
+			device,
+			env: { app, settings, device, platform: platformInfo() },
+			bookLanguage: () => {
+				const view = app.workspace.getActiveViewOfType(ReaderView)
+					?? app.workspace.getLeavesOfType(READER_VIEW_TYPE).map((leaf) => leaf.view).find((v): v is ReaderView => v instanceof ReaderView);
+				return view?.bookLanguage() ?? null;
+			},
+			changed: () => readAloudSettingsChanged(),
+		};
+	}
+
 	private appearancePage(): SettingDefinitionPage {
 		const fontOptions: Record<string, string> = {};
 		for (const [id, font] of Object.entries(READER_FONTS)) fontOptions[id] = font.label;
@@ -8071,6 +8097,13 @@ export class TmrSettingTab extends PluginSettingTab {
 				heading: "Reading",
 				items: [
 					this.appearancePage(),
+					{
+						// reader-aloud
+						type: "page",
+						name: "Read aloud",
+						desc: "Voices, speed, highlighting and page turns for listening to a book.",
+						page: () => customSettingPage((el) => renderReadAloudSettings(el, this.readAloudSettingsHost())),
+					},
 					{
 						name: "Enable AI features",
 						desc: "Master switch for the AI Gloss modes (Explain/Examine/Exclaim/Enquiry) and the Conversations pane. When off, the reader runs Lite: the GlossBar shows only Emphasise and the Highlights pane drops its tab bar. Auto-enables when you add your first provider.",
