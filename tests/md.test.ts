@@ -553,6 +553,29 @@ test("MD-23 a list item that holds a nested list keeps its own paragraph", async
 	assert.deepEqual(Array.from(flat.root.querySelectorAll("li"), (li) => li.innerHTML), ["one", "two"]);
 });
 
+test("L-PHONE-3-04 the text of a tight item that holds a nested list is a p.md-item-text, which notes give no paragraph gap", async () => {
+	const { root, c } = await page("- Highlight text ([View Highlight](https://a.org))\n    - Note: mine\n- Next highlight");
+	const p = root.querySelector("ul > li > p");
+	assert.equal(p?.getAttribute("class"), "md-item-text");
+	assert.equal(p?.textContent, "Highlight text (View Highlight)");
+	assert.ok(p?.querySelector(".tmr-unspoken a"), "the faint reference is still inside the item text");
+	assert.deepEqual(spoken(c), ["Highlight text", "Note: mine", "Next highlight"]);
+	const forms = ["1. one\n    1. sub\n2. two", "- [ ] task\n    - [x] sub task", "- A\n    1. sub", "> - quoted\n>     - sub", "> [!note] T\n> - in callout\n>     - sub"];
+	for (const text of forms) {
+		const item = await page(text);
+		assert.equal(item.root.querySelectorAll("p.md-item-text").length, 1, text);
+	}
+	const task = (await page("- [ ] task\n    - [x] sub task")).root.querySelector("li.md-task > p:first-child");
+	assert.equal(task?.getAttribute("class"), "md-item-text", "a nested task keeps its first-child paragraph for the box");
+	const embedded = await convert("![[Inner]]", new Map([["Inner.md", "- outer\n    - inner"]]));
+	assert.equal(embedded.chapters[0].root.querySelectorAll("p.md-item-text").length, 1, "inside an embedded note");
+	const loose = await page("- one\n\n    - sub\n\n- two");
+	assert.ok(loose.root.querySelectorAll("li > p").length > 0);
+	assert.equal(loose.root.querySelectorAll(".md-item-text").length, 0, "a loose list keeps its paragraphs as they are");
+	assert.equal((await page("- one\n- two")).root.querySelectorAll("p").length, 0, "leaf items stay plain li");
+	assert.equal((await page("Para\n\n- one")).root.querySelectorAll(".md-item-text").length, 0);
+});
+
 test("block ids at the end of a block are removed", async () => {
 	assert.deepEqual(spoken(await convert("This has an id. ^abc123")), ["This has an id."]);
 	assert.deepEqual(spoken(await convert("- An item ^a1\n  - sub ^b-2")), ["An item", "sub"]);

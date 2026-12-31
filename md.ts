@@ -575,7 +575,10 @@ function showItemParagraph(tokens: Token[], i: number): void {
 	if (!nested) return;
 	for (let k = i + 1; k < end; k++) {
 		const t = tokens[k];
-		if (t.level === level + 1 && (t.type === "paragraph_open" || t.type === "paragraph_close")) t.hidden = false;
+		if (t.level !== level + 1 || !t.hidden || (t.type !== "paragraph_open" && t.type !== "paragraph_close")) continue;
+		t.hidden = false;
+		// Styled as item text, without a paragraph's gap under it (styles.css).
+		if (t.type === "paragraph_open") t.attrJoin("class", "md-item-text");
 	}
 }
 

@@ -7586,6 +7586,12 @@ body.is-mobile:has(> .tmr-gloss-bar:not(.tmr-hidden)) .tmr-root .tmr-tts-player 
 	overflow-wrap: anywhere;
 }
 
+/* The text of a list item that holds a nested list is a paragraph (md.ts), but not spaced as one:
+   the nested list belongs to the text above it, not to the next item. */
+.tmr-root.tmr-note .tmr-content li > p.md-item-text {
+	margin: 0;
+}
+
 /* In a table, "anywhere" lets a column shrink to one letter, so a short word broke ("Cou" / "nt").
    A floor of 3.5em keeps short words whole. On a phone or tablet the page is about as wide as the
    screen, so up to four columns of at most 16vw always fit; longer words still wrap anywhere, and
