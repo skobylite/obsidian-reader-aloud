@@ -1110,3 +1110,27 @@ test("A13 a parenthesis that holds only one web link is a source reference anywh
 	assert.equal((await page("Two ([a](https://a.org) [b](https://b.org))")).html.includes("tmr-unspoken"), false, "two links are not one");
 	assert.ok(!(await page('A (<a href="https://x.org">r</a>) b')).html.includes("tmr-unspoken"), "raw HTML links are left as they are");
 });
+
+test("A14 markers that Markdown did not pair are shown but not spoken, never inside code", async () => {
+	const v8: [string, string[]][] = [
+		["Price:~~ ~~", ["Price:"]], ["~~ spaced strike~~", ["spaced strike"]], ["note[^9]", ["note"]], ["[[ stray", ["stray"]],
+		["a == b and ]] end", ["a b and end"]],
+		["| A | B |\n|---|---|\n| [[Note#Part|alias]] | x |", ["A", "B", "Note#Part", "alias"]],
+	];
+	for (const [text, expected] of v8) {
+		const { c, html } = await page(text);
+		assert.deepEqual(spoken(c), expected, text);
+		for (const m of text.match(/~~|==|\[\[|\]\]|%%|\[\^9\]/g) ?? []) assert.ok(html.includes(`<span class="tmr-unspoken">${m}</span>`), `${text}: ${m} is shown`);
+	}
+	for (const { place, c } of await everywhere("A ~~ b == c ]] d [[ e f[^7]")) assert.deepEqual(said(c), ["A b c d e f"], place);
+	assert.deepEqual(spoken(await convert("## Title ~~ end")), ["Title end"], "a heading");
+	assert.deepEqual(labels(toc((await convert("## Title ~~ end")).nav)), ["Title ~~ end"], "the Contents shows it as written");
+	assert.deepEqual(spoken(await convert("<div>x ~~ y %% z</div>")), ["x y z"], "raw HTML");
+
+	const paired = await page("~~gone~~ ==lit== [[Note]] x[^1]\n\n[^1]: The note.");
+	assert.deepEqual(spoken(paired.c), ["gone lit Note x"]);
+	assert.match(paired.html, /<s>gone<\/s> <mark>lit<\/mark> Note x<sup>/, "paired markers are untouched");
+	const code = await page("Code `a == b ~~ [[ %%` and\n\n<pre>p ~~ q</pre>\n\n```\nf == g\n```");
+	assert.deepEqual(spoken(code.c), ["Code a == b ~~ [[ %% and", "p ~~ q"], "short code is spoken as written");
+	assert.ok(!code.html.includes("tmr-unspoken"), "never inside code");
+});

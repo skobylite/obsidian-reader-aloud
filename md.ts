@@ -19,6 +19,10 @@ const WEB = /^\s*https?:\/\//i;
 const HOST = /^\s*https?:\/\/(?:[^@/?#\s]*@)?([^/?#:\s]+)/i;
 /** A web address in text; trailing punctuation is cut off by addressAt. */
 const ADDRESS = /https?:\/\/[^\s<>"'`]+/gi;
+/** Markers Markdown did not pair, and a footnote reference with no definition: shown, not spoken. */
+const UNPAIRED = /~~|==|\[\[|\]\]|%%|\[\^[^\]\s]+\]/g;
+/** In the text of raw HTML: an address (group 1) or an unpaired marker. */
+const HTML_TEXT_RULES = new RegExp(`(${ADDRESS.source})|${UNPAIRED.source}`, "gi");
 const WIKILINK = /(!?)\[\[([^[\]\n]+)\]\]/y;
 // Obsidian's rule: no space after the opening `$`, none before the closing one, and no digit after it.
 const INLINE_MATH = /\$([^\s$`](?:[^$\n`]*[^\s$\\`])?)\$(?!\d)/y;
@@ -410,10 +414,12 @@ function inlineRules(state: StateCore, kids: Token[], heading: boolean): string[
 	addresses(state, kids);
 	const ids = lineIds(kids);
 	sourceReferences(state, kids);
-	if (heading) return ids;
-	tags(state, kids);
-	trimEnd(kids);
-	labelAndAddress(state, kids);
+	if (!heading) {
+		tags(state, kids);
+		trimEnd(kids);
+		labelAndAddress(state, kids);
+	}
+	unpaired(state, kids);
 	return ids;
 }
 
@@ -605,7 +611,8 @@ function htmlTag(name: string, closing: boolean, selfClosing: boolean, attrs: st
 function htmlText(text: string, state: HtmlState): string {
 	if (state.code) return text;
 	const inLink = state.anchors.some(Boolean);
-	return text.replace(ADDRESS, (found) => {
+	return text.replace(HTML_TEXT_RULES, (found: string, web?: string) => {
+		if (!web) return `<span class="${UNSPOKEN}">${found}</span>`;
 		const { address, rest } = addressAt(found);
 		const host = hostOf(address);
 		if (!host) return found;
@@ -763,6 +770,27 @@ function lineIds(kids: Token[]): string[] {
 		end = start - 1;
 	}
 	return ids;
+}
+
+/** Each unpaired marker in text becomes an unspoken token. */
+function unpaired(state: StateCore, kids: Token[]): void {
+	for (let k = 0; k < kids.length; k++) {
+		const t = kids[k];
+		if (t.type !== "text") continue;
+		const parts: Token[] = [];
+		let last = 0;
+		for (const m of t.content.matchAll(UNPAIRED)) {
+			const at = m.index ?? 0;
+			const marker = new state.Token("md_unspoken", "", 0);
+			marker.content = m[0];
+			parts.push(textToken(state, t.content.slice(last, at)), marker);
+			last = at + m[0].length;
+		}
+		if (!parts.length) continue;
+		parts.push(textToken(state, t.content.slice(last)));
+		kids.splice(k, 1, ...parts);
+		k += parts.length - 1;
+	}
 }
 
 /** Line breaks and blank text left at the end of a block. */
@@ -1215,7 +1243,7 @@ function contents(docs: NoteDoc[], title: string): TocEntry[] {
 
 function plainText(children: Token[]): string {
 	return children.map((c) => {
-		if (c.type === "text" || c.type === "code_inline" || c.type === "md_wikilink") return c.content;
+		if (c.type === "text" || c.type === "code_inline" || c.type === "md_wikilink" || c.type === "md_unspoken") return c.content;
 		return c.type === "softbreak" || c.type === "hardbreak" ? " " : "";
 	}).join("").replace(/\s+/g, " ").trim();
 }
