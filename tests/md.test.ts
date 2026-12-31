@@ -925,3 +925,35 @@ test("A11 an indented list line inside a paragraph or an item's text starts a li
 	assert.deepEqual(spoken(heading.c), ["Title words", "item"], "a line of only signs is not spoken");
 	assert.equal(heading.root.querySelector(":scope > p:last-child")?.textContent, "===");
 });
+
+test("A8 a block id at the end of any line is removed and names the smallest block that holds the line", async () => {
+	const target = ["# Target", "", "## Sec: One? ^h1", "", "Under the heading.", "", "> [!note] Call title ^c1", "> inside callout", "",
+		"Line one", "^m1", "line three", "", "- parent", "[[Other]] ^m2", "tail", "", "First line ^p2", "second line ^p3", "",
+		"- item one", "  more of item ^li2", "  - nested", "- item two", "", "Code `a ^id` ends", "`b ^code`", "word^glued"].join("\n");
+	const own = await page(target);
+	assert.deepEqual(spoken(own.c), ["Target", "Sec: One?", "Under the heading.", "Call title", "inside callout", "Line one\nline three",
+		"parent\nOther\ntail", "First line\nsecond line", "item one\nmore of item", "nested", "item two", "Code a ^id ends\nb ^code\nword^glued"]);
+	assert.doesNotMatch(own.html.replace(/<code>[^<]*<\/code>/g, ""), /\^(?!glued)/, "no id is shown outside code");
+	assert.deepEqual(Array.from(own.root.querySelectorAll("code"), (c) => c.textContent), ["a ^id", "b ^code"], "code keeps its text");
+	assert.deepEqual(labels(toc(own.c.nav)), ["Target", "Sec: One?"], "the Contents shows the heading without its id");
+	assert.doesNotMatch(own.html, /<br \/>\s*<br \/>/, "a line that held only an id leaves no empty line");
+
+	const files: Files = new Map([["Target.md", target]]);
+	const cases: [string, string[], string][] = [
+		["![[Target#^h1]]", ["Sec: One?"], "blockquote.md-embed > h2"],
+		["![[Target#^c1]]", ["Call title", "inside callout"], "blockquote.md-embed > blockquote.md-callout"],
+		["![[Target#^m1]]", ["Line one\nline three"], "blockquote.md-embed > p"],
+		["![[Target#^m2]]", ["parent\nOther\ntail"], "blockquote.md-embed > ul > li"],
+		["![[Target#^p2]]", ["First line\nsecond line"], "blockquote.md-embed > p"],
+		["![[Target#^P3]]", ["First line\nsecond line"], "blockquote.md-embed > p"],
+		["![[Target#^li2]]", ["item one\nmore of item", "nested"], "blockquote.md-embed > ul > li > ul > li"],
+	];
+	for (const [text, expected, selector] of cases) {
+		const c = await convert(text, files);
+		assert.deepEqual(spoken(c), expected, text);
+		assert.ok(c.chapters[0].root.querySelector(selector), `${text}: ${selector}`);
+	}
+	const h = await convert("![[Target#^h1]]", files);
+	assert.equal(h.chapters[0].root.querySelector("blockquote.md-embed p"), null, "the heading alone, not its section");
+	assert.deepEqual(spoken(await convert("![[Target#^code]]\n\n![[Target#^glued]]", files)), ["Target", "Target"], "code and a glued caret are no ids");
+});

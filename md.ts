@@ -376,10 +376,9 @@ function obsidianRules(state: StateCore): void {
 		} else if (t.type === "inline" && t.children) {
 			const heading = tokens[i - 1]?.type === "heading_open";
 			const item = tokens[i - 1]?.type === "paragraph_open" && tokens[i - 2]?.type === "list_item_open";
-			const id = inlineRules(state, t.children, heading, item);
-			const block = id ? namedBlock(tokens, i, t.children.every(isBlank)) : undefined;
-			// Kept for `![[note#^id]]`, which finds the block by it.
-			if (block) block.meta = { ...block.meta, blockId: id.toLowerCase() };
+			const ids = inlineRules(state, t.children, heading, item);
+			const block = !ids.length ? undefined : heading ? tokens[i - 1] : namedBlock(tokens, i, t.children.every(isBlank));
+			if (block) nameBlock(block, ids);
 		}
 	}
 	for (let i = 0; i < tokens.length; i++) {
@@ -388,24 +387,28 @@ function obsidianRules(state: StateCore): void {
 	}
 }
 
-/** Returns the block id removed from the block, or "". */
-function inlineRules(state: StateCore, kids: Token[], heading: boolean, item: boolean): string {
+/** Returns the block ids removed from the block's lines. */
+function inlineRules(state: StateCore, kids: Token[], heading: boolean, item: boolean): string[] {
 	inlineHtml(state, kids);
 	links(state, kids);
-	if (heading) return "";
+	const ids = lineIds(kids);
+	if (heading) return ids;
 	tags(state, kids);
 	// The end of the block, and in a list item the end of its first line.
 	const ends = [kids.length];
 	const br = kids.findIndex(isBreak);
 	if (item && br >= 0) ends.unshift(br);
-	let id = "";
-	for (const end of ends.reverse()) {
-		id = blockId(kids, end) || id;
-		sourceReference(state, kids, end);
-	}
+	for (const end of ends.reverse()) sourceReference(state, kids, end);
 	trimEnd(kids);
 	labelAndAddress(state, kids);
-	return id;
+	return ids;
+}
+
+/** Kept for `![[note#^id]]`, which finds the block by them. */
+function nameBlock(block: Token, ids: string[]): void {
+	const known: unknown = block.meta?.blockIds;
+	const before = Array.isArray(known) ? known.filter((k): k is string => typeof k === "string") : [];
+	block.meta = { ...block.meta, blockIds: [...before, ...ids.map((id) => id.toLowerCase())] };
 }
 
 /** The block a ` ^id` names: its paragraph, or the list item it starts. An id alone in its
@@ -449,6 +452,9 @@ function callout(state: StateCore, i: number): void {
 	first.content = first.content.slice(m[0].length);
 	const br = kids.findIndex(isBreak);
 	const title = kids.splice(0, br < 0 ? kids.length : br + 1).filter((k) => !isBreak(k));
+	// An id on the title line names the whole callout.
+	const ids = lineIds(title);
+	if (ids.length) nameBlock(tokens[i], ids);
 	if (title.every(isBlank)) title.splice(0, title.length, textToken(state, type[0].toUpperCase() + type.slice(1)));
 	const level = tokens[i].level + 1;
 	const open = new state.Token("paragraph_open", "p", 1);
@@ -653,15 +659,29 @@ function lastBefore(kids: Token[], end: number): number {
 	return j;
 }
 
-/** ` ^id` at the end of a block is an address: removed. Returns the id, or "". */
-function blockId(kids: Token[], end: number): string {
-	const j = lastBefore(kids, end);
-	const t = kids[j];
-	const m = t?.type === "text" ? BLOCK_ID.exec(t.content) : null;
-	if (!t || !m) return "";
-	if (m.index === 0 && !m[1] && j > 0 && !isBreak(kids[j - 1])) return "";
-	t.content = t.content.slice(0, m.index);
-	return m[0].trim().slice(1);
+/** ` ^id` at the end of a line is an address: removed, and a line that held only the id goes
+ *  with its line break. Returns the ids, in reading order. Code is never text, so never an id. */
+function lineIds(kids: Token[]): string[] {
+	const ids: string[] = [];
+	let end = kids.length;
+	for (let start = end; start >= 0; start--) {
+		if (start > 0 && !isBreak(kids[start - 1])) continue;
+		const j = lastBefore(kids, end);
+		const t = j >= start ? kids[j] : undefined;
+		const m = t?.type === "text" ? BLOCK_ID.exec(t.content) : null;
+		// An id needs a space before it, or the start of the line.
+		if (t && m && !(m.index === 0 && !m[1] && j > start)) {
+			t.content = t.content.slice(0, m.index);
+			ids.unshift(m[0].trim().slice(1));
+			// A line left empty goes with the break after it; the last line with the break before it.
+			if (kids.slice(start, end).every(isBlank) && end - start < kids.length) {
+				if (end < kids.length) kids.splice(start, end - start + 1);
+				else kids.splice(start - 1, end - start + 1);
+			}
+		}
+		end = start - 1;
+	}
+	return ids;
 }
 
 /** Line breaks and blank text left at the end of a block. */
@@ -956,7 +976,11 @@ function sectionPart(tokens: Token[], sub: string): Token[] | null {
 
 /** The block that carried ` ^id`; a list item comes with its nested items, inside a list of its kind. */
 function blockPart(tokens: Token[], id: string): Token[] | null {
-	const at = tokens.findIndex((t) => t.meta?.blockId === id.toLowerCase());
+	const want = id.toLowerCase();
+	const at = tokens.findIndex((t) => {
+		const ids: unknown = t.meta?.blockIds;
+		return Array.isArray(ids) && ids.includes(want);
+	});
 	if (at < 0 || !id) return null;
 	const open = tokens[at];
 	let end = at;
