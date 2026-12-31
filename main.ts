@@ -15,6 +15,7 @@ import {
 	type ViewStateResult,
 	type ViewState,
 	TFile,
+	MarkdownView,
 	setIcon,
 	addIcon,
 	Notice,
@@ -7028,6 +7029,14 @@ export default class ThirdMindReader extends Plugin {
 		this.addSettingTab(new TmrSettingTab(this.app, this));
 		this.addRibbonIcon("library", "Open Library", () => this.activateLibraryView());
 		this.addReaderCommands();
+		this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
+			if (!(file instanceof TFile) || file.extension !== "md") return;
+			menu.addItem((item) => item
+				.setTitle("Open in Reader Aloud")
+				.setIcon("headphones")
+				.setSection("quick")
+				.onClick(() => void this.openEpubInNewTab(file.path)));
+		}));
 
 		// Layout-ready, so the prompt never races Obsidian's own startup UI.
 		this.app.workspace.onLayoutReady(() => void this.runLibrarySetup());
@@ -7459,6 +7468,17 @@ export default class ThirdMindReader extends Plugin {
 			callback: () => this.activateLibraryView(),
 		});
 		this.addCommand({
+			// The note in the editor: the reader is not a MarkdownView, so it never offers itself.
+			id: "open-note-in-reader",
+			name: "Open this note in the reader",
+			checkCallback: (checking) => {
+				const file = this.app.workspace.getActiveViewOfType(MarkdownView)?.file;
+				if (!file || file.extension !== "md") return false;
+				if (!checking) void this.openEpubInNewTab(file.path);
+				return true;
+			},
+		});
+		this.addCommand({
 			// Unscoped, unlike every other reader command: the way back in must not
 			// require a book already open.
 			id: "show-reader-help",
@@ -7662,6 +7682,8 @@ export default class ThirdMindReader extends Plugin {
 			return view instanceof ReaderView && view.getState()?.file === filePath;
 		});
 		if (existing) {
+			const view = existing.view;
+			if (view instanceof ReaderView && view.isNote) view.reloadIfChanged();
 			await this.app.workspace.revealLeaf(existing);
 			return;
 		}

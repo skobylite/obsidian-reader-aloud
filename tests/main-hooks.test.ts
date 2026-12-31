@@ -408,6 +408,100 @@ test("MD-H5: on a note, a selection raises no Gloss Bar, and the annotation keys
 	assert.match(command("toggle-highlights-pane"), /if \(reader\?\.isNote \|\| \(!reader && !pdf\)\) return false;/);
 });
 
+test("MD-H6: the command offers only a note in the editor, and the file menu only a note file", () => {
+	const cmd = main.slice(main.indexOf('id: "open-note-in-reader"'), main.indexOf("\t\t});", main.indexOf('id: "open-note-in-reader"')));
+	assert.match(cmd, /name: "Open this note in the reader",/);
+	const cb = cmd.slice(cmd.indexOf("checkCallback: ") + "checkCallback: ".length, cmd.lastIndexOf("},") + 1);
+	const make = compileFunction(`return ${cb};`, ["MarkdownView"]) as (mv: unknown) => (checking: boolean) => boolean;
+	class FakeMarkdownView {}
+	let active: unknown = null;
+	const opened: string[] = [];
+	const plugin = {
+		app: { workspace: { getActiveViewOfType: (type: unknown) => (type === FakeMarkdownView ? active : null) } },
+		openEpubInNewTab: (p: string) => { opened.push(p); return Promise.resolve(); },
+	};
+	const check = make.call(plugin, FakeMarkdownView);
+	assert.equal(check(true), false, "no note in the editor");
+	active = { file: { extension: "canvas", path: "a.canvas" } };
+	assert.equal(check(true), false);
+	active = { file: { extension: "md", path: "Notes/a.md" } };
+	assert.equal(check(true), true);
+	assert.deepEqual(opened, [], "checking opens nothing");
+	assert.equal(check(false), true);
+	assert.deepEqual(opened, ["Notes/a.md"]);
+
+	const at = main.indexOf('this.app.workspace.on("file-menu", ');
+	assert.ok(at >= 0);
+	const handler = main.slice(at + 'this.app.workspace.on("file-menu", '.length, main.indexOf("}));", at) + 1);
+	const menuFor = compileFunction(`return ${handler};`, ["TFile"]) as (t: unknown) => (menu: unknown, file: unknown) => void;
+	class FakeTFile { constructor(readonly path: string, readonly extension: string) {} }
+	const items: Record<string, unknown>[] = [];
+	const menu = {
+		addItem: (fn: (item: unknown) => void) => {
+			const it: Record<string, unknown> = {};
+			const item = {
+				setTitle: (t: string) => { it.title = t; return item; },
+				setIcon: (i: string) => { it.icon = i; return item; },
+				setSection: (s: string) => { it.section = s; return item; },
+				onClick: (f: () => void) => { it.click = f; return item; },
+			};
+			fn(item);
+			items.push(it);
+		},
+	};
+	const onMenu = menuFor.call(plugin, FakeTFile);
+	onMenu(menu, new FakeTFile("b.epub", "epub"));
+	onMenu(menu, { path: "Folder", extension: "md" });
+	assert.equal(items.length, 0, "not for a book, nor for anything that is not a file");
+	onMenu(menu, new FakeTFile("Notes/b.md", "md"));
+	assert.equal(items.length, 1);
+	assert.deepEqual({ ...items[0], click: undefined }, { title: "Open in Reader Aloud", icon: "headphones", section: "quick", click: undefined });
+	(items[0].click as () => void)();
+	assert.deepEqual(opened, ["Notes/a.md", "Notes/b.md"]);
+});
+
+test("MD-H7: opening a note already in a tab reloads it only when it changed, and never while that tab restores itself", async () => {
+	const reload = compileFunction(inner("\treloadIfChanged(): void {"), ["stampOf"]) as (stampOf: unknown) => void;
+	const stampOf = (f: { stat: { mtime: number } }) => String(f.stat.mtime);
+	const reloads: unknown[] = [];
+	const view = (o: Record<string, unknown>) => ({
+		isNote: true, released: false, restoring: null, book: null, noteStamp: "1",
+		currentFile: { stat: { mtime: 2 } }, reloadInPlace: (f: unknown) => reloads.push(f), ...o,
+	});
+	reload.call(view({ released: true }), stampOf);
+	reload.call(view({ restoring: Promise.resolve() }), stampOf);
+	reload.call(view({ noteStamp: "2" }), stampOf);
+	reload.call(view({ isNote: false }), stampOf);
+	assert.equal(reloads.length, 0);
+	reload.call(view({}), stampOf);
+	assert.equal(reloads.length, 1, "no book guard: after a failed first open the retry reloads");
+
+	const open = asyncMethod("\tasync openEpubInNewTab(filePath: string): Promise<void> {", ["filePath", "READER_VIEW_TYPE", "ReaderView"]);
+	class FakeReader {
+		calls: string[] = [];
+		constructor(readonly file: string, readonly isNote: boolean) {}
+		getState() { return { file: this.file }; }
+		reloadIfChanged() { this.calls.push("reload"); }
+	}
+	const note = new FakeReader("n.md", true);
+	const book = new FakeReader("b.epub", false);
+	const leaves = [{ view: note }, { view: book }];
+	const plugin = {
+		_openingEpub: false,
+		app: {
+			workspace: {
+				getLeavesOfType: () => leaves,
+				revealLeaf: (leaf: { view: FakeReader }) => { leaf.view.calls.push("reveal"); return Promise.resolve(); },
+				getLeaf: () => { throw new Error("no new tab for an open file"); },
+			},
+		},
+	};
+	await open.call(plugin, "n.md", "reader", FakeReader);
+	await open.call(plugin, "b.epub", "reader", FakeReader);
+	assert.deepEqual(note.calls, ["reload", "reveal"], "the check runs before the tab is shown");
+	assert.deepEqual(book.calls, ["reveal"], "a book is only shown");
+});
+
 test("MD-H8: styles for notes hide the bookmark and highlights buttons and move the headphones to the right edge", () => {
 	const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
 	const aloud = css.slice(css.indexOf("reader-aloud: begin"), css.indexOf("reader-aloud: end"));
