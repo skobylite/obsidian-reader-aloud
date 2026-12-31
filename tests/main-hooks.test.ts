@@ -604,11 +604,12 @@ test("MD-H8: styles for notes hide the bookmark and highlights buttons and move 
 	assert.match(aloud, /li\.md-task\[data-task="done"\] > p:first-child::before \{\s*content: "☑ ";/);
 	// The default place stays for books: two buttons in from the edge.
 	assert.match(aloud, /\.tmr-root button\.tmr-tts-toggle \{\s*position: absolute;\s*top: var\(--tmr-chrome-inset\);\s*right: calc\(var\(--tmr-chrome-inset\) \+ 2 \* \(var\(--tmr-chrome-btn\) \+ 0\.5rem\)\);/);
-	// Every note rule is scoped to the note's root.
+	// Every note rule is scoped to the note's root, also inside an @media block (LAST-4).
 	const noteRules = aloud.slice(aloud.indexOf("/* Markdown notes."));
-	const selectors = (noteRules.match(/^[^\s/}][^{]*\{/gm) ?? []).flatMap((s) => s.slice(0, -1).split(/,(?![^(]*\))/));
+	const heads = [...(noteRules.match(/^[^\s/}@][^{]*\{/gm) ?? []), ...(noteRules.match(/^\t[^\s/}][^{;}]*\{/gm) ?? [])];
+	const selectors = heads.flatMap((s) => s.slice(0, -1).split(/,(?![^(]*\))/));
 	assert.ok(selectors.length >= 8);
-	for (const selector of selectors) assert.match(selector.trim(), /^\.tmr-root\.tmr-note /, selector);
+	for (const selector of selectors) assert.match(selector.trim(), /^\.tmr-root\.tmr-note[ .:]/, selector);
 });
 
 test("MD-H8: the manifest description names Markdown notes", () => {
@@ -972,4 +973,27 @@ test("LAST-3: a note deleted and made again at the same path reloads once in its
 	assert.equal(d.reloads.length, 0);
 	assert.equal(d.view.currentFile, book);
 	assert.deepEqual(lookups, []);
+});
+
+test("LAST-4: on a phone the title of a note clears two buttons on each side, and wins over the three-button rule", () => {
+	const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+	const three = "\t.tmr-root.tmr-tts-ready .tmr-toolbar-title {\n\t\twidth: min(174px, calc(100% - 2 * (3 * var(--tmr-chrome-btn) + 1rem + var(--tmr-chrome-inset))));\n\t}";
+	const two = "\t.tmr-root.tmr-note.tmr-tts-ready:not(.tmr-clear-frame) .tmr-toolbar-title {\n\t\twidth: min(174px, calc(100% - 2 * (2 * var(--tmr-chrome-btn) + 1rem + var(--tmr-chrome-inset))));\n\t}";
+	const at3 = css.indexOf(three);
+	const at2 = css.indexOf(two);
+	assert.ok(at3 >= 0 && css.indexOf(three, at3 + 1) < 0, "the three-button rule is there once, unchanged");
+	assert.ok(at2 >= 0 && css.indexOf(two, at2 + 1) < 0, "the note rule is there once");
+	// Each sits in a (max-width: 550px) block: the nearest @media before it, with no block closed in between.
+	for (const at of [at2, at3]) {
+		const media = css.lastIndexOf("@media", at);
+		assert.ok(css.startsWith("@media (max-width: 550px) {", media), "inside a phone-width block");
+		assert.ok(!css.slice(media, at).includes("\n}\n"), "the block is still open");
+	}
+	// The note rule wins by specificity, (0,5,0) against (0,3,0), and comes later too.
+	const classes = (sel: string) => (sel.match(/\.[\w-]+/g) ?? []).length;
+	assert.equal(classes(".tmr-root.tmr-note.tmr-tts-ready:not(.tmr-clear-frame) .tmr-toolbar-title"), 5);
+	assert.equal(classes(".tmr-root.tmr-tts-ready .tmr-toolbar-title"), 3);
+	assert.ok(at2 > at3);
+	// Notes only: books keep the three-button rule; the note block is the read-aloud part of the sheet.
+	assert.ok(at2 > css.indexOf("/* Markdown notes.") && at2 < css.indexOf("reader-aloud: end"));
 });
