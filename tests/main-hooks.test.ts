@@ -280,6 +280,7 @@ test("MD-H2: a note loads through markdownToEpubZip and parseEpubZip, with its s
 			book: "old" as unknown,
 			noteStamp: "earlier",
 			noteEmbeds: new Map([["Old.md", "1:1"]]),
+			noteLinks: new Map<string, string | null>([["old.png", "old.png"]]),
 			currentFile: file,
 			get isNote() { return this.currentFile.extension === "md"; },
 			app: {
@@ -311,8 +312,9 @@ test("MD-H2: a note loads through markdownToEpubZip and parseEpubZip, with its s
 				calls.push(`convert ${text} ${title} ${String(source)}`);
 				return Promise.resolve({ zip: "zip", pictures: "pictures" });
 			},
-			(app: unknown, f: unknown, embeds: unknown) => {
-				calls.push(`noteSource ${app === view.app} ${f === file} ${embeds instanceof Map && embeds === view.noteEmbeds && embeds.size === 0}`);
+			(app: unknown, f: unknown, embeds: unknown, links: unknown) => {
+				calls.push(`noteSource ${app === view.app} ${f === file} ${embeds instanceof Map && embeds === view.noteEmbeds && embeds.size === 0}`
+					+ ` ${links instanceof Map && links === view.noteLinks && links.size === 0}`);
 				return "source";
 			},
 			(f: { stat: { mtime: number; size: number } }) => `${f.stat.mtime}:${f.stat.size}`,
@@ -330,7 +332,7 @@ test("MD-H2: a note loads through markdownToEpubZip and parseEpubZip, with its s
 	assert.equal(ok.noteStamp, "5:10");
 	assert.deepEqual(calls, [
 		"renderShell", "toggleClass tmr-note true", "adoptCapitals", "stamp before load 5:10",
-		"cachedRead true", "noteSource true true true", "convert # Text My note source", "parseEpubZip zip",
+		"cachedRead true", "noteSource true true true true", "convert # Text My note source", "parseEpubZip zip",
 		"vaultAddress true Notes/p.png", "showNotePictures note book pictures app://x/Notes/p.png",
 	], "A16: the note's pictures are drawn from the vault by address");
 
@@ -342,6 +344,7 @@ test("MD-H2: a note loads through markdownToEpubZip and parseEpubZip, with its s
 	assert.equal(book.book, "book");
 	assert.equal(book.noteStamp, "earlier", "a book never touches the stamp");
 	assert.deepEqual([...book.noteEmbeds], [["Old.md", "1:1"]], "nor the embed stamps");
+	assert.deepEqual([...book.noteLinks], [["old.png", "old.png"]], "nor the note's links");
 	assert.ok(calls.includes("toggleClass tmr-note false"));
 	assert.ok(calls.includes("parseBook") && calls.includes("readBinary"));
 	assert.ok(!calls.some((c) => c.startsWith("convert") || c.startsWith("cachedRead")), "a book never goes through md.ts");
@@ -352,11 +355,12 @@ test("MD-H2: a note loads through markdownToEpubZip and parseEpubZip, with its s
 });
 
 test("MD-H2: a note's links resolve from its own path with the #subpath dropped, and a missing file rejects", async () => {
-	const at = main.indexOf("function noteSource(app: App, note: TFile, embeds: Map<string, string>): NoteSource {");
+	const at = main.indexOf("function noteSource(app: App, note: TFile, embeds: Map<string, string>, links: Map<string, string | null>): NoteSource {");
 	assert.ok(at >= 0);
 	const src = main.slice(main.indexOf("{", at) + 1, main.indexOf("\n}\n", at));
-	const make = compileFunction(src, ["app", "note", "embeds", "getLinkpath", "stampOf"]) as (app: unknown, note: unknown, embeds: Map<string, string>,
-		getLinkpath: (l: string) => string, stampOf: (f: { stat: { mtime: number } }) => string) => {
+	const target = moduleFunction("function linkTarget(app: App, link: string, from: string): string | null {", ["app", "link", "from", "getLinkpath"]);
+	const make = compileFunction(src, ["app", "note", "embeds", "links", "linkTarget", "stampOf"]) as (app: unknown, note: unknown, embeds: Map<string, string>,
+		links: Map<string, string | null>, linkTarget: (a: unknown, l: string, f: string) => unknown, stampOf: (f: { stat: { mtime: number } }) => string) => {
 		resolve(link: string): string | null; readText(path: string): Promise<string>;
 	};
 	const lookups: string[] = [];
@@ -376,11 +380,14 @@ test("MD-H2: a note's links resolve from its own path with the #subpath dropped,
 	};
 	// As Obsidian's getLinkpath: the part before the first "#".
 	const embeds = new Map<string, string>();
-	const source = make(app, { path: "Notes/Note.md" }, embeds, (l) => l.split("#")[0], (f) => `stamp ${f.stat.mtime}`);
+	const links = new Map<string, string | null>();
+	const source = make(app, { path: "Notes/Note.md" }, embeds, links, (a, l, f) => target(a, l, f, (x: string) => x.split("#")[0]), (f) => `stamp ${f.stat.mtime}`);
 	assert.equal(source.resolve("Other#^abc"), "Notes/Other.md");
 	assert.equal(source.resolve("Missing"), null);
 	assert.equal(source.resolve("#Part"), null, "a link to the note's own heading is not a file to read");
 	assert.deepEqual(lookups, ["Other from Notes/Note.md", "Missing from Notes/Note.md"]);
+	assert.deepEqual([...links], [["Other#^abc", "Notes/Other.md"], ["Missing", null], ["#Part", null]],
+		"N-PICS-2-02, N-FIX-2-03: every answer is recorded, a missing one too");
 	assert.deepEqual(Object.keys(source).sort(), ["readText", "resolve"], "A16: the source has no picture read");
 	assert.deepEqual([...embeds], [], "resolving reads nothing");
 	assert.equal(await source.readText("Notes/Other.md"), "other text");
@@ -506,14 +513,18 @@ test("MD-H6: the command offers only a note in the editor, and the file menu onl
 });
 
 test("MD-H7: opening a note already in a tab reloads it only when it changed, and never while that tab restores itself", async () => {
-	const reload = compileFunction(inner("\treloadIfChanged(): void {"), ["stampOf", "stampAt"]) as (stampOf: unknown, stampAt: unknown) => void;
+	const reloadSrc = compileFunction(inner("\treloadIfChanged(): void {"), ["stampOf", "stampAt", "linkTarget"]) as (stampOf: unknown, stampAt: unknown, linkTarget: unknown) => void;
+	const targets = new Map<string, string | null>([["photo.png", "A/photo.png"], ["Later", null]]);
+	const linkTarget = (_app: unknown, link: string, from: string) => from === "n.md" ? targets.get(link) ?? null : "wrong base";
+	const reload = function (this: unknown, so: unknown, sa: unknown) { reloadSrc.call(this, so, sa, linkTarget); };
 	const stampOf = (f: { stat: { mtime: number } }) => String(f.stat.mtime);
 	const now = new Map([["E.md", "5"]]);
 	const stampAt = (_app: unknown, path: string) => now.get(path) ?? "gone";
 	const reloads: unknown[] = [];
 	const view = (o: Record<string, unknown>) => ({
 		isNote: true, released: false, restoring: null, book: null, noteStamp: "1", noteEmbeds: new Map([["E.md", "5"]]), app: {},
-		currentFile: { stat: { mtime: 2 } }, reloadInPlace: (f: unknown) => reloads.push(f), ...o,
+		noteLinks: new Map<string, string | null>([["photo.png", "A/photo.png"], ["Later", null]]),
+		currentFile: { path: "n.md", stat: { mtime: 2 } }, reloadInPlace: (f: unknown) => reloads.push(f), ...o,
 	});
 	reload.call(view({ released: true }), stampOf, stampAt);
 	reload.call(view({ restoring: Promise.resolve() }), stampOf, stampAt);
@@ -530,6 +541,20 @@ test("MD-H7: opening a note already in a tab reloads it only when it changed, an
 	now.set("Gone.md", "9");
 	reload.call(view({ noteStamp: "2", noteEmbeds: new Map([["Gone.md", "gone"]]) }), stampOf, stampAt);
 	assert.equal(reloads.length, 3, "an embedded note that failed to read and is now there");
+	// N-PICS-2-02, N-FIX-2-03: a link that now resolves elsewhere reloads; the same links do not.
+	reload.call(view({ noteStamp: "2" }), stampOf, stampAt);
+	assert.equal(reloads.length, 3, "links unchanged");
+	targets.set("photo.png", "B/photo.png");
+	reload.call(view({ noteStamp: "2" }), stampOf, stampAt);
+	assert.equal(reloads.length, 4, "a picture moved while the note was open");
+	targets.set("photo.png", "A/photo.png");
+	targets.set("Later", "Later.md");
+	reload.call(view({ noteStamp: "2" }), stampOf, stampAt);
+	assert.equal(reloads.length, 5, "an embedded note that did not exist has been created");
+	targets.set("Later", null);
+	targets.set("photo.png", null);
+	reload.call(view({ noteStamp: "2", noteLinks: new Map([["photo.png", null]]) }), stampOf, stampAt);
+	assert.equal(reloads.length, 5, "a picture recorded as missing and still missing: no reload loop");
 
 	const open = asyncMethod("\tasync openEpubInNewTab(filePath: string): Promise<void> {", ["filePath", "READER_VIEW_TYPE", "ReaderView"]);
 	class FakeReader {
@@ -868,11 +893,11 @@ test("R-TEST-3: the real stampOf changes with the note's time or size, and reloa
 	assert.equal(stampAt(app, "E.md"), stampOf(file(4, 4)));
 	assert.equal(stampAt(app, "Gone.md"), "gone");
 
-	const reload = compileFunction(inner("\treloadIfChanged(): void {"), ["stampOf", "stampAt"]) as (stampOf: unknown, stampAt: unknown) => void;
+	const reload = compileFunction(inner("\treloadIfChanged(): void {"), ["stampOf", "stampAt", "linkTarget"]) as (stampOf: unknown, stampAt: unknown, linkTarget?: unknown) => void;
 	let reloads = 0;
 	const note = file(1, 2);
 	const view = { isNote: true, released: false, restoring: null, app, currentFile: note, noteStamp: stampOf(note),
-		noteEmbeds: new Map([["E.md", stampAt(app, "E.md")]]), reloadInPlace: () => reloads++ };
+		noteEmbeds: new Map([["E.md", stampAt(app, "E.md")]]), noteLinks: new Map(), reloadInPlace: () => reloads++ };
 	reload.call(view, stampOf, stampAt);
 	assert.equal(reloads, 0, "nothing changed");
 	note.stat.size = 3;

@@ -850,15 +850,24 @@ interface CapacitorGlobal {
 	registerPlugin?: (name: string) => CapacitorStatusBar;
 }
 
+/** Where a note's link points now: the file Obsidian finds from the note's folder, or null. */
+function linkTarget(app: App, link: string, from: string): string | null {
+	// The lookup fails on a link that still carries its #subpath.
+	const path = getLinkpath(link);
+	return path ? app.metadataCache.getFirstLinkpathDest(path, from)?.path ?? null : null;
+}
+
 /** What md.ts reads from the vault for one note: embedded notes, never a picture (A16).
  *  Links resolve from the note's own folder. Each read records the embedded note's stamp in
- *  `embeds` ("gone" when it is not there), so an edit to it reloads the note (reloadIfChanged). */
-function noteSource(app: App, note: TFile, embeds: Map<string, string>): NoteSource {
+ *  `embeds` ("gone" when it is not there), so an edit to it reloads the note (reloadIfChanged).
+ *  Each answer of resolve is kept in `links`, a missing file too, so a picture that moves or a
+ *  note that is created later reloads the note as well. */
+function noteSource(app: App, note: TFile, embeds: Map<string, string>, links: Map<string, string | null>): NoteSource {
 	return {
 		resolve: (link) => {
-			// The lookup fails on a link that still carries its #subpath.
-			const path = getLinkpath(link);
-			return path ? app.metadataCache.getFirstLinkpathDest(path, note.path)?.path ?? null : null;
+			const target = linkTarget(app, link, note.path);
+			links.set(link, target);
+			return target;
 		},
 		readText: (path) => {
 			const file = app.vault.getFileByPath(path);
@@ -1049,6 +1058,8 @@ export class ReaderView extends ItemView {
 	private noteStamp = "";
 	/** reader-aloud: the stamp of each note the open note embeds, as it was read. */
 	private noteEmbeds = new Map<string, string>();
+	/** reader-aloud: where each embed or picture link of the open note pointed when it was loaded. */
+	private noteLinks = new Map<string, string | null>();
 	// reader-aloud: the view's read-aloud controller and the state its host needs.
 	readonly readAloud: ReadAloudController;
 	/** Set only around the controller's own synchronous advance/retreat/savePosition calls. */
@@ -2095,7 +2106,9 @@ export class ReaderView extends ItemView {
 		if (!file) return;
 		// The note's text holds the text of the notes it embeds: an edit to one of them counts too.
 		const changed = stampOf(file) !== this.noteStamp
-			|| Array.from(this.noteEmbeds).some(([path, stamp]) => stampAt(this.app, path) !== stamp);
+			|| Array.from(this.noteEmbeds).some(([path, stamp]) => stampAt(this.app, path) !== stamp)
+			// A moved picture, or an embedded note created since, without an edit to the note.
+			|| Array.from(this.noteLinks).some(([link, target]) => linkTarget(this.app, link, file.path) !== target);
 		if (changed) this.reloadInPlace(file);
 	}
 
@@ -3054,9 +3067,11 @@ export class ReaderView extends ItemView {
 			// Taken first, so a second open during this load does not load it again.
 			this.noteStamp = stampOf(file);
 			this.noteEmbeds = new Map();
+			this.noteLinks = new Map();
 			const embeds = this.noteEmbeds;
+			const links = this.noteLinks;
 			await this.loadEpub(async () => {
-				const note = await markdownToEpubZip(await this.app.vault.cachedRead(file), file.basename, noteSource(this.app, file, embeds));
+				const note = await markdownToEpubZip(await this.app.vault.cachedRead(file), file.basename, noteSource(this.app, file, embeds, links));
 				return showNotePictures(await parseEpubZip(note.zip), note.pictures, (path) => vaultAddress(this.app, path));
 			}, initialPos);
 			// A failed parse leaves the old book in place.
