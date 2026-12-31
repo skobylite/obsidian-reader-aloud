@@ -181,6 +181,8 @@ const SAVE_EVERY_MS = 15_000;
 const MAX_TICK_GAP_MS = 60_000;
 /** While the page cannot follow (hidden window, locked phone), how often the 15 s save also moves the book position. */
 const RECORD_EVERY_MS = 60_000;
+/** pageOf measures this many characters from a sentence start before it measures to the end of the block. */
+const PAGE_PROBE_CHARS = 64;
 const AHEAD_WHEN_LEFT = 5;
 const PREFETCH_COUNT = 2;
 const OFF: SleepChoice = { kind: "off" };
@@ -1803,9 +1805,16 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		return (range && this.deps.firstRect(range)) ?? undefined;
 	}
 
-	/** Page of a block's text from `start`; -1 when unknown. */
+	/** Page of a block's text from `start`; -1 when unknown. Only the first rect of the range counts, and the
+	 *  text just after `start` shares its line: a short range first, so a long paragraph is not measured to
+	 *  its end once for every sentence. The whole rest of the block only when the short range has no rect. */
 	private pageOf(block: BlockDom, start: number): number {
-		const range = this.deps.rangeOf(block, start, block.text.length);
+		const end = block.text.length;
+		const near = Math.min(end, start + PAGE_PROBE_CHARS);
+		const short = this.deps.rangeOf(block, start, near);
+		const page = short ? this.host.pageOfRange(short) : -1;
+		if (page >= 0 || near >= end) return page;
+		const range = this.deps.rangeOf(block, start, end);
 		return range ? this.host.pageOfRange(range) : -1;
 	}
 

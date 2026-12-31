@@ -6,9 +6,10 @@ import { playSample } from "../tts/sample";
 import { fingerprint } from "../tts/text";
 import { clock, fakeDocument } from "./helpers/controller-env";
 import {
-	FakeEngine, FakeHost, asFake, blockText, chunkId, flush, keyEvent, makeRig, makeSpines,
+	FakeEngine, FakeHost, asFake, blockText, chunkId, fakeRange, flush, keyEvent, makeBlock, makeRig, makeSpines,
 	type Rig,
 } from "./helpers/controller-world";
+import type { BlockDom } from "../tts/types";
 
 /* ── Rig ──────────────────────────────────────────────────────────────── */
 
@@ -3295,4 +3296,128 @@ describe("review round 3: the pill turn on moving pages", () => {
 			fakeDocument.hidden = false;
 		});
 	}
+});
+
+/* ── LAST-1: pageOf measures a short range first ──────────────────────── */
+
+describe("LAST-1: the page of a sentence start is read from a short range", () => {
+	type Pos = { spine: number; blockKey: string; char: number };
+	type Inner = { pageOf(block: BlockDom, start: number): number; firstOnPage(): Pos | null };
+	const inner = (c: ReadAloudController): Inner => c as unknown as Inner;
+
+	/** A layout: the page of every character of every block, -1 for a character that draws no rect.
+	 *  pageOfRange gives the page of the first character of the range that has a rect, as textRects()[0] does. */
+	class LayoutHost extends FakeHost {
+		layout = new Map<string, number[]>();
+		asked: number[] = [];
+		pageOfRange(range: Range): number {
+			const r = asFake(range);
+			if (!r) return -1;
+			this.asked.push(r.end - r.start);
+			const pages = this.layout.get(`${r.spine}:${r.key}`) ?? [];
+			for (let i = r.start; i < r.end; i++) if ((pages[i] ?? -1) >= 0) return pages[i];
+			return -1;
+		}
+	}
+
+	/** The pageOf of 80a533b, kept as the reference. */
+	function oldPageOf(host: FakeHost, block: BlockDom, start: number): number {
+		const range = start < block.text.length ? fakeRange(block, start, block.text.length) : null;
+		return range ? host.pageOfRange(range) : -1;
+	}
+
+	function longBlock(sentences: number): BlockDom {
+		return makeBlock(0, 0, Array.from({ length: sentences }, (_, i) => `S${String(i).padStart(4, "0")} bbbb cccc dddd.`).join(" "));
+	}
+
+	/** One block of `n` sentences, 50 sentences a page, the reader on the last page: the walk passes every sentence. */
+	function walk(n: number): { asked: number[]; found: Pos | null } {
+		const block = longBlock(n);
+		const host = new LayoutHost([[block]]);
+		host.layout.set("0:b0", Array.from(block.text, (_, i) => Math.floor(i / 22 / 50)));
+		host.page = Math.floor((n - 1) / 50);
+		const r = setup({ host });
+		host.asked = [];
+		const found = inner(r.c).firstOnPage();
+		return { asked: host.asked, found };
+	}
+
+	t("(a) the sentence walk asks only short ranges, and the work grows in a straight line", () => {
+		const totals: number[] = [];
+		for (const n of [1000, 2000, 4000]) {
+			const { asked, found } = walk(n);
+			assert.deepEqual(found, { spine: 0, blockKey: "b0", char: Math.floor((n - 1) / 50) * 50 * 22 });
+			if (n === 2000) assert.ok(asked.every((len) => len <= 64), "every range is at most 64 characters");
+			totals.push(asked.reduce((a, b) => a + b, 0));
+		}
+		// The old pageOf asked about 11 × n² characters (1000 sentences: about 10 million); now at most 64 a call.
+		// Measured: 60,928, 124,928 and 252,928 characters for 1,000, 2,000 and 4,000 sentences.
+		[1000, 2000, 4000].forEach((n, i) => assert.ok(totals[i] <= 64 * (n + 2), `${n} sentences: ${totals[i]}`));
+		assert.ok(Math.abs(totals[1] / totals[0] - 2) < 0.1, `2000 vs 1000: ${totals[1]} / ${totals[0]}`);
+		assert.ok(Math.abs(totals[2] / totals[1] - 2) < 0.1, `4000 vs 2000: ${totals[2]} / ${totals[1]}`);
+	});
+
+	t("(b) on many made-up layouts the page is the one the old pageOf gives", () => {
+		let seed = 12345;
+		const rand = (n: number): number => {
+			seed = (seed * 1103515245 + 12345) % 2147483648;
+			return seed % n;
+		};
+		let compared = 0;
+		for (let world = 0; world < 60; world++) {
+			const spines: BlockDom[][] = [];
+			const layout = new Map<string, number[]>();
+			let page = 0;
+			for (let spine = 0; spine < 1 + rand(3); spine++) {
+				const blocks: BlockDom[] = [];
+				for (let b = 0; b < 1 + rand(4); b++) {
+					// Lengths around and well past 64, and blocks of a few characters.
+					const len = [3, 20, 63, 64, 65, 130, 400][rand(7)];
+					const text = Array.from({ length: len }, (_, i) => (i % 21 === 20 ? " " : i % 21 === 19 ? "." : "a")).join("");
+					const block = makeBlock(spine, b, text);
+					const pages: number[] = [];
+					const blank = rand(5) === 0;
+					for (let i = 0; i < len; i++) {
+						// Page boundaries at sentence starts, at 64 characters past one, or anywhere.
+						if (i > 0 && (rand(9) === 0 || (i % 21 === 0 && rand(3) === 0) || i === 64)) page++;
+						// Some characters draw no rect: a run of them, or a whole block.
+						pages.push(blank || (rand(6) === 0 && i % 7 < 5) || (i >= 40 && i < 110 && rand(4) === 0) ? -1 : page);
+					}
+					layout.set(`${spine}:b${b}`, pages);
+					blocks.push(block);
+				}
+				spines.push(blocks);
+			}
+			const host = new LayoutHost(spines);
+			host.layout = layout;
+			host.mounted = spines.map((_, i) => i);
+			const r = setup({ host });
+			for (const blocks of spines) {
+				for (const block of blocks) {
+					for (let start = 0; start < block.text.length; start++) {
+						assert.equal(inner(r.c).pageOf(block, start), oldPageOf(host, block, start), `world ${world}, ${block.key} at ${start}`);
+						compared++;
+					}
+				}
+			}
+		}
+		assert.ok(compared > 5000, `compared ${compared}`);
+	});
+
+	t("(c) when the short range has no rect but the rest of the block has one, the page of the whole range is used", () => {
+		const block = makeBlock(0, 0, "a".repeat(200));
+		const host = new LayoutHost([[block]]);
+		// Characters 10 to 89 draw no rect; 90 onwards sit on page 4.
+		host.layout.set("0:b0", Array.from(block.text, (_, i) => (i < 10 ? 3 : i < 90 ? -1 : 4)));
+		const r = setup({ host });
+		host.asked = [];
+		assert.equal(inner(r.c).pageOf(block, 10), 4);
+		assert.deepEqual(host.asked, [64, 190]);
+		host.asked = [];
+		assert.equal(inner(r.c).pageOf(block, 0), 3);
+		assert.deepEqual(host.asked, [64]);
+		// No rect anywhere after the start: -1, as before.
+		host.layout.set("0:b0", Array.from(block.text, (_, i) => (i < 10 ? 3 : -1)));
+		assert.equal(inner(r.c).pageOf(block, 10), -1);
+	});
 });
