@@ -90,16 +90,42 @@ In the voice picker, each voice has a **Play sample** button, so you can hear it
 - Server voices are built to keep playing when the screen locks. On iPhone and iPad they also show play and pause on the lock screen. Android has no lock-screen controls in this version. This is not yet checked on a real device.
 - To use a local server from a phone, run the server on your computer and point the phone at the computer's address on the network. On Android use its numeric address, such as `http://192.168.1.20:8880/v1`. iPhone and iPad block plain `http` to a numeric address, so there use the computer's `.local` name, such as `http://my-mac.local:8880/v1`, or `https`. On a phone, `localhost` means the phone itself. The server must accept connections from the network: for Ollama, start it with `OLLAMA_HOST=0.0.0.0`.
 
+### Notes
+
+Reader Aloud can also read your Markdown notes aloud. Your note is not changed.
+
+- **On a computer:** open the note, then choose **Open this note in the reader** in the command palette. You can also right-click the note, its tab or a link to it, and choose **Open in Reader Aloud**.
+- **On iPhone or iPad:** open the note, tap **⋯** at the top right, then tap **Open in Reader Aloud**. It is in the first row. In the Files list you can also press and hold the note.
+- Then press **P** or tap the headphones button. On a phone, if you don't see the headphones, tap the middle of the page first. You get the same player, voices, word highlight and page turns as for a book.
+
+What you hear:
+
+- The note's text, headings, lists, quotes and callouts.
+- Not read: properties (frontmatter), code blocks, maths, comments, footnotes (unless you turn off **Skip footnotes**), and the "(View Highlight)", "(View Tweet)" and "(Location …)" links at the end of Readwise highlights. Those links stay on the page, so you can still tap them.
+- A web address is read as its site name, such as "example.com". A line that is only a label and an address, such as "URL: …", is not read.
+- Links to other notes are read as their names. A tag is read without the #.
+- Pictures from your vault are shown in place. An embedded note, section or block is shown and read in place. Notes embedded inside it show only their name.
+- HTML written in a note keeps its paragraphs, headings, lists and links. Its styling is not kept.
+
+Notes are read by the voice you chose for an unknown language.
+
+For notes, saved highlights, bookmarks, chapter initials and the AI features are off. Opening a note in the reader does not change the note or add any file to your vault.
+
 ### Limits
 
 - Read aloud is tested on a computer (macOS). The iPhone, iPad and Android versions use the same code, but they are not yet tested on a real device.
-- PDFs are not read aloud. Only EPUB and FB2 books are.
+- PDFs are not read aloud. EPUB and FB2 books and Markdown notes are.
 - Android has no system voices in Obsidian, so on Android choose a local server or OpenRouter.
 - On Linux, system voices need speech-dispatcher. Without it, choose a local server or OpenRouter.
 - On a phone or in a narrow pane, for a few pages after a jump (for example from Contents), the player sits a little higher and covers the last lines. Those pages turn a line or two before the voice gets there.
 - For about a second after you tap or scroll the page, the page does not turn by itself. A few words can be read under the player before the next page shows.
 - After you rotate a phone while it reads, the page can jump back to the line being read and then move on again.
 - With one book open in two tabs, the book reopens at the place of the tab that saved last. That may not be where the voice stopped.
+- A note is shown as it was when you opened it. If you change it while it is open in the reader, open it in the reader again to see the change.
+- Every note is read by the same voice, whatever its language. In a note that mixes languages, one voice reads all of it.
+- Notes look a little different from Obsidian: properties are hidden, closed callouts are shown open, maths shows as its source, and pictures from the web are not shown. Dataview and other plugin blocks are not run: their code is shown instead.
+- Tasks in a note cannot be ticked in the reader.
+- Some messages still say "book" for a note: "Finished reading the book." at the end, and "This part of the book could not be loaded." if a part fails to load. The "How to use the Reader" sheet also lists book features that are off for notes.
 
 ## Gloss — The Annotation Layer
 
@@ -206,7 +232,7 @@ Reader Aloud is not in the Obsidian community plugin list. For now, build it fro
 3. Copy `main.js`, `manifest.json` and `styles.css` into `<vault>/.obsidian/plugins/reader-aloud/`.
 4. If Third Mind Reader is installed, turn it off first (**Settings → Community plugins**). Both plugins open the same book files, so only one can be on.
 5. In Obsidian, go to **Settings → Community plugins** and enable **Reader Aloud**.
-6. Open any `.epub` in your vault to start reading, and press **P** to hear it read aloud.
+6. Open any `.epub` in your vault to start reading, or open a note and choose **Open in Reader Aloud**, and press **P** to hear it read aloud.
 
 Third Mind Reader's settings and reading positions do not carry over automatically. To bring them across, copy its `data.json` from `.obsidian/plugins/third-mind-reader/` into `.obsidian/plugins/reader-aloud/` before you turn Reader Aloud on. Hotkeys need setting again.
 
@@ -261,6 +287,7 @@ Building this has given me a new appreciation for how professionals write softwa
 - Reader Aloud is a modified version of [Third Mind Reader](https://github.com/Hipst3rMusic/obsidian-third-mind-reader) by Rohan Bell. The read-aloud changes were made from December 2026 and are licensed under the same AGPL-3.0-or-later.
 - Licensed under **AGPL-3.0-or-later** — see [LICENSE](LICENSE).
 - Built on [jszip](https://stuk.github.io/jszip/) (MIT), [@chenglou/pretext](https://github.com/chenglou/pretext) (MIT), and [DOMPurify](https://github.com/cure53/DOMPurify) (MPL-2.0 / Apache-2.0).
+- Markdown notes are converted with markdown-it, markdown-it-footnote and markdown-it-mark (MIT licence) and entities (BSD-2-Clause licence).
 - Chapter initials are drawn by [Initialis](https://github.com/azlen/initialis) by Azlen Elza (MIT), vendored in `initials/vendor` with its licence.
 - Bundled fonts: Rosarivo, Labrada, Kode Mono, and Cyrillic subsets of Alegreya and Kurale (SIL Open Font License; see [OFL.txt](OFL.txt)).
 - Several of the speed and memory fixes, and per-chapter language, follow work in Stephen Jayakar's fork [sj-obsidian-epub](https://github.com/stephenjayakar/sj-obsidian-epub). Thank you, Stephen.

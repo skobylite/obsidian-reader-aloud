@@ -519,3 +519,9 @@ test("MD-H8: styles for notes hide the bookmark and highlights buttons and move 
 	assert.ok(selectors.length >= 8);
 	for (const selector of selectors) assert.match(selector.trim(), /^\.tmr-root\.tmr-note /, selector);
 });
+
+test("MD-H8: the manifest description names Markdown notes", () => {
+	const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8")) as { description: string };
+	assert.equal(manifest.description, "An EPUB and Markdown note reader that reads aloud: system, OpenRouter or local voices, "
+		+ "highlights, linked notes and an inline AI librarian. A fork of Third Mind Reader.");
+});
