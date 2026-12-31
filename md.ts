@@ -973,6 +973,28 @@ function replaceAll(kids: Token[], out: Token[]): void {
 	for (const t of out) kids.push(t);
 }
 
+interface Edit {
+	at: number;
+	count: number;
+	items: Token[];
+}
+
+/** Replaces `count` tokens at each `at` with `items`, in one pass; the edits are in order and do not overlap.
+ *  Not splice(at, count, ...items): a long note would pass more arguments than a call takes, and a splice
+ *  for each edit moves the rest of the note each time. */
+function applyEdits(tokens: Token[], edits: Edit[]): void {
+	if (!edits.length) return;
+	const out: Token[] = [];
+	let i = 0;
+	for (const e of edits) {
+		for (; i < e.at; i++) out.push(tokens[i]);
+		for (const t of e.items) out.push(t);
+		i = e.at + e.count;
+	}
+	for (; i < tokens.length; i++) out.push(tokens[i]);
+	replaceAll(tokens, out);
+}
+
 /** Line breaks and blank text left at the end of a block. */
 function trimEnd(kids: Token[]): void {
 	while (kids.length && isBlank(kids[kids.length - 1]) && kids[kids.length - 1].type !== "html_inline") kids.pop();
@@ -995,8 +1017,9 @@ function sourceReferences(state: StateCore, kids: Token[]): void {
 		}
 		before.content = before.content.slice(0, open.index);
 		after.content = after.content.slice(close[0].length);
-		out.push(new state.Token("md_unspoken_open", "span", 1), textToken(state, open[0]), ...kids.slice(o, c + 1),
-			textToken(state, close[0]), new state.Token("md_unspoken_close", "span", -1));
+		out.push(new state.Token("md_unspoken_open", "span", 1), textToken(state, open[0]));
+		for (let k = o; k <= c; k++) out.push(kids[k]);
+		out.push(textToken(state, close[0]), new state.Token("md_unspoken_close", "span", -1));
 		o = c;
 	}
 	replaceAll(kids, out);
@@ -1060,7 +1083,9 @@ function footnoteDefs(tokens: Token[]): Footnotes {
 /** The footnotes `tokens` refers to, also through other definitions, that are not taken yet; in number order. */
 function footnotesFor(tokens: Token[], defs: Map<number, Token[]>, taken: Set<number>): number[] {
 	const ids: number[] = [];
-	const visit = (list: Token[]): void => {
+	// A work list, not recursion: a chain of definitions that each cite the next can be as long as the note.
+	const todo: Token[][] = [tokens];
+	for (let list = todo.pop(); list; list = todo.pop()) {
 		for (const t of list) {
 			for (const c of t.children ?? []) {
 				const n = c.type === "footnote_ref" ? footnoteIds(c).n : 0;
@@ -1068,11 +1093,10 @@ function footnotesFor(tokens: Token[], defs: Map<number, Token[]>, taken: Set<nu
 				if (!def || taken.has(n)) continue;
 				taken.add(n);
 				ids.push(n);
-				visit(def);
+				todo.push(def);
 			}
 		}
-	};
-	visit(tokens);
+	}
 	return ids.sort((a, b) => a - b);
 }
 
@@ -1122,7 +1146,9 @@ function splitDocuments(tokens: Token[], src: string): NoteDoc[] {
 	const docs = starts.map((s, n) => ({ href: `doc-${n}.xhtml`, tokens: body.slice(s, n + 1 < starts.length ? starts[n + 1] : body.length) }));
 	const taken = new Set<number>();
 	const ids = docs.map((d) => footnotesFor(d.tokens, notes.defs, taken));
-	docs.forEach((d, n) => d.tokens.push(...footnoteBlock(ids[n], notes)));
+	docs.forEach((d, n) => {
+		for (const t of footnoteBlock(ids[n], notes)) d.tokens.push(t);
+	});
 	return docs;
 }
 
@@ -1199,7 +1225,8 @@ function noteEmbedAt(tokens: Token[], at: number, source: NoteSource): NoteEmbed
  *  before it stay a paragraph and the lines after it start one, so embedNotes can inline it. */
 function splitEmbedLines(tokens: Token[], source: NoteSource): void {
 	const isNote = (t: Token): boolean => t.type === "md_embed" && extension(source.resolve(parseWikilink(t.content).link) ?? "") === "md";
-	// From the end, so a split never moves a paragraph still to be looked at.
+	// From the end, as when each split was made at once: the edits are applied together at the end.
+	const edits: Edit[] = [];
 	for (let at = tokens.length - 3; at >= 0; at--) {
 		const open = tokens[at];
 		const kids = tokens[at + 1].children;
@@ -1222,13 +1249,14 @@ function splitEmbedLines(tokens: Token[], source: NoteSource): void {
 		// The paragraph's own close, and a footnote back link before it, stay after the last piece,
 		// shown like the new pieces even in a tight list.
 		tokens[paragraphClose(tokens, at)].hidden = false;
-		tokens.splice(at, 2, ...kept.flatMap((g, n) => {
+		edits.push({ at, count: 2, items: kept.flatMap((g, n) => {
 			const inline = newToken("inline", "", 0, open.level + 1);
 			inline.children = g;
 			const piece = [newToken("paragraph_open", "p", 1, open.level), inline];
 			return n < kept.length - 1 ? [...piece, newToken("paragraph_close", "p", -1, open.level)] : piece;
-		}));
+		}) });
 	}
+	applyEdits(tokens, edits.reverse());
 }
 
 /** Notes embedded alone in a paragraph are shown in place, one level deep; each note is read and
@@ -1270,7 +1298,8 @@ async function embedNotes(md: MarkdownIt, tokens: Token[], source: NoteSource, l
 		footnotes += part?.footnotes ?? 0;
 		return { e, text, part };
 	});
-	// From the end, so the positions of earlier embeds stay right.
+	// From the end, as when each embed was replaced at once: the replacements are applied together at the end.
+	const edits: Edit[] = [];
 	for (const { e, text, part } of shown.reverse()) {
 		if (text == null) {
 			hideParagraph(tokens, e.at);
@@ -1289,9 +1318,10 @@ async function embedNotes(md: MarkdownIt, tokens: Token[], source: NoteSource, l
 			const close = paragraphClose(tokens, e.at);
 			const anchors = tokens.slice(e.at + 2, close);
 			const after = anchors.length ? [newToken("paragraph_open", "p", 1, level), ...anchors, newToken("paragraph_close", "p", -1, level)] : [];
-			tokens.splice(e.at, close - e.at + 1, quote, ...name, ...part.tokens, newToken("blockquote_close", "blockquote", -1, level), ...after);
+			edits.push({ at: e.at, count: close - e.at + 1, items: [quote, ...name, ...part.tokens, newToken("blockquote_close", "blockquote", -1, level), ...after] });
 		}
 	}
+	applyEdits(tokens, edits.reverse());
 }
 
 /** The source characters tokens hold: an inline token holds the text of its lines. */

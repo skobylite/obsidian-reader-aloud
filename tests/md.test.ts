@@ -1724,3 +1724,44 @@ test("R-TEST-12 bare words with dots stay words, an empty task box is a task, a 
 	assert.deepEqual(spoken(bom.c), ["Title", "Text."]);
 	assert.deepEqual(spoken(await convert("<div>One</div><div>Two</div>")), ["One Two"]);
 });
+
+/* ── LAST-2: very large notes and embeds open ─────────────────────────── */
+
+// Each of these threw "RangeError: Maximum call stack size exceeded" at 80a533b: an array as long as the note
+// spread into the arguments of push or splice, or a recursion as deep as a chain of footnotes.
+const blockCount = (c: Converted): number => c.chapters.reduce((n, ch) => n + ch.blocks.length, 0);
+const lines = (n: number, line: (i: number) => string, sep = "\n"): string => Array.from({ length: n }, (_, i) => line(i)).join(sep);
+
+test("LAST-2 a note that embeds a note of 30,000 short list lines opens", async () => {
+	const c = await convert("Before.\n\n![[Big]]\n\nAfter.", new Map([["Big.md", lines(30000, (i) => `- item ${i}`)]]));
+	assert.equal(blockCount(c), 30003);
+	const said = spoken(c);
+	assert.deepEqual([said[0], said[1], said[2], said[said.length - 2], said[said.length - 1]], ["Before.", "Big", "item 0", "item 29999", "After."]);
+});
+
+test("LAST-2 a note that embeds a note of 50,000 paragraphs opens", async () => {
+	const c = await convert("Before.\n\n![[Big]]\n\nAfter.", new Map([["Big.md", lines(50000, (i) => `Para ${i}.`, "\n\n")]]));
+	assert.equal(blockCount(c), 50003);
+	assert.equal(spoken(c)[50001], "Para 49999.");
+});
+
+test("LAST-2 one paragraph with 70,000 tags opens", async () => {
+	const c = await convert(lines(70000, (i) => `#t${i}`, " "));
+	assert.equal(blockCount(c), 1);
+});
+
+test("LAST-2 a chain of 20,000 footnote definitions, each citing the next, opens", async () => {
+	const c = await convert(`Start[^1].\n\n${lines(20000, (i) => `[^${i + 1}]: Note ${i + 1}${i + 1 < 20000 ? `[^${i + 2}]` : ""}.`)}`);
+	assert.equal(blockCount(c), 20001);
+	assert.equal(c.chapters[c.chapters.length - 1].root.querySelectorAll("section[role=doc-endnotes] li").length, 20000);
+});
+
+test("LAST-2 a note with 40,000 footnotes opens", async () => {
+	const c = await convert(`${lines(40000, (i) => `Line ${i}[^${i + 1}].`, "\n\n")}\n\n${lines(40000, (i) => `[^${i + 1}]: Note ${i + 1}.`)}`);
+	assert.equal(blockCount(c), 80000);
+});
+
+test("LAST-2 one paragraph of 70,000 note embed lines opens, each embed shown in place", async () => {
+	const c = await convert(lines(70000, () => "![[Small]]"), new Map([["Small.md", "Hi."]]));
+	assert.equal(c.chapters.reduce((n, ch) => n + ch.root.querySelectorAll("blockquote.md-embed").length, 0), 70000);
+});
