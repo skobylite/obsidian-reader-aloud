@@ -408,7 +408,7 @@ function mathInline(state: StateInline, silent: boolean): boolean {
 
 /** Characters whose escape (`\#`) must not start a tag, task box, callout, block id, line marker
  *  or unpaired marker. */
-const ESCAPED = new Set(["#", "[", "]", "^", "-", "*", "+", ">", "=", "~", "%", ".", ")"]);
+const ESCAPED = new Set(["#", "[", "]", "^", "-", "*", "+", ">", "=", "~", "%"]);
 
 /** An escaped character is that character (ruling 14): it gets a token of its own, so text_join does
  *  not merge it into the text the Obsidian rules read. */
@@ -774,23 +774,12 @@ function links(state: StateCore, kids: Token[]): void {
 		// Any other link text loses ".md": `[Plan.md](Plan.md)` and `[Email.md](mailto:a@b.co)` show "Plan" and "Email".
 		if (address && /^[a-z][a-z0-9+.-]*:/i.test(href)) {
 			if (last) last.content = last.content.replace(/^mailto:/i, "");
-		} else if (/\.md$/i.test(text)) cutEnd(inner, 3);
+		} else if (last) last.content = last.content.replace(/\.md$/i, "");
 		// The link's text without the link; it is read again from here, as before.
 		for (const c of inner) out.push(c);
 		k = close;
 	}
 	replaceAll(kids, out);
-}
-
-/** Removes the last `n` characters of the text of `tokens`, also when an escape splits them ("Plan\.md"). */
-function cutEnd(tokens: Token[], n: number): void {
-	for (let k = tokens.length - 1; k >= 0 && n > 0; k--) {
-		const t = tokens[k];
-		if (t.type !== "text" && t.type !== "md_escaped") continue;
-		const cut = Math.min(n, t.content.length);
-		t.content = t.content.slice(0, t.content.length - cut);
-		n -= cut;
-	}
 }
 
 /** An address still in text is shown and spoken as its host: inside a link as text, elsewhere
