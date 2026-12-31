@@ -6,14 +6,14 @@
    the plugin's own settings → Appearance. */
 /* @settings
 
-name: Third Mind Reader
+name: Reader Aloud
 id: third-mind-reader
 settings:
     -
         id: tmr-style-intro
         type: info-text
         markdown: true
-        description: "Font, text size, spacing and margins are in **Settings → Third Mind Reader → Appearance**."
+        description: "Font, text size, spacing and margins are in **Settings → Reader Aloud → Appearance**."
     -
         id: tmr-gloss-colours
         title: Gloss colours
@@ -6987,3 +6987,37 @@ body.is-mobile .tmr-root.tmr-library {
    ~33px of the phone's vertical budget for a gesture we may not ship, and an
    overlay pseudo-element would sit on top of the segment children. Revisit
    with the pointer-event scrub work. */
+
+/* ── reader-aloud: begin ── */
+/* Read-aloud highlight tokens. The painter resolves them through the probe
+   classes below and writes literal colours into its ::highlight() rules. */
+.tmr-root {
+	--tmr-tts-sentence-bg: color-mix(in srgb, var(--primary) 12%, transparent);
+	--tmr-tts-word-bg: color-mix(in srgb, var(--primary) 32%, transparent);
+	--tmr-tts-word-fg: var(--foreground);
+}
+
+body.theme-light .tmr-root:not(.tmr-3c-mode),
+.tmr-root.tmr-3c-mode[data-tmr-theme="light"] {
+	--tmr-tts-sentence-bg: color-mix(in srgb, var(--primary) 10%, transparent);
+	--tmr-tts-word-bg: color-mix(in srgb, var(--primary) 24%, transparent);
+}
+
+/* Prince-900: keeps the spoken word at 4.9:1 on the 3C light wash. */
+.tmr-root.tmr-3c-mode[data-tmr-theme="light"] {
+	--tmr-tts-word-fg: #605a4d;
+}
+
+@media (forced-colors: active) {
+	/* Matches the weight of the theme rules above, and wins by coming later. */
+	body .tmr-root:is(.tmr-root, .tmr-3c-mode[data-tmr-theme]) {
+		--tmr-tts-sentence-bg: transparent;
+		--tmr-tts-word-bg: Highlight;
+		--tmr-tts-word-fg: HighlightText;
+	}
+}
+
+.tmr-tts-probe { position: absolute; visibility: hidden; pointer-events: none; width: 0; height: 0; }
+.tmr-tts-probe-sentence { background-color: var(--tmr-tts-sentence-bg); }
+.tmr-tts-probe-word { background-color: var(--tmr-tts-word-bg); color: var(--tmr-tts-word-fg); }
+/* ── reader-aloud: end ── */

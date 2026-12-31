@@ -976,7 +976,7 @@ export class HighlightsPane extends Component {
 			await this.patchCalloutInDoc(saved);
 		} catch (err) {
 			console.error("[ThirdMindReader] commitNoteEdit failed", err);
-			new Notice("Third Mind Reader: failed to save note");
+			new Notice("Reader Aloud: failed to save note");
 		}
 		this.host.repaintHighlights();
 		this.renderHighlightsList();
@@ -1007,7 +1007,7 @@ export class HighlightsPane extends Component {
 				await this.app.vault.process(file, (doc) => this.removeCalloutFromDoc(doc, saved));
 			} catch (err) {
 				console.error("[ThirdMindReader] deleteHighlightAt failed", err);
-				new Notice("Third Mind Reader: failed to delete annotation");
+				new Notice("Reader Aloud: failed to delete annotation");
 				return;
 			}
 		}
@@ -1903,7 +1903,7 @@ export class HighlightsPane extends Component {
 					const setting = (this.app as unknown as { setting?: { open: () => void; openTabById: (id: string) => void } }).setting;
 					if (setting) {
 						setting.open();
-						setting.openTabById("third-mind-reader");
+						setting.openTabById("reader-aloud");
 					}
 				})
 		);

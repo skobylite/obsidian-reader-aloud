@@ -1,0 +1,1475 @@
+import "./helpers/controller-env";
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import { ReadAloudController, activeReadAloud } from "../tts/controller";
+import { fingerprint } from "../tts/text";
+import { clock, fakeDocument } from "./helpers/controller-env";
+import {
+	FakeEngine, FakeHost, blockText, chunkId, flush, keyEvent, makeRig, makeSpines,
+	type Rig,
+} from "./helpers/controller-world";
+
+/* ── Rig ──────────────────────────────────────────────────────────────── */
+
+const made: ReadAloudController[] = [];
+
+function controller(rig: Rig): ReadAloudController {
+	const c = new ReadAloudController(rig.host, rig.deps);
+	c.load();
+	made.push(c);
+	return c;
+}
+
+function setup(opts: Parameters<typeof makeRig>[0] = {}): Rig & { c: ReadAloudController } {
+	const rig = makeRig(opts);
+	return { ...rig, c: controller(rig) };
+}
+
+/** Fire onEnd for the current chunk, let promises settle, then onStart for the next one. */
+async function next(rig: Rig, times = 1): Promise<void> {
+	for (let i = 0; i < times; i++) {
+		const before = rig.engine.speaks.length;
+		rig.engine.end();
+		await flush();
+		if (rig.engine.speaks.length > before) rig.engine.start();
+	}
+}
+
+function tick(ms: number): void {
+	clock.tick(ms);
+}
+
+const cleanups: Array<() => void> = [];
+
+/** A test with fake timers and a clean window: every controller is unloaded afterwards. */
+function t(name: string, fn: () => void | Promise<void>): void {
+	test(name, async () => {
+		clock.install();
+		fakeDocument.reset();
+		try {
+			await fn();
+		} finally {
+			for (const c of made.splice(0)) c.unload();
+			for (const undo of cleanups.splice(0).reverse()) undo();
+			clock.uninstall();
+			fakeDocument.reset();
+		}
+	});
+}
+
+/* ── Sanity of the fake book ──────────────────────────────────────────── */
+
+t("fake book: the first speak is one 20-character sentence", () => {
+	const r = setup();
+	r.c.userToggle();
+	assert.equal(r.engine.last.req.chunk.text, "X00a bbbb cccc dddd.");
+	assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "a"));
+	assert.equal(r.c.snapshot().planLength, 8);
+});
+
+/* ── Start from idle ──────────────────────────────────────────────────── */
+
+describe("start from idle", () => {
+	t("starts at the first sentence on the visible page, synchronously inside userToggle()", () => {
+		const r = setup();
+		r.host.page = 2;
+		r.c.userToggle();
+		assert.equal(r.engine.speaks.length, 1, "speak() must run inside the gesture");
+		assert.equal(r.engine.primes, 1);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 2, "a"));
+		assert.equal(r.engine.last.req.fromChar, 0);
+		assert.equal(r.engine.last.req.rate, 1);
+		assert.equal(r.engine.last.req.volume, 1);
+		const s = r.c.snapshot();
+		assert.equal(s.status, "loading");
+		assert.equal(s.owner, true);
+		assert.equal(s.engine, "system");
+		assert.equal(s.planSpine, 0);
+		assert.deepEqual(s.wordPos, { spine: 0, blockKey: "b2", char: 0 });
+		assert.equal(activeReadAloud(), r.c);
+		assert.equal(r.c.active, true);
+		assert.equal(r.c.busy, true);
+	});
+
+	t("paints the sentence at once, before the engine reports a start", () => {
+		const r = setup();
+		r.host.page = 1;
+		r.c.userToggle();
+		const last = r.painter.lastCall;
+		assert.ok(last && last.kind === "paint");
+		assert.deepEqual(last.sentence, { fake: true, spine: 0, key: "b1", start: 0, end: 20 });
+		assert.equal(last.word, null);
+	});
+
+	t("the sentence that runs into the page when none starts on it", () => {
+		const r = setup();
+		// b0 covers pages 0 and 1, b1 starts on page 2.
+		r.host.pageAt = (_spine, key) => (key === "b0" ? 0 : Number(key.slice(1)) + 1);
+		r.host.page = 1;
+		r.c.userToggle();
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "b"));
+	});
+
+	t("a live text selection: starts at its start and clears it", () => {
+		const r = setup();
+		const node = { fakeNode: true } as unknown as Node;
+		r.host.selection = { startContainer: node, startOffset: 3 } as unknown as Range;
+		r.deps.positionOf = (_blocks, n, offset) => (n === node ? { blockKey: "b2", char: 21 + offset } : null);
+		const c = controller(r);
+		c.userToggle();
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 2, "b"));
+		assert.equal(r.engine.last.req.fromChar, 3);
+		assert.equal(r.host.selectionClears, 1);
+	});
+
+	t("the selection captured at pointerdown is used after the click collapsed it", () => {
+		const r = setup();
+		const node = { fakeNode: true } as unknown as Node;
+		r.host.selection = { startContainer: node, startOffset: 0 } as unknown as Range;
+		r.deps.positionOf = (_blocks, n) => (n === node ? { blockKey: "b3", char: 0 } : null);
+		const c = controller(r);
+		r.ui.act.captureSelection();
+		r.host.selection = null;
+		c.userToggle();
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 3, "a"));
+	});
+
+	t("a captured selection older than 1500 ms is ignored", () => {
+		let now = 1000;
+		const r = setup();
+		r.deps.now = () => now;
+		const node = { fakeNode: true } as unknown as Node;
+		r.host.selection = { startContainer: node, startOffset: 0 } as unknown as Range;
+		r.deps.positionOf = (_blocks, n) => (n === node ? { blockKey: "b3", char: 0 } : null);
+		const c = controller(r);
+		r.ui.act.captureSelection();
+		r.host.selection = null;
+		now += 1600;
+		c.userToggle();
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "a"));
+	});
+
+	t("lastStop on the visible page: starts where reading stopped", () => {
+		const r = setup();
+		r.host.page = 2;
+		r.device.stops.set("books/test.epub", { spine: 0, blockKey: "b2", char: 26, fp: fingerprint(blockText(0, 2)), at: 1 });
+		r.c.userToggle();
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 2, "b"));
+		assert.equal(r.engine.last.req.fromChar, 5);
+	});
+
+	t("lastStop on another page is ignored", () => {
+		const r = setup();
+		r.host.page = 1;
+		r.device.stops.set("books/test.epub", { spine: 0, blockKey: "b2", char: 26, fp: fingerprint(blockText(0, 2)), at: 1 });
+		r.c.userToggle();
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 1, "a"));
+	});
+
+	t("lastStop whose text changed (fingerprint) is ignored", () => {
+		const r = setup();
+		r.host.page = 2;
+		r.device.stops.set("books/test.epub", { spine: 0, blockKey: "b2", char: 26, fp: "other", at: 1 });
+		r.c.userToggle();
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 2, "a"));
+	});
+
+	t("nothing to read: one Notice and back to idle", () => {
+		const r = setup();
+		r.host.mounted = [];
+		r.c.userToggle();
+		assert.deepEqual(r.notes, ["Nothing to read on this page."]);
+		assert.equal(r.engine.speaks.length, 0);
+		assert.equal(r.c.snapshot().status, "idle");
+		assert.equal(r.c.snapshot().owner, false);
+		assert.equal(activeReadAloud(), null);
+	});
+
+	t("no place (view has no size): nothing to read", () => {
+		const r = setup();
+		r.host.hasPlace = false;
+		r.c.userToggle();
+		assert.deepEqual(r.notes, ["Nothing to read on this page."]);
+		assert.equal(r.c.snapshot().status, "idle");
+	});
+
+	t("no engine for the voice source: setup Notice, no session", () => {
+		const r = setup();
+		r.engineRef.current = null;
+		r.c.userToggle();
+		assert.equal(r.notes.length, 1);
+		assert.match(r.notes[0], /not set up/);
+		assert.equal(r.c.snapshot().status, "idle");
+	});
+
+	t("an engine that starts inside speak(): playing as soon as userToggle() returns", () => {
+		const r = setup();
+		r.engine.onSpeak = (req, cb) => cb.onStart(req.token);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().status, "playing");
+	});
+
+	t("an engine that fails inside speak(): paused with the error and one Notice", () => {
+		const r = setup();
+		r.engine.onSpeak = (req, cb) => cb.onError(req.token, { kind: "not-allowed", message: "" });
+		r.c.userToggle();
+		const s = r.c.snapshot();
+		assert.equal(s.status, "paused");
+		assert.equal(s.pauseReason, "error");
+		assert.deepEqual(r.notes, ["Read aloud paused. Press P to try again."]);
+	});
+});
+
+/* ── Playback flow ────────────────────────────────────────────────────── */
+
+describe("playback flow", () => {
+	t("onStart, onWord and onEnd move through the chunks", async () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		assert.equal(r.c.snapshot().status, "playing");
+		r.engine.word(5, 9);
+		assert.deepEqual(r.c.snapshot().wordPos, { spine: 0, blockKey: "b0", char: 5 });
+		const last = r.painter.lastCall;
+		assert.ok(last && last.kind === "paint");
+		assert.deepEqual(last.word, { fake: true, spine: 0, key: "b0", start: 5, end: 9 });
+		assert.deepEqual(last.sentence, { fake: true, spine: 0, key: "b0", start: 0, end: 20 });
+		await next(r);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "b"));
+		assert.equal(r.engine.last.req.fromChar, 0);
+		assert.equal(r.c.snapshot().index, 1);
+		assert.equal(r.c.snapshot().status, "playing", "a wait between chunks is not loading");
+	});
+
+	t("prefetch: the next two chunks, continuing into the next spine item", async () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		assert.deepEqual(r.engine.prefetched[0].map((c) => c.id), [chunkId(0, 0, "b"), chunkId(0, 1, "a")]);
+		await next(r, 6);
+		assert.equal(r.c.snapshot().index, 6);
+		const list = r.engine.prefetched[r.engine.prefetched.length - 1].map((c) => c.id);
+		assert.deepEqual(list, [chunkId(0, 3, "b"), chunkId(1, 0, "a")]);
+	});
+
+	t("onEnd of the last chunk continues into the next spine item", async () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		await next(r, 7);
+		assert.equal(r.c.snapshot().index, 7);
+		r.engine.end();
+		await flush();
+		const s = r.c.snapshot();
+		assert.equal(s.planSpine, 1);
+		assert.equal(s.index, 0);
+		assert.equal(s.status, "playing");
+		assert.equal(r.engine.last.req.chunk.id, chunkId(1, 0, "a"));
+	});
+
+	t("the next spine item is ready ahead, so the move needs no wait", async () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		await next(r, 7);
+		const before = r.engine.speaks.length;
+		r.engine.end();
+		assert.equal(r.engine.speaks.length, before + 1, "speak() must be called synchronously in onEnd");
+	});
+
+	t("continuing into the next spine item does not stop the engine (keeps its prefetched audio)", async () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		await next(r, 7);
+		const stops = r.engine.stops;
+		r.engine.end();
+		await flush();
+		assert.equal(r.engine.last.req.chunk.id, chunkId(1, 0, "a"));
+		assert.equal(r.engine.stops, stops, "engine.stop() drops the prefetch the controller just sent");
+	});
+
+	t("navigation spine items and items without text are skipped", async () => {
+		const spines = makeSpines([1, 1, 0, 1]);
+		const r = setup({ spines });
+		r.host.navSpines.add(1);
+		r.c.userToggle();
+		r.engine.start();
+		await next(r, 2);
+		assert.equal(r.c.snapshot().planSpine, 3);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(3, 0, "a"));
+	});
+
+	t("end of the book: Notice, lastStop cleared, idle", async () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		await next(r, 9);
+		assert.equal(r.c.snapshot().planSpine, 1);
+		assert.equal(r.c.snapshot().index, 1);
+		r.engine.end();
+		await flush();
+		assert.deepEqual(r.notes, ["Finished reading the book."]);
+		assert.equal(r.device.lastStop("books/test.epub"), null);
+		assert.equal(r.c.snapshot().status, "idle");
+		assert.equal(activeReadAloud(), null);
+		const last = r.painter.lastCall;
+		assert.ok(last && last.kind === "clear");
+	});
+
+	t("onStalled shows and hides the spinner", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.stall(true);
+		assert.equal(r.c.snapshot().stalled, true);
+		assert.equal(r.ui.state?.stalled, true);
+		r.engine.stall(false);
+		assert.equal(r.c.snapshot().stalled, false);
+	});
+
+	t("lastStop is saved every 15 s of playing", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(10, 14);
+		tick(14_000);
+		assert.equal(r.device.stopWrites.length, 0);
+		tick(1000);
+		assert.equal(r.device.stopWrites.length, 1);
+		assert.equal(r.device.stopWrites[0].stop?.char, 10);
+		assert.equal(r.device.stopWrites[0].stop?.blockKey, "b0");
+	});
+});
+
+/* ── Pause and resume ─────────────────────────────────────────────────── */
+
+describe("pause and resume", () => {
+	t("not resumable: pause keeps the word, resume speaks again from it", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(10, 14);
+		r.c.userToggle();
+		const s = r.c.snapshot();
+		assert.equal(s.status, "paused");
+		assert.equal(s.pauseReason, "user");
+		assert.equal(r.c.busy, false);
+		assert.equal(r.c.active, true);
+		assert.deepEqual(s.wordPos, { spine: 0, blockKey: "b0", char: 10 });
+		const saved = r.device.lastStop("books/test.epub");
+		assert.ok(saved);
+		assert.equal(saved.char, 10);
+		assert.equal(saved.fp, fingerprint(blockText(0, 0)));
+		const speaks = r.engine.speaks.length;
+		r.c.userToggle();
+		assert.equal(r.engine.speaks.length, speaks + 1);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "a"));
+		assert.equal(r.engine.last.req.fromChar, 10);
+		assert.equal(r.engine.primes, 2);
+		assert.equal(r.c.snapshot().status, "loading");
+		r.engine.start();
+		assert.equal(r.c.snapshot().status, "playing");
+	});
+
+	t("resumable: resume continues in place without a new speak()", () => {
+		const r = setup();
+		r.engine.resumable = true;
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(5, 9);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().status, "paused");
+		const speaks = r.engine.speaks.length;
+		r.c.userToggle();
+		assert.equal(r.engine.resumes, 1);
+		assert.equal(r.engine.speaks.length, speaks);
+		assert.equal(r.c.snapshot().status, "playing");
+	});
+
+	t("resumable point but resume() fails: speaks again from the point", () => {
+		const r = setup();
+		r.engine.resumable = true;
+		r.engine.resumeOk = false;
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(5, 9);
+		r.c.userToggle();
+		r.c.userToggle();
+		assert.equal(r.engine.last.req.fromChar, 5);
+		assert.equal(r.engine.speaks.length, 2);
+	});
+
+	t("a pause never turns the page", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.c.userToggle();
+		tick(1000);
+		assert.deepEqual(r.host.turns, []);
+	});
+
+	t("P twice quickly: the second press pauses before any sound, the stale start is ignored", () => {
+		const r = setup();
+		r.c.handleKey(keyEvent("p"), false);
+		const first = r.engine.token;
+		r.c.handleKey(keyEvent("p"), false);
+		assert.equal(r.c.snapshot().status, "paused");
+		assert.ok(r.engine.stops >= 1, "nothing was sounding: a queued speak must not start later");
+		r.engine.start(first);
+		assert.equal(r.c.snapshot().status, "paused");
+		r.c.handleKey(keyEvent("p"), false);
+		assert.equal(r.engine.speaks.length, 2);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "a"));
+		assert.equal(r.engine.last.req.fromChar, 0);
+	});
+
+	t("an external pause (onPaused) and onResumed", () => {
+		const r = setup();
+		r.engine.resumable = true;
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.externalPause();
+		assert.equal(r.c.snapshot().status, "paused");
+		assert.equal(r.c.snapshot().pauseReason, "external");
+		r.engine.externalResume();
+		assert.equal(r.c.snapshot().status, "playing");
+	});
+
+	t("rate change, then pause before the restart debounce: resume must not continue at the old rate", () => {
+		const r = setup();
+		r.engine.resumable = true;
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(5, 9);
+		r.ui.act.setRate(1.5);
+		tick(100);
+		r.c.userToggle();
+		tick(1000);
+		r.c.userToggle();
+		assert.equal(r.engine.resumes, 0, "the engine said it cannot apply the rate to the current sound");
+		assert.equal(r.engine.last.req.rate, 1.5);
+		assert.equal(r.engine.speaks.length, 2);
+	});
+
+	t("rate change while paused: the point is no longer resumable", () => {
+		const r = setup();
+		r.engine.resumable = true;
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(5, 9);
+		r.c.userToggle();
+		r.ui.act.setRate(1.5);
+		tick(1000);
+		assert.equal(r.engine.speaks.length, 1, "no restart while paused");
+		r.c.userToggle();
+		assert.equal(r.engine.resumes, 0);
+		assert.equal(r.engine.speaks.length, 2);
+		assert.equal(r.engine.last.req.fromChar, 5);
+		assert.equal(r.engine.last.req.rate, 1.5);
+	});
+});
+
+/* ── Stop ─────────────────────────────────────────────────────────────── */
+
+describe("stop", () => {
+	for (const state of ["loading", "playing", "paused"] as const) {
+		t(`stop while ${state}`, () => {
+			const r = setup();
+			r.c.userToggle();
+			if (state !== "loading") r.engine.start();
+			r.engine.word(5, 9);
+			if (state === "paused") r.c.userToggle();
+			assert.equal(r.c.snapshot().status, state);
+			const stops = r.engine.stops;
+			r.c.userStop();
+			const s = r.c.snapshot();
+			assert.equal(s.status, "idle");
+			assert.equal(s.owner, false);
+			assert.equal(activeReadAloud(), null);
+			assert.ok(r.engine.stops > stops);
+			const last = r.painter.lastCall;
+			assert.ok(last && last.kind === "clear");
+			assert.equal(r.device.lastStop("books/test.epub")?.blockKey, "b0");
+			assert.equal(r.ui.state?.status, "idle");
+		});
+	}
+
+	t("Shift+P stops", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		assert.equal(r.c.handleKey(keyEvent("P", { shiftKey: true }), false), true);
+		assert.equal(r.c.snapshot().status, "idle");
+	});
+
+	t("stop from another view stops the window's session", () => {
+		const a = setup();
+		const b = setup({ engine: a.engine, device: a.device, spines: a.host.spines });
+		a.c.userToggle();
+		a.engine.start();
+		b.c.userStop();
+		assert.equal(a.c.snapshot().status, "idle");
+		assert.equal(activeReadAloud(), null);
+	});
+});
+
+/* ── Stale tokens ─────────────────────────────────────────────────────── */
+
+describe("stale tokens", () => {
+	t("after a pause (not resumable) old callbacks change nothing", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(5, 9);
+		const old = r.engine.token;
+		r.c.userToggle();
+		r.engine.word(15, 19, old);
+		r.engine.end(old);
+		r.engine.start(old);
+		const s = r.c.snapshot();
+		assert.equal(s.status, "paused");
+		assert.equal(s.index, 0);
+		assert.equal(s.wordPos?.char, 5);
+		assert.equal(r.engine.speaks.length, 1);
+	});
+
+	t("after a pause (not resumable) a stale onResumed does not mark the session playing", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		const old = r.engine.token;
+		r.c.userToggle();
+		r.engine.externalResume(old);
+		assert.equal(r.c.snapshot().status, "paused", "nothing is sounding: the engine stopped itself on pause");
+	});
+
+	t("after stop old callbacks change nothing", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		const old = r.engine.token;
+		r.c.userStop();
+		r.engine.end(old);
+		r.engine.error("engine", "", old);
+		assert.equal(r.c.snapshot().status, "idle");
+		assert.equal(r.engine.speaks.length, 1);
+		assert.deepEqual(r.notes, []);
+	});
+
+	t("after a skip the old token's onEnd is ignored", () => {
+		const r = setup();
+		r.host.settingsValue.skipSeconds = 1;
+		r.c.userToggle();
+		r.engine.start();
+		const old = r.engine.token;
+		r.c.userSkip(1);
+		tick(350);
+		assert.equal(r.engine.speaks.length, 2);
+		r.engine.end(old);
+		assert.equal(r.engine.speaks.length, 2);
+		assert.equal(r.c.snapshot().index, 1);
+	});
+
+	t("after a restart (rate) the old token's callbacks are ignored", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		const old = r.engine.token;
+		r.ui.act.setRate(2);
+		tick(250);
+		assert.equal(r.engine.speaks.length, 2);
+		r.engine.end(old);
+		r.engine.error("engine", "", old);
+		assert.equal(r.engine.speaks.length, 2);
+		assert.equal(r.c.snapshot().status, "loading");
+		assert.deepEqual(r.notes, []);
+	});
+});
+
+/* ── Errors ───────────────────────────────────────────────────────────── */
+
+describe("errors", () => {
+	t("onError: paused(error), one Notice, engine stopped; P retries the same chunk", async () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		await next(r);
+		r.engine.word(10, 14);
+		const stops = r.engine.stops;
+		r.engine.error("network");
+		r.engine.error("network");
+		const s = r.c.snapshot();
+		assert.equal(s.status, "paused");
+		assert.equal(s.pauseReason, "error");
+		assert.ok(r.engine.stops > stops);
+		assert.deepEqual(r.notes, ["Read aloud paused. Can't reach the voice server."]);
+		tick(10_000);
+		assert.equal(r.engine.speaks.length, 2, "the controller never retries by itself");
+		r.c.userToggle();
+		assert.equal(r.engine.speaks.length, 3);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "b"));
+		assert.equal(r.engine.last.req.fromChar, 0, "retry from the start of the sentence");
+	});
+
+	t("error Notice on a phone says tap", () => {
+		const r = setup({ mobile: true });
+		r.c.userToggle();
+		r.engine.error("rate");
+		assert.deepEqual(r.notes, ["Read aloud paused. The voice server is busy. Tap play to try again."]);
+	});
+});
+
+/* ── Skip ─────────────────────────────────────────────────────────────── */
+
+describe("skip", () => {
+	t("three presses within 350 ms make one restart", () => {
+		const r = setup();
+		r.host.settingsValue.skipSeconds = 1;
+		r.c.userToggle();
+		r.engine.start();
+		const stops = r.engine.stops;
+		const e1 = keyEvent("ArrowRight", { shiftKey: true });
+		assert.equal(r.c.handleKey(e1, false), true);
+		assert.equal(e1.prevented, 1);
+		tick(100);
+		r.c.handleKey(keyEvent("ArrowRight", { shiftKey: true }), false);
+		tick(100);
+		r.c.handleKey(keyEvent("ArrowRight", { shiftKey: true }), false);
+		const last = r.painter.lastCall;
+		assert.ok(last && last.kind === "paint");
+		assert.deepEqual(last.sentence, { fake: true, spine: 0, key: "b1", start: 21, end: 41 }, "the highlight moves at once");
+		tick(349);
+		assert.equal(r.engine.speaks.length, 1);
+		tick(1);
+		assert.equal(r.engine.speaks.length, 2);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 1, "b"));
+		assert.equal(r.engine.last.req.fromChar, 0);
+		assert.equal(r.engine.stops, stops + 1);
+		assert.equal(r.c.snapshot().index, 3);
+	});
+
+	t("skip while paused moves only the pause point", () => {
+		const r = setup();
+		r.host.settingsValue.skipSeconds = 1;
+		r.c.userToggle();
+		r.engine.start();
+		r.c.userToggle();
+		r.c.userSkip(1);
+		tick(350);
+		const s = r.c.snapshot();
+		assert.equal(s.status, "paused");
+		assert.equal(s.index, 1);
+		assert.deepEqual(s.wordPos, { spine: 0, blockKey: "b0", char: 21 });
+		assert.equal(r.engine.speaks.length, 1);
+		r.c.userToggle();
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "b"));
+		assert.equal(r.engine.last.req.fromChar, 0);
+	});
+
+	t("back within 2 s of a sentence start goes to the previous sentence", async () => {
+		const r = setup();
+		r.host.settingsValue.skipSeconds = 0.5;
+		r.c.userToggle();
+		r.engine.start();
+		await next(r, 2);
+		r.engine.word(15, 19);
+		r.c.userSkip(-1);
+		tick(350);
+		assert.equal(r.c.snapshot().index, 1);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "b"));
+	});
+
+	t("back more than 2 s into a sentence goes to the start of the same sentence", async () => {
+		const r = setup();
+		r.device.data.rate = 0.5;
+		r.host.settingsValue.skipSeconds = 0.5;
+		r.c.userToggle();
+		r.engine.start();
+		await next(r, 2);
+		r.engine.word(15, 19);
+		r.c.userSkip(-1);
+		tick(350);
+		assert.equal(r.c.snapshot().index, 2);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 1, "a"));
+		assert.equal(r.engine.last.req.fromChar, 0);
+	});
+
+	t("back past the start of the spine item clamps to its first chunk", async () => {
+		const r = setup();
+		r.host.mounted = [0, 1];
+		r.host.page = 10;
+		r.c.userToggle();
+		r.engine.start();
+		assert.equal(r.c.snapshot().planSpine, 1);
+		await next(r);
+		r.c.userSkip(-1);
+		r.c.userSkip(-1);
+		r.c.userSkip(-1);
+		tick(350);
+		const s = r.c.snapshot();
+		assert.equal(s.planSpine, 1);
+		assert.equal(s.index, 0);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(1, 0, "a"));
+	});
+
+	t("forward past the spine item goes to the first chunk of the next one", async () => {
+		const r = setup();
+		r.host.settingsValue.skipSeconds = 100;
+		r.c.userToggle();
+		r.engine.start();
+		r.c.userSkip(1);
+		tick(350);
+		await flush();
+		const s = r.c.snapshot();
+		assert.equal(s.planSpine, 1);
+		assert.equal(s.index, 0);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(1, 0, "a"));
+	});
+});
+
+/* ── Speed and volume ─────────────────────────────────────────────────── */
+
+describe("speed and volume", () => {
+	t("rate with a restart engine: stored on the device, debounced restart at the current word", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(5, 9);
+		assert.equal(r.c.handleKey(keyEvent("."), false), true);
+		assert.equal(r.device.data.rate, 1.1);
+		tick(100);
+		r.c.handleKey(keyEvent("."), false);
+		assert.equal(r.device.data.rate, 1.2);
+		tick(249);
+		assert.equal(r.engine.speaks.length, 1);
+		tick(1);
+		assert.equal(r.engine.speaks.length, 2);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "a"));
+		assert.equal(r.engine.last.req.fromChar, 5, "the word is repeated");
+		assert.equal(r.engine.last.req.rate, 1.2);
+		assert.equal(r.host.persists, 0, "rate never goes to data.json");
+	});
+
+	t("rate with a live engine: no restart", () => {
+		const r = setup();
+		r.engine.rateMode = "live";
+		r.c.userToggle();
+		r.engine.start();
+		r.c.handleKey(keyEvent(","), false);
+		tick(1000);
+		assert.equal(r.device.data.rate, 0.9);
+		assert.deepEqual(r.engine.rates, [0.9]);
+		assert.equal(r.engine.speaks.length, 1);
+		assert.equal(r.ui.state?.rate, 0.9);
+	});
+
+	t("rate is clamped to the engine range", () => {
+		const r = setup();
+		r.engine.capsValue = { ...r.engine.capsValue, rate: { min: 0.5, max: 2 } };
+		r.device.data.rate = 2;
+		r.c.userToggle();
+		r.engine.start();
+		r.c.handleKey(keyEvent("."), false);
+		assert.equal(r.device.data.rate, 2);
+		assert.deepEqual(r.engine.rates, []);
+		assert.deepEqual(r.ui.state?.rateRange, { min: 0.5, max: 2 });
+	});
+
+	t("Shift+Up and Shift+Down change the volume by 0.1 and flash it", () => {
+		const r = setup();
+		r.engine.volumeMode = "live";
+		r.device.data.volume = 0.5;
+		r.c.userToggle();
+		r.engine.start();
+		assert.equal(r.c.handleKey(keyEvent("ArrowUp", { shiftKey: true }), false), true);
+		assert.equal(r.device.data.volume, 0.6);
+		assert.equal(r.ui.state?.flash, "Volume 60%");
+		r.c.handleKey(keyEvent("ArrowDown", { shiftKey: true }), false);
+		r.c.handleKey(keyEvent("ArrowDown", { shiftKey: true }), false);
+		assert.equal(r.device.data.volume, 0.4);
+		assert.deepEqual(r.engine.volumes, [0.6, 0.5, 0.4]);
+		tick(1000);
+		assert.equal(r.engine.speaks.length, 1);
+		tick(1200);
+		assert.equal(r.ui.state?.flash, null);
+	});
+
+	t("volume with a restart engine restarts at the word after the debounce", () => {
+		const r = setup();
+		r.device.data.volume = 0.5;
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(10, 14);
+		r.c.handleKey(keyEvent("ArrowUp", { shiftKey: true }), false);
+		tick(250);
+		assert.equal(r.engine.speaks.length, 2);
+		assert.equal(r.engine.last.req.fromChar, 10);
+		assert.equal(r.engine.last.req.volume, 0.6);
+	});
+
+	t("volume keys are not consumed on iOS", () => {
+		const r = setup({ mobile: true, os: "ios" });
+		r.c.userToggle();
+		r.engine.start();
+		assert.equal(r.c.handleKey(keyEvent("ArrowUp", { shiftKey: true }), false), false);
+		assert.equal(r.device.data.volume, 1);
+	});
+});
+
+/* ── Moving speech with a server engine ─────────────────────────────── */
+
+describe("restartAt with a server engine", () => {
+	function serverRig(): Rig & { c: ReadAloudController } {
+		const engine = new FakeEngine("server");
+		engine.policyValue = { maxChars: 1000, mergeUpTo: 700 };
+		return setup({ engine });
+	}
+
+	t("no audio for the chunk: the plan is rebuilt so the word's sentence is its own chunk", async () => {
+		const r = serverRig();
+		r.c.userToggle();
+		r.engine.start();
+		// The start sentence is forced into its own chunk; the rest of the spine item merges into one.
+		assert.equal(r.c.snapshot().planLength, 2);
+		await next(r);
+		assert.equal(r.engine.last.req.chunk.id, "0:b0:21:146");
+		r.engine.word(47, 51);
+		assert.deepEqual(r.c.snapshot().wordPos, { spine: 0, blockKey: "b1", char: 26 });
+		r.ui.act.setRate(1.5);
+		tick(250);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 1, "b"));
+		assert.equal(r.engine.last.req.fromChar, 5);
+	});
+
+	t("audio ready for the chunk: the same chunk restarts at the word", async () => {
+		const r = serverRig();
+		r.c.userToggle();
+		r.engine.start();
+		await next(r);
+		const id = r.engine.last.req.chunk.id;
+		r.engine.audio.add(id);
+		r.engine.word(47, 51);
+		r.ui.act.setRate(1.5);
+		tick(250);
+		assert.equal(r.engine.last.req.chunk.id, id);
+		assert.equal(r.engine.last.req.fromChar, 47);
+	});
+});
+
+/* ── Following ────────────────────────────────────────────────────────── */
+
+describe("following", () => {
+	t("turns the page when the spoken word is on another page", async () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		await next(r);
+		assert.deepEqual(r.host.turns, []);
+		await next(r);
+		assert.deepEqual(r.host.turns, [[1, 7]]);
+	});
+
+	t("no turn while canAutoTurn() is false; resync on onShown()", async () => {
+		const r = setup();
+		r.host.autoTurnOk = false;
+		r.c.userToggle();
+		r.engine.start();
+		await next(r, 2);
+		assert.deepEqual(r.host.turns, []);
+		r.host.autoTurnOk = true;
+		r.c.onShown();
+		assert.deepEqual(r.host.turns, [], "never navigate synchronously inside a hook");
+		tick(0);
+		assert.deepEqual(r.host.turns, [[1, 7]]);
+	});
+
+	t("no turn while the document is hidden", async () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		fakeDocument.hidden = true;
+		await next(r, 2);
+		assert.deepEqual(r.host.turns, []);
+	});
+
+	t("onUserNavigate() stops following; following resumes when the voice is on the visible page", async () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.host.page = 3;
+		r.c.onUserNavigate();
+		r.c.onPageChanged(true);
+		let s = r.c.snapshot();
+		assert.equal(s.following, false);
+		assert.equal(s.away, true);
+		assert.equal(r.ui.state?.away, true);
+		await next(r, 2);
+		assert.deepEqual(r.host.turns, []);
+		assert.equal(r.c.snapshot().away, true);
+		r.host.page = 1;
+		r.c.onPageChanged(true);
+		s = r.c.snapshot();
+		assert.equal(s.following, true);
+		assert.equal(s.away, false);
+		await next(r, 2);
+		assert.deepEqual(r.host.turns, [[2, 7]]);
+	});
+
+	t("onUserNavigate() without leaving the voice's page: following resumes after 400 ms", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.c.onUserNavigate();
+		assert.equal(r.c.snapshot().following, false);
+		tick(399);
+		assert.equal(r.c.snapshot().following, false);
+		tick(1);
+		assert.equal(r.c.snapshot().following, true);
+	});
+
+	t("userReturn() marks the return point and turns to the voice", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.host.page = 3;
+		r.c.onUserNavigate();
+		r.c.onPageChanged(true);
+		r.c.userReturn();
+		assert.equal(r.host.returnMarks, 1);
+		assert.equal(r.c.snapshot().following, true);
+		assert.deepEqual(r.host.turns, [[0, 7]]);
+		assert.equal(r.c.snapshot().away, false);
+	});
+
+	t("userReadFromHere() restarts at the first sentence of the visible page", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.host.page = 3;
+		r.c.onUserNavigate();
+		r.c.onPageChanged(true);
+		r.c.userReadFromHere();
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 3, "a"));
+		assert.equal(r.c.snapshot().following, true);
+		assert.equal(r.c.snapshot().away, false);
+	});
+
+	t("automatic page turns off: no turn, away when the voice leaves the page; turning them on follows", async () => {
+		const r = setup();
+		r.host.settingsValue.autoTurn = false;
+		r.c.userToggle();
+		r.engine.start();
+		assert.equal(r.c.snapshot().away, false);
+		await next(r, 2);
+		assert.deepEqual(r.host.turns, []);
+		assert.equal(r.c.snapshot().away, true);
+		r.c.userToggleAutoTurn();
+		assert.equal(r.host.settingsValue.autoTurn, true);
+		assert.equal(r.host.persists, 1);
+		assert.deepEqual(r.host.turns, [[1, 7]]);
+		assert.equal(r.c.snapshot().away, false);
+	});
+
+	t("voice in a spine item that is not mounted: one showSpine (single flight)", async () => {
+		const r = setup();
+		r.host.page = 3;
+		r.c.userToggle();
+		r.engine.start();
+		await next(r, 2);
+		assert.equal(r.c.snapshot().planSpine, 1);
+		assert.deepEqual(r.host.shows, [1]);
+		r.engine.word(5, 9);
+		r.engine.word(10, 14);
+		assert.deepEqual(r.host.shows, [1]);
+	});
+});
+
+/* ── Sleep timer ──────────────────────────────────────────────────────── */
+
+describe("sleep timer", () => {
+	t("minutes count only while playing", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.ui.act.setSleep({ kind: "minutes", minutes: 5 });
+		assert.deepEqual(r.notes, ["Reading will pause in 5 minutes."]);
+		tick(60_000);
+		r.engine.start();
+		tick(240_000);
+		r.c.userToggle();
+		tick(600_000);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().status, "loading");
+		tick(10_000);
+		r.engine.start();
+		tick(59_000);
+		assert.equal(r.c.snapshot().status, "playing");
+		assert.equal(r.ui.state?.sleep.kind, "minutes");
+		tick(1000);
+		const s = r.c.snapshot();
+		assert.equal(s.status, "paused");
+		assert.equal(s.pauseReason, "sleep");
+		assert.equal(r.notes[r.notes.length - 1], "Sleep timer: reading paused.");
+		assert.equal(r.ui.state?.sleep.kind, "off");
+	});
+
+	t("chapter: pauses at the first chunk of the next top-level section and does not prefetch across it", async () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.ui.act.setSleep({ kind: "chapter" });
+		assert.deepEqual(r.notes, ["Reading will pause at the end of the chapter."]);
+		await next(r, 6);
+		const list = r.engine.prefetched[r.engine.prefetched.length - 1].map((c) => c.id);
+		assert.deepEqual(list, [chunkId(0, 3, "b")]);
+		await next(r);
+		r.engine.end();
+		await flush();
+		const s = r.c.snapshot();
+		assert.equal(s.status, "paused");
+		assert.equal(s.pauseReason, "sleep");
+		assert.equal(s.planSpine, 1);
+		assert.equal(s.index, 0);
+		assert.equal(r.notes[r.notes.length - 1], "Paused at the end of the chapter.");
+		const speaks = r.engine.speaks.length;
+		r.c.userToggle();
+		assert.equal(r.engine.speaks.length, speaks + 1);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(1, 0, "a"));
+	});
+
+	t("chapter: keeps reading into a spine item of the same section", async () => {
+		const r = setup();
+		r.host.sectionOf = () => 0;
+		r.c.userToggle();
+		r.engine.start();
+		r.ui.act.setSleep({ kind: "chapter" });
+		await next(r, 8);
+		const s = r.c.snapshot();
+		assert.equal(s.planSpine, 1);
+		assert.equal(s.status, "playing");
+	});
+});
+
+/* ── Two views ────────────────────────────────────────────────────────── */
+
+describe("second view", () => {
+	function two(): { a: Rig & { c: ReadAloudController }; b: Rig & { c: ReadAloudController } } {
+		const a = setup();
+		const b = setup({ engine: a.engine, device: a.device, spines: a.host.spines });
+		return { a, b };
+	}
+
+	t("toggle in a second view pauses the playing owner", () => {
+		const { a, b } = two();
+		a.c.userToggle();
+		a.engine.start();
+		b.c.userToggle();
+		assert.equal(a.c.snapshot().status, "paused");
+		assert.equal(a.c.snapshot().owner, true);
+		assert.equal(b.c.snapshot().status, "idle");
+		assert.equal(a.engine.speaks.length, 1);
+	});
+
+	t("toggle in a second view takes over a paused owner", () => {
+		const { a, b } = two();
+		a.c.userToggle();
+		a.engine.start();
+		a.engine.word(5, 9);
+		a.c.userToggle();
+		b.host.page = 2;
+		b.c.userToggle();
+		assert.equal(a.c.snapshot().status, "idle");
+		assert.equal(a.c.snapshot().owner, false);
+		assert.equal(b.c.snapshot().owner, true);
+		assert.equal(activeReadAloud(), b.c);
+		assert.equal(a.engine.last.req.chunk.id, chunkId(0, 2, "a"));
+		assert.equal(a.device.lastStop("books/test.epub")?.char, 5, "the preempted session keeps its lastStop");
+	});
+
+	t("detach acts only for the owner", () => {
+		const { a, b } = two();
+		a.c.userToggle();
+		a.engine.start();
+		b.c.detach("view-closed");
+		assert.equal(a.c.snapshot().status, "playing");
+		a.c.detach("view-closed");
+		assert.equal(a.c.snapshot().status, "idle");
+		assert.equal(activeReadAloud(), null);
+		assert.ok(a.device.lastStop("books/test.epub"));
+	});
+
+	t("keys in a second view act on the owner's session", () => {
+		const { a, b } = two();
+		a.host.settingsValue.skipSeconds = 1;
+		a.c.userToggle();
+		a.engine.start();
+		assert.equal(b.c.handleKey(keyEvent("ArrowRight", { shiftKey: true }), false), true);
+		tick(350);
+		assert.equal(a.c.snapshot().index, 1);
+		assert.equal(b.c.handleKey(keyEvent("."), false), true);
+		assert.equal(a.device.data.rate, 1.1);
+	});
+});
+
+/* ── Suspend and resume (reload of the same book) ─────────────────────── */
+
+describe("suspend and resume", () => {
+	t("playing: stops quietly and restarts at the same word", async () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(10, 14);
+		r.c.suspend();
+		assert.equal(r.c.snapshot().status, "idle");
+		assert.equal(r.engine.speaks.length, 1);
+		r.c.resume();
+		await flush();
+		assert.equal(r.engine.speaks.length, 2);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "a"));
+		assert.equal(r.engine.last.req.fromChar, 10);
+		assert.equal(r.c.snapshot().owner, true);
+		assert.deepEqual(r.notes, []);
+	});
+
+	t("paused: comes back paused at the same point", async () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(10, 14);
+		r.c.userToggle();
+		r.c.suspend();
+		r.c.resume();
+		await flush();
+		const s = r.c.snapshot();
+		assert.equal(s.status, "paused");
+		assert.equal(s.pauseReason, "user");
+		assert.deepEqual(s.wordPos, { spine: 0, blockKey: "b0", char: 10 });
+		assert.equal(r.engine.speaks.length, 1);
+		r.c.userToggle();
+		assert.equal(r.engine.last.req.fromChar, 10);
+	});
+});
+
+/* ── Background ───────────────────────────────────────────────────────── */
+
+describe("background", () => {
+	t("hidden on a phone with the system engine: paused external, Notice on return", () => {
+		const r = setup({ mobile: true });
+		r.c.userToggle();
+		r.engine.start();
+		fakeDocument.hidden = true;
+		fakeDocument.dispatch("visibilitychange");
+		assert.equal(r.c.snapshot().status, "paused");
+		assert.equal(r.c.snapshot().pauseReason, "external");
+		fakeDocument.hidden = false;
+		fakeDocument.dispatch("visibilitychange");
+		assert.deepEqual(r.notes, ["Paused while Obsidian was in the background."]);
+	});
+
+	t("hidden on desktop: keeps playing", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		fakeDocument.hidden = true;
+		fakeDocument.dispatch("visibilitychange");
+		assert.equal(r.c.snapshot().status, "playing");
+	});
+});
+
+/* ── Voice source change ──────────────────────────────────────────────── */
+
+t("device source change while playing: old engine stopped, new engine restarts at the word", () => {
+	const r = setup();
+	r.c.userToggle();
+	r.engine.start();
+	r.engine.word(10, 14);
+	const other = new FakeEngine("server");
+	r.engineRef.current = other;
+	const stops = r.engine.stops;
+	r.device.update({ source: "local" });
+	assert.ok(r.engine.stops > stops);
+	assert.equal(other.speaks.length, 1);
+	assert.equal(other.last.req.fromChar, 10);
+	assert.equal(r.c.snapshot().engine, "server");
+});
+
+/* ── Keys ─────────────────────────────────────────────────────────────── */
+
+describe("handleKey", () => {
+	t("p toggles and is consumed", () => {
+		const r = setup();
+		const e = keyEvent("p", { code: "KeyP" });
+		assert.equal(r.c.handleKey(e, false), true);
+		assert.equal(e.prevented, 1);
+		assert.equal(e.stopped, 1);
+		assert.equal(r.c.snapshot().status, "loading");
+	});
+
+	t("Caps Lock: \"P\" without Shift toggles", () => {
+		const r = setup();
+		assert.equal(r.c.handleKey(keyEvent("P", { code: "KeyP" }), false), true);
+		assert.equal(r.c.snapshot().status, "loading");
+	});
+
+	t("Shift+P with no session is consumed and does nothing", () => {
+		const r = setup();
+		assert.equal(r.c.handleKey(keyEvent("P", { code: "KeyP", shiftKey: true }), false), true);
+		assert.equal(r.c.snapshot().status, "idle");
+		assert.equal(r.engine.speaks.length, 0);
+	});
+
+	t("a repeated P is consumed but does not toggle", () => {
+		const r = setup();
+		r.c.handleKey(keyEvent("p"), false);
+		const e = keyEvent("p", { repeat: true });
+		assert.equal(r.c.handleKey(e, false), true);
+		assert.equal(e.prevented, 1);
+		assert.equal(r.c.snapshot().status, "loading");
+	});
+
+	t("typing, modifiers, composition and open overlays are not consumed", () => {
+		const r = setup();
+		assert.equal(r.c.handleKey(keyEvent("p"), true), false);
+		assert.equal(r.c.handleKey(keyEvent("p", { ctrlKey: true }), false), false);
+		assert.equal(r.c.handleKey(keyEvent("p", { metaKey: true }), false), false);
+		assert.equal(r.c.handleKey(keyEvent("p", { altKey: true }), false), false);
+		assert.equal(r.c.handleKey(keyEvent("p", { isComposing: true }), false), false);
+		assert.equal(r.c.handleKey(keyEvent("Process", { code: "KeyP" }), false), false);
+		fakeDocument.overlay = { modal: true };
+		assert.equal(r.c.handleKey(keyEvent("p"), false), false);
+		assert.equal(r.engine.speaks.length, 0);
+	});
+
+	t("Cyrillic layout: \"з\" on KeyP toggles; \"б\" on Comma slows down", () => {
+		const r = setup();
+		assert.equal(r.c.handleKey(keyEvent("з", { code: "KeyP" }), false), true);
+		assert.equal(r.c.snapshot().status, "loading");
+		assert.equal(r.c.handleKey(keyEvent("б", { code: "Comma" }), false), true);
+		assert.equal(r.device.data.rate, 0.9);
+		assert.equal(r.c.handleKey(keyEvent("ю", { code: "Period" }), false), true);
+		assert.equal(r.device.data.rate, 1);
+		assert.equal(r.c.handleKey(keyEvent("ж", { code: "Semicolon" }), false), false);
+	});
+
+	t("a non-ASCII key on another code is not P", () => {
+		const r = setup();
+		assert.equal(r.c.handleKey(keyEvent("з", { code: "KeyZ" }), false), false);
+	});
+
+	t("\",\" and \".\" only while a session exists", () => {
+		const r = setup();
+		assert.equal(r.c.handleKey(keyEvent(","), false), false);
+		assert.equal(r.c.handleKey(keyEvent("."), false), false);
+		assert.equal(r.device.data.rate, 1);
+		r.c.userToggle();
+		assert.equal(r.c.handleKey(keyEvent(","), false), true);
+		assert.equal(r.device.data.rate, 0.9);
+	});
+
+	t("Shift+Arrow skips only without a selection and only with a session", () => {
+		const r = setup();
+		r.host.settingsValue.skipSeconds = 1;
+		assert.equal(r.c.handleKey(keyEvent("ArrowRight", { shiftKey: true }), false), false);
+		r.c.userToggle();
+		r.engine.start();
+		r.host.selection = { startContainer: null, startOffset: 0 } as unknown as Range;
+		assert.equal(r.c.handleKey(keyEvent("ArrowRight", { shiftKey: true }), false), false);
+		tick(350);
+		assert.equal(r.c.snapshot().index, 0);
+		r.host.selection = null;
+		assert.equal(r.c.handleKey(keyEvent("ArrowRight"), false), false, "a bare arrow is the reader's");
+		assert.equal(r.c.handleKey(keyEvent("ArrowRight", { shiftKey: true }), false), true);
+		tick(350);
+		assert.equal(r.c.snapshot().index, 1);
+		assert.equal(r.c.handleKey(keyEvent("Escape"), false), false);
+	});
+
+	t("Shift+Arrow with a selection keeps the volume unchanged", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.host.selection = { startContainer: null, startOffset: 0 } as unknown as Range;
+		assert.equal(r.c.handleKey(keyEvent("ArrowUp", { shiftKey: true }), false), false);
+		assert.equal(r.device.data.volume, 1);
+	});
+});
+
+/* ── Host without a book ──────────────────────────────────────────────── */
+
+t("a view with no book ignores the toggle", () => {
+	const host = new FakeHost(makeSpines([1]));
+	host.bookValue = null;
+	const r = setup({ host });
+	r.c.userToggle();
+	assert.equal(r.engine.speaks.length, 0);
+	assert.equal(r.c.snapshot().status, "idle");
+});
+
+/* ── Review regressions ───────────────────────────────────────────────── */
+
+describe("review regressions", () => {
+	t("a spine item that fails to load: paused with an error Notice, not stuck with a spinner", async () => {
+		const r = setup();
+		r.host.spineRoot = () => Promise.reject(new TypeError("zip entry missing"));
+		r.c.userToggle();
+		r.engine.start();
+		await next(r, 7);
+		r.engine.end();
+		await flush();
+		const s = r.c.snapshot();
+		assert.equal(s.status, "paused");
+		assert.equal(s.pauseReason, "error");
+		assert.equal(s.stalled, false);
+		assert.equal(r.c.busy, false);
+		assert.equal(r.notes[r.notes.length - 1], "Read aloud paused. This part of the book could not be loaded.");
+	});
+
+	t("a spine item that fails to load is skipped when a later one loads", async () => {
+		const r = setup({ spines: makeSpines([4, 1, 1]) });
+		const base = r.host.spineRoot.bind(r.host);
+		r.host.spineRoot = (spine, book) => (spine === 1 ? Promise.reject(new TypeError("zip entry missing")) : base(spine, book));
+		r.c.userToggle();
+		r.engine.start();
+		await next(r, 7);
+		r.engine.end();
+		await flush();
+		assert.equal(r.engine.last.req.chunk.id, chunkId(2, 0, "a"));
+		assert.equal(r.c.snapshot().status, "playing");
+	});
+
+	for (const how of ["detach", "stop"] as const) {
+		t(`resume() still loading, then ${how}: speech never starts`, async () => {
+			const r = setup();
+			r.c.userToggle();
+			r.engine.start();
+			r.c.suspend();
+			let release: (() => void) | null = null;
+			r.host.mounted = [];
+			r.host.spineRoot = (spine) => new Promise((resolve) => { release = () => resolve(r.host.root(spine)); });
+			r.c.resume();
+			if (how === "detach") r.c.detach("view-closed");
+			else r.c.userStop();
+			assert.ok(release);
+			(release as () => void)();
+			await flush();
+			assert.equal(r.engine.speaks.length, 1);
+			assert.equal(r.c.snapshot().status, "idle");
+			assert.equal(activeReadAloud(), null);
+		});
+	}
+
+	t("following comes back when the voice reaches the page the user turned to", async () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.host.page = 1;
+		r.c.onUserNavigate();
+		r.c.onPageChanged(true);
+		tick(450);
+		assert.equal(r.c.snapshot().following, false);
+		await next(r, 2);
+		const s = r.c.snapshot();
+		assert.equal(s.wordPos?.blockKey, "b1");
+		assert.equal(s.following, true);
+		assert.equal(s.away, false);
+		await next(r, 2);
+		assert.deepEqual(r.host.turns, [[2, 7]]);
+	});
+
+	t("pause while waiting for the next spine item: P continues there, not with the old chunk", async () => {
+		const r = setup();
+		let release: (() => void) | null = null;
+		r.host.spineRoot = (spine) => new Promise((resolve) => { release = () => resolve(r.host.root(spine)); });
+		r.c.userToggle();
+		r.engine.start();
+		await next(r, 7);
+		r.engine.end();
+		await flush();
+		assert.equal(r.c.snapshot().stalled, true);
+		const speaks = r.engine.speaks.length;
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().status, "paused");
+		assert.ok(release);
+		(release as () => void)();
+		await flush();
+		assert.equal(r.engine.speaks.length, speaks, "a pause holds");
+		r.c.userToggle();
+		await flush();
+		assert.equal(r.engine.speaks.length, speaks + 1);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(1, 0, "a"));
+	});
+
+	t("a rate restart is dropped when the next chunk already starts at the new rate", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(5, 9);
+		r.ui.act.setRate(1.5);
+		tick(100);
+		r.engine.end();
+		r.engine.start();
+		tick(500);
+		assert.equal(r.engine.speaks.length, 2);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "b"));
+		assert.equal(r.engine.last.req.rate, 1.5);
+		assert.equal(r.engine.last.req.fromChar, 0);
+	});
+
+	t("a rate change while paused in place drops the held sound; an OS resume is ignored", () => {
+		const r = setup();
+		r.engine.resumable = true;
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(5, 9);
+		r.c.userToggle();
+		const stops = r.engine.stops;
+		r.ui.act.setRate(1.5);
+		assert.equal(r.engine.stops, stops + 1);
+		r.engine.externalResume();
+		assert.equal(r.c.snapshot().status, "paused");
+		r.c.userToggle();
+		assert.equal(r.engine.resumes, 0);
+		assert.equal(r.engine.last.req.rate, 1.5);
+	});
+
+	t("the skip target stays highlighted while presses are collected", () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(0, 4);
+		r.c.userSkip(1);
+		const target = r.painter.lastCall;
+		r.engine.word(5, 9);
+		assert.equal(r.painter.lastCall, target);
+		assert.equal(r.c.snapshot().wordPos?.char, 5, "the spoken word is still tracked");
+	});
+
+	t("a page turn that fails is caught and retried later", async () => {
+		const r = setup();
+		let calls = 0;
+		r.host.turnTo = () => {
+			calls++;
+			return Promise.reject(new Error("turn failed"));
+		};
+		r.c.userToggle();
+		r.engine.start();
+		await next(r, 2);
+		await flush();
+		assert.ok(calls > 0);
+		assert.equal(r.c.snapshot().status, "playing");
+	});
+
+	t("chapter sleep saves lastStop at the first chunk of the next chapter", async () => {
+		const r = setup();
+		r.c.userToggle();
+		r.engine.start();
+		r.ui.act.setSleep({ kind: "chapter" });
+		await next(r, 7);
+		r.engine.end();
+		await flush();
+		assert.equal(r.c.snapshot().pauseReason, "sleep");
+		const stop = r.device.lastStop("books/test.epub");
+		assert.equal(stop?.spine, 1);
+		assert.equal(stop?.blockKey, "b0");
+		assert.equal(stop?.char, 0);
+	});
+});

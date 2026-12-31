@@ -1159,7 +1159,7 @@ export class PdfGlossController extends Component {
 		const result = await this.importFromPdf({ page, id });
 		const found = result?.found[0];
 		if (!result || !found) {
-			if (result) new Notice("Third Mind Reader: no text under this highlight to save");
+			if (result) new Notice("Reader Aloud: no text under this highlight to save");
 			return;
 		}
 		const key = found.sel.join(",");
@@ -1180,7 +1180,7 @@ export class PdfGlossController extends Component {
 		const found = scan?.found[0];
 		if (!found) {
 			this.openHeldPopup();
-			if (scan) new Notice("Third Mind Reader: no text under this highlight to save");
+			if (scan) new Notice("Reader Aloud: no text under this highlight to save");
 			return;
 		}
 		const idx = this.saved.findIndex((h) => h.pdfPage === page && !!h.pdfSel && sameHighlight(h.pdfSel, found.sel) && samePrefix(found.text, h.prefix));
@@ -1224,7 +1224,7 @@ export class PdfGlossController extends Component {
 			return await readPdfHighlights(pdf, canvasMeasure, only);
 		} catch (err) {
 			console.error("[ThirdMindReader] PDF highlight import failed", err);
-			new Notice("Third Mind Reader: couldn't read this PDF's highlights");
+			new Notice("Reader Aloud: couldn't read this PDF's highlights");
 			return null;
 		}
 	}
@@ -1257,7 +1257,7 @@ export class PdfGlossController extends Component {
 					callouts.reduce((text, c) => insertCallout(text, c.callout, c.section), existing));
 			} catch (err) {
 				console.error("[ThirdMindReader] PDF highlight import failed", err);
-				new Notice("Third Mind Reader: failed to save imported highlights");
+				new Notice("Reader Aloud: failed to save imported highlights");
 				return null;
 			} finally {
 				this.persisting--;
@@ -1310,7 +1310,7 @@ export class PdfGlossController extends Component {
 			}
 		} catch (err) {
 			console.error("[ThirdMindReader] PDF gloss persist failed", err);
-			new Notice("Third Mind Reader: failed to save annotation");
+			new Notice("Reader Aloud: failed to save annotation");
 		} finally {
 			this.persisting--;
 			this.dismiss();

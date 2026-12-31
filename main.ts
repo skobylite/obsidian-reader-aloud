@@ -27,15 +27,17 @@ import {
 	TFolder,
 	FileSystemAdapter,
 	MarkdownPreviewRenderer,
-	apiVersion,
 	getLinkpath,
 	normalizePath,
 	sanitizeHTMLToDom,
+	debounce, // reader-aloud
+	type Debouncer, // reader-aloud
 } from "obsidian";
 import {
 	parseBook,
 	READER_EXTENSIONS,
 	renderSpineRange,
+	renderSpineInert, // reader-aloud
 	expandSelfClosingTags,
 	revokeImageUrls,
 	releaseImages,
@@ -111,8 +113,18 @@ import { PAGED, PageSettler, sideOnScreen, VERTICAL, type PageFlow, type PageOf 
 import { keptText, trimToPage } from "./page-selection";
 import { SpreadSlide } from "./spread-slide";
 import { WheelTurns } from "./wheel-turns";
+// reader-aloud: read-aloud feature.
+import { ReadAloudController, disposeReadAloud } from "./tts/controller";
+import { normaliseReadAloud } from "./tts/device";
+import { DEFAULT_READ_ALOUD, type ReadAloudHost, type ReadAloudSettings } from "./tts/types";
 
 export const READER_VIEW_TYPE = "third-mind-reader";
+
+/** reader-aloud: an event on the Listen toggle or the player pill, which are not page gestures. */
+function readAloudControl(target: EventTarget | null): boolean {
+	return !!target && (target as Node).instanceOf?.(Element) === true
+		&& !!(target as Element).closest(".tmr-tts-toggle, .tmr-tts-player");
+}
 
 export function underWindowButtons(el: HTMLElement): boolean {
 	const doc = el.ownerDocument;
@@ -247,6 +259,8 @@ interface ThirdMindReaderSettings {
 	/** 3C dark lets Obsidian's Translucent window show through. Off keeps it solid. */
 	translucent3c: boolean;
 	annotationsExpanded: boolean;
+	// reader-aloud: synced read-aloud settings.
+	readAloud: ReadAloudSettings;
 }
 
 /** `family: null` is the reader's own default: Labrada in 3C mode, Obsidian's
@@ -329,6 +343,8 @@ const DEFAULT_SETTINGS: ThirdMindReaderSettings = {
 	capitalsExcluded: [],
 	translucent3c: true,
 	annotationsExpanded: false,
+	// reader-aloud: replaced by normaliseReadAloud() in loadSettings, so the default object is never shared.
+	readAloud: DEFAULT_READ_ALOUD,
 };
 
 /** Bounds of the reader text-size override. Wider than Obsidian's own slider at
@@ -655,7 +671,7 @@ class LibrarySetupModal extends Modal {
 		const { contentEl } = this;
 		this.setTitle("Where do you keep your books?");
 		contentEl.createEl("p", {
-			text: "Third Mind Reader shows the EPUBs and PDFs in one vault folder. Point it at a folder you already use, or keep the default and it will be created for you.",
+			text: "Reader Aloud shows the EPUBs and PDFs in one vault folder. Point it at a folder you already use, or keep the default and it will be created for you.",
 		});
 
 		new Setting(contentEl).setName("Library folder").addText((t) => {
@@ -752,8 +768,8 @@ class HelpModal extends Modal {
 		header.createEl("p", {
 			cls: "tmr-help-intro",
 			text: touch
-				? "Third Mind Reader has been adapted to work on Mobile & Tablet Devices. Scroll/Tap on either side to navigate, tap the centre to reveal the panel buttons."
-				: "Third Mind Reader is keyboard-first. Hover over the page to reveal the panel buttons, everything else is a keystroke away.",
+				? "Reader Aloud has been adapted to work on Mobile & Tablet Devices. Scroll/Tap on either side to navigate, tap the centre to reveal the panel buttons."
+				: "Reader Aloud is keyboard-first. Hover over the page to reveal the panel buttons, everything else is a keystroke away.",
 		});
 
 		for (const group of helpGroups(touch, this.glossSettings)) {
@@ -966,6 +982,17 @@ export class ReaderView extends ItemView {
 	private hiddenReleaseTimer: number | null = null;
 	private released = false;
 	private restoring: Promise<void> | null = null;
+	// reader-aloud: the view's read-aloud controller and the state its host needs.
+	readonly readAloud: ReadAloudController;
+	/** Set only around the controller's own synchronous advance/retreat/savePosition calls. */
+	private readAloudTurning = false;
+	private readAloudTouchDown = false;
+	private readAloudGestureAt = 0;
+	private readAloudPersist: Debouncer<[], void> | null = null;
+	/** reader-aloud: bumped by resetViewState; work started for an older load must not land. */
+	private loadGen = 0;
+	/** reader-aloud: only the latest in-place reload may resume speech. */
+	private readAloudReloadSeq = 0;
 	private queuedExchangesRunning = false;
 	/** Monotonic id for queued layout passes; a pass whose id is stale by the
 	 *  time it reaches the front of the chain is skipped (a newer one follows). */
@@ -1115,6 +1142,171 @@ export class ReaderView extends ItemView {
 		this.addChild(this.annotationPreview);
 		this.pane = new HighlightsPane(this.paneHost());
 		this.addChild(this.pane);
+		// reader-aloud: one controller per view; its host getters tolerate a view with no DOM yet.
+		this.readAloud = this.addChild(new ReadAloudController(this.readAloudHost()));
+	}
+
+	// reader-aloud: what the read-aloud controller may ask of this view. Every getter
+	// tolerates a view with no book or no DOM, and every await re-checks the book.
+	private readAloudHost(): ReadAloudHost {
+		const inContent = (spine: number) => `:scope > .tmr-unit > .tmr-spine-item[data-spine-index="${spine}"]`;
+		let topLevel: { book: EpubBook; bySpine: number[] } | null = null;
+		let showing = false;
+		return {
+			app: this.app,
+			settings: () => this.plugin.settings.readAloud,
+			persistSettings: () => {
+				this.readAloudPersist ??= debounce(() => { void this.plugin.persistSettings(); }, 1000, true);
+				this.readAloudPersist();
+			},
+			openSettings: () => {
+				// Undocumented app.setting API, as in library-view.ts: the only route to a specific tab.
+				const setting = (this.app as unknown as {
+					setting?: { open?: () => void; openTabById?: (id: string) => void };
+				}).setting;
+				setting?.open?.();
+				setting?.openTabById?.(this.plugin.manifest.id);
+			},
+
+			book: () => this.book,
+			bookPath: () => (this.book ? this.currentFile?.path ?? null : null),
+			bookTitle: () => this.book?.title ?? "",
+			bookLanguage: () => this.book?.language ?? null,
+			spineCount: () => this.book?.spine.length ?? 0,
+			isNavSpine: (spine) => !!this.book?.spine[spine]?.properties?.split(/\s+/).includes("nav"),
+			topLevelSection: (spine) => {
+				const book = this.book;
+				if (!book) return 0;
+				if (topLevel?.book !== book) {
+					const index = new Map<string, number>();
+					book.spine.forEach((item, i) => { if (!index.has(item.href)) index.set(item.href, i); });
+					const starts = book.toc
+						.map((item) => index.get(item.href.split("#", 1)[0]))
+						.filter((i): i is number => i !== undefined);
+					const bySpine: number[] = [];
+					let section = 0;
+					for (let i = 0; i < book.spine.length; i++) {
+						while (section < starts.length && starts[section] <= i) section++;
+						bySpine.push(section);
+					}
+					topLevel = { book, bySpine };
+				}
+				return topLevel.bySpine[spine] ?? 0;
+			},
+			chapterLabel: (spine) => this.sections[this.sectionIndexBySpine[spine] ?? -1]?.label ?? "",
+
+			contentNode: () => this.contentNode,
+			mountedSpines: () => Array.from(
+				this.contentNode?.querySelectorAll<HTMLElement>(":scope > .tmr-unit > .tmr-spine-item") ?? [],
+				(el) => Number(el.dataset.spineIndex),
+			),
+			mountedSpineRoot: (spine) => this.contentNode?.querySelector<HTMLElement>(inContent(spine)) ?? null,
+			spineRoot: async (spine, book) => {
+				if (book !== this.book) return null;
+				const live = this.contentNode?.querySelector<HTMLElement>(inContent(spine));
+				if (live) return live;
+				// Never a cached unit node: the reader may evict it under the controller.
+				const gen = this.loadGen;
+				const inert = await renderSpineInert(book, spine);
+				// this.book still holds the old book while a new one parses: the generation tells.
+				return book === this.book && gen === this.loadGen ? inert : null;
+			},
+
+			place: () => {
+				const unit = this.getCurrentUnit();
+				return unit && this.hasSize()
+					? { token: this.renderToken, unitKey: this.unitDomKey(unit), spread: this.currentSpread, pages: unit.spreadCount }
+					: null;
+			},
+			pageOfRange: (range) => {
+				if (!this.hasSize() || !this.contentNode?.contains(range.startContainer)) return -1;
+				const rect = textRects(range)[0];
+				const pageOf = this.readPages();
+				return rect && pageOf ? pageOf(rect) : -1;
+			},
+
+			canAutoTurn: () => this.readAloudCanTurn(),
+			turnTo: async (spread, token) => {
+				if (token !== this.renderToken || !this.readAloudCanTurn()) return false;
+				const step = spread - this.currentSpread;
+				if (step === 0) return true;
+				if (step === 1 || step === -1) {
+					// advance() and retreat() read the flag before their first await.
+					this.readAloudTurning = true;
+					const moving = step > 0 ? this.advance() : this.retreat();
+					this.readAloudTurning = false;
+					await moving;
+				} else {
+					this.goToSpread(spread, true);
+				}
+				return true;
+			},
+			showSpine: async (spine, rectOf, book) => {
+				if (showing) return false;
+				showing = true;
+				const gen = this.loadGen;
+				const same = (): boolean => book === this.book && gen === this.loadGen;
+				try {
+					let mounted = false;
+					await this.runLayoutPass(async () => {
+						if (book !== this.book || !this.readAloudCanTurn()) return;
+						const sectionIdx = this.sectionIndexBySpine[spine];
+						const section = sectionIdx === undefined ? undefined : this.sections[sectionIdx];
+						if (!section) return;
+						const unit = this.getCurrentUnit();
+						const nextUnit = this.unitIndexBySection.get(section.id) === this.currentUnitIndex + 1;
+						if (unit && nextUnit && this.currentSpread === unit.spreadCount - 1) {
+							this.readAloudTurning = true;
+							const moving = this.advance();
+							this.readAloudTurning = false;
+							await moving;
+						} else {
+							if (!this.countsReady) {
+								await this.countAround(sectionIdx);
+								if (book !== this.book || !this.readAloudCanTurn()) return;
+								this.assembleUnits();
+							}
+							await this.mountCurrentUnit(this.unitIndexBySection.get(section.id) ?? 0, () => 0, true);
+							this.pageSettler?.unveil();
+						}
+						mounted = !!this.contentNode?.querySelector(inContent(spine));
+					});
+					if (!mounted || !same()) return false;
+					const token = this.renderToken;
+					// land() also says true when superseded: only a landing on this render counts.
+					const landed = await this.land(rectOf, true);
+					return landed && token === this.renderToken && same() && !!this.contentNode?.querySelector(inContent(spine));
+				} finally {
+					showing = false;
+				}
+			},
+			markReturnPoint: () => {
+				this.readAloudTurning = true;
+				try {
+					this.savePosition();
+				} finally {
+					this.readAloudTurning = false;
+				}
+			},
+
+			selectionRange: () => {
+				const sel = window.getSelection();
+				const range = sel && !sel.isCollapsed && sel.rangeCount ? sel.getRangeAt(0) : null;
+				return range && this.contentNode?.contains(range.commonAncestorContainer) ? range.cloneRange() : null;
+			},
+			clearSelection: () => this.dismissGloss(),
+			isShown: () => this.containerEl.isShown(),
+		};
+	}
+
+	/** reader-aloud: automatic page turns only while the user is not using the page and it has a size. */
+	private readAloudCanTurn(): boolean {
+		return !!this.book && !this.released && !this.restoring && this.hasSize()
+			&& this.containerEl.isShown() && this.containerEl.win === window
+			&& !this.holdsSelection() && !this.isExtending
+			&& !(isTextInputFocused() && this.contentEl.contains(document.activeElement)) && !this.softKeyboardUp()
+			&& !this.tocOpen && !this.searchOpen && !(Platform.isMobile && this.pane.isOpen)
+			&& !this.readAloudTouchDown && performance.now() - this.readAloudGestureAt > 1000;
 	}
 
 	/** The book-shaped seam the Highlights pane reads the reader through: the
@@ -1167,7 +1359,7 @@ export class ReaderView extends ItemView {
 	}
 
 	getDisplayText(): string {
-		return this.currentFile?.basename ?? "Third Mind Reader";
+		return this.currentFile?.basename ?? "Reader Aloud";
 	}
 
 	getIcon(): string {
@@ -1203,6 +1395,19 @@ export class ReaderView extends ItemView {
 		};
 		for (const type of ["pointerdown", "pointermove", "pointerup", "touchmove", "wheel", "scroll", "keydown"] as const) {
 			this.registerDomEvent(this.contentEl, type, touched, { capture: true, passive: true });
+		}
+		// reader-aloud: a resting finger or a fresh gesture blocks automatic page turns.
+		this.registerDomEvent(this.contentEl, "touchstart", (e) => {
+			if (!readAloudControl(e.target)) this.readAloudTouchDown = true;
+		}, { capture: true, passive: true });
+		for (const type of ["touchend", "touchcancel"] as const) {
+			this.registerDomEvent(document, type, () => { this.readAloudTouchDown = false; }, { passive: true });
+		}
+		for (const type of ["pointerdown", "wheel"] as const) {
+			this.registerDomEvent(this.contentEl, type, (e) => {
+				// The Listen toggle and the pill are controls, not a gesture on the page.
+				if (!readAloudControl(e.target)) this.readAloudGestureAt = performance.now();
+			}, { capture: true, passive: true });
 		}
 
 		this.renderShell();
@@ -1317,6 +1522,8 @@ export class ReaderView extends ItemView {
 					return;
 				}
 			}
+			// reader-aloud: P, Shift+P, `,` `.` and Shift+arrows; handleKey does its own modifier checks.
+			if (this.readAloud.handleKey(e, typing)) return;
 			if (!typing && e.key === "ArrowRight") void this.advance();
 			if (!typing && e.key === "ArrowLeft") void this.retreat();
 			if (!typing && this.stacked) this.turnByKey(e);
@@ -1368,6 +1575,8 @@ export class ReaderView extends ItemView {
 			if (!this.isGlossActive()) return;
 			const target = e.target as Node;
 			if (this.glossSurface.containsNode(target)) return;
+			// reader-aloud: the Listen toggle and the pill keep the selection they start from.
+			if (target.instanceOf(Element) && target.closest(".tmr-tts-toggle, .tmr-tts-player")) return;
 			// The wikilink popover lives on document.body, outside the panel —
 			// a click there is a suggestion pick, not an outside click.
 			if (
@@ -1394,6 +1603,10 @@ export class ReaderView extends ItemView {
 	}
 
 	async onClose(): Promise<void> {
+		this.readAloud.detach("view-closed"); // reader-aloud
+		// reader-aloud: write a pending read-aloud setting now, not after the view or plugin is gone.
+		this.readAloudPersist?.run();
+		this.readAloudPersist = null;
 		if (this.escScopePushed && this.escScope) this.app.keymap.popScope(this.escScope);
 		this.escScopePushed = false;
 		this.escScope = null;
@@ -1461,6 +1674,7 @@ export class ReaderView extends ItemView {
 			if (this.hiddenReleaseTimer !== null) window.clearTimeout(this.hiddenReleaseTimer);
 			this.hiddenReleaseTimer = null;
 			if (this.released) void this.restoreReleased();
+			else this.readAloud.onShown(); // reader-aloud
 			return;
 		}
 		if (!this.book || this.released || this.hiddenReleaseTimer !== null) return;
@@ -1474,7 +1688,8 @@ export class ReaderView extends ItemView {
 		return !!this.book && !!this.currentFile && this.units.length > 0 && !this.released
 			&& !this.containerEl.isShown() && !this.isGlossActive() && !this.pane.isOpen
 			&& this.pane.activeConversationIdx === -1 && !this.queuedExchangesRunning
-			&& !this.savedHighlights.some((h) => h.livePhase);
+			&& !this.savedHighlights.some((h) => h.livePhase)
+			&& !this.readAloud.busy; // reader-aloud: never while speaking or loading
 	}
 
 	private releaseHidden(): void {
@@ -1483,6 +1698,7 @@ export class ReaderView extends ItemView {
 			return;
 		}
 		const book = this.book;
+		this.readAloud.detach("released"); // reader-aloud: a paused session ends; lastStop stays
 		this.resetViewState();
 		if (book) revokeImageUrls(book);
 		this.book = null;
@@ -1693,7 +1909,17 @@ export class ReaderView extends ItemView {
 
 	private reloadInPlace(file: TFile): void {
 		this.flushPositionSave();
-		void this.loadFile(file, this.savedStart(file.path));
+		// reader-aloud: keep the spoken position across the reload and continue after it.
+		this.readAloud.suspend();
+		const seq = ++this.readAloudReloadSeq;
+		const before = this.book;
+		const done = (): void => {
+			if (seq !== this.readAloudReloadSeq) return;
+			// A failed parse leaves the old book in place: resume only on a freshly mounted book.
+			if (this.book && this.book !== before && this.units.length > 0) this.readAloud.resume();
+			else this.readAloud.detach("view-closed");
+		};
+		void this.loadFile(file, this.savedStart(file.path)).then(done, done);
 	}
 
 	private savedStart(path: string): StartPosition {
@@ -2160,6 +2386,7 @@ export class ReaderView extends ItemView {
 		// relative to the screen (above the bar, then below the navbar).
 		this.mobilePagesEl = root.createSpan({ cls: "tmr-mobile-pages" });
 
+		this.readAloud.mountUi(root, this.shell); // reader-aloud: rebuilt with every shell
 		this.applyThemeClasses();
 	}
 
@@ -2634,6 +2861,8 @@ export class ReaderView extends ItemView {
 	}
 
 	private resetViewState(): void {
+		this.readAloud.detach("book-closed"); // reader-aloud
+		this.loadGen++; // reader-aloud: renders started before this point must not land
 		this.flushPositionSave();
 		this.sections = [];
 		this.units = [];
@@ -3062,6 +3291,7 @@ export class ReaderView extends ItemView {
 	private arriveAtPage(page: number): void {
 		const unit = this.getCurrentUnit();
 		if (!unit || page === this.currentSpread || page >= unit.spreadCount) return;
+		this.readAloud.onUserNavigate(); // reader-aloud
 		this.recordSpread(page, true);
 		this.registerReadingTurn();
 	}
@@ -3419,7 +3649,13 @@ export class ReaderView extends ItemView {
 
 		const node = createDiv();
 		node.className = "tmr-unit";
-		await renderSpineRange(this.book, unit.startSpine, unit.endSpine, node);
+		// reader-aloud: a load started during the render must not get this render in its cache.
+		// this.book keeps the old book until the new one is parsed, so compare the generation too.
+		const book = this.book;
+		const gen = this.loadGen;
+		const units = this.units;
+		await renderSpineRange(book, unit.startSpine, unit.endSpine, node);
+		if (book !== this.book || gen !== this.loadGen || units !== this.units) return null;
 		this.annotateItalicBlocks(node);
 		this.offsetMap.prepareUnit(node);
 		if (this.capitalLayout !== "ornate") stripCapitals(node);
@@ -3496,6 +3732,7 @@ export class ReaderView extends ItemView {
 		this.updateTocActive();
 		this.scheduleAdjacentMount(token);
 		this.slide?.prepare();
+		this.readAloud.onUnitMounted(); // reader-aloud
 	}
 
 	/** Neighbours are prepared after the page-turn slide has finished, so building
@@ -3599,10 +3836,12 @@ export class ReaderView extends ItemView {
 	}
 
 	async advance(): Promise<void> {
+		if (!this.readAloudTurning) this.readAloud.onUserNavigate(); // reader-aloud
 		await this.turn(1, () => this.nextSpread());
 	}
 
 	async retreat(): Promise<void> {
+		if (!this.readAloudTurning) this.readAloud.onUserNavigate(); // reader-aloud
 		await this.turn(-1, () => this.previousSpread());
 	}
 
@@ -3712,6 +3951,7 @@ export class ReaderView extends ItemView {
 			this.restoredAnchor = null;
 			this.schedulePositionSave();
 		}
+		this.readAloud.onPageChanged(record); // reader-aloud: never navigates synchronously
 	}
 
 	/** Muted neighbouring pages: the unit's text before the current spread's first
@@ -4995,7 +5235,7 @@ export class ReaderView extends ItemView {
 			await this.persistGloss(mode, userText, quote, highlight);
 		} catch (err) {
 			console.error("persistGloss failed", err);
-			new Notice("Third Mind Reader: failed to save annotation");
+			new Notice("Reader Aloud: failed to save annotation");
 			return;
 		}
 		// All AI modes open the Conversations tab immediately on submit so
@@ -5217,7 +5457,7 @@ export class ReaderView extends ItemView {
 
 		const paraId = this.firstParaIdOnSpread();
 		if (!paraId) {
-			new Notice("Third Mind Reader: nothing on this page to bookmark");
+			new Notice("Reader Aloud: nothing on this page to bookmark");
 			return;
 		}
 		const createdAt = Date.now();
@@ -5893,6 +6133,7 @@ export class ReaderView extends ItemView {
 
 	private async seekToProgressPosition(e: MouseEvent): Promise<void> {
 		if (!this.progressBarEl || !this.book) return;
+		this.readAloud.onUserNavigate(); // reader-aloud
 		const seg = (e.target as Element).closest<HTMLElement>(".tmr-progress-segment");
 		const barRect = this.progressBarEl.getBoundingClientRect();
 		let targetSectionIdx = 0;
@@ -5915,6 +6156,7 @@ export class ReaderView extends ItemView {
 	}
 
 	private savePosition(): void {
+		if (!this.readAloudTurning) this.readAloud.onUserNavigate(); // reader-aloud: every jump comes through here
 		this.previousPosition = { unitIndex: this.currentUnitIndex, spread: this.currentSpread };
 		// A fresh jump supersedes any prior anchor: re-arm the pill at the new
 		// return point and restart the commit count.
@@ -6000,6 +6242,7 @@ export class ReaderView extends ItemView {
 
 	private async goBack(): Promise<void> {
 		if (!this.previousPosition) return;
+		this.readAloud.onUserNavigate(); // reader-aloud
 		const pos = this.previousPosition;
 		this.previousPosition = null;
 		this.turnsSinceAnchor = 0;
@@ -6063,7 +6306,8 @@ export class ReaderView extends ItemView {
 			&& !this.pane.isOpen && !this.tocOpen && !this.searchOpen
 			&& (!selection || selection.isCollapsed)
 			&& !isTextInputFocused()
-			&& !document.querySelector(".modal-container");
+			&& !document.querySelector(".modal-container")
+			&& !this.readAloud.active; // reader-aloud: listening is not silent reading
 	}
 
 	refreshChapterPlace(): void {
@@ -6509,10 +6753,11 @@ export class ReaderView extends ItemView {
 			this.popoutGuardEl = null;
 			return;
 		}
+		this.readAloud.detach("popout"); // reader-aloud
 		if (this.popoutGuardEl) return;
 		const guard = this.containerEl.createDiv({ cls: "tmr-popout-guard" });
 		this.popoutGuardEl = guard;
-		guard.createDiv({ cls: "tmr-popout-guard-title", text: "Third Mind Reader only works in the main window" });
+		guard.createDiv({ cls: "tmr-popout-guard-title", text: "Reader Aloud only works in the main window" });
 		guard.createDiv({
 			cls: "tmr-popout-guard-text",
 			text: "Pop-out windows aren't supported yet. Move this book back to keep reading.",
@@ -6949,6 +7194,7 @@ export default class ThirdMindReader extends Plugin {
 	}
 
 	onunload(): void {
+		disposeReadAloud(); // reader-aloud: module-level speech, highlights and device store
 		disposeCapitals();
 		invalidateMetaCache();
 		document.body.removeClass("tmr-3c-opaque");
@@ -6975,6 +7221,31 @@ export default class ThirdMindReader extends Plugin {
 	 *  nothing from another pane; users can rebind any of these in Settings →
 	 *  Hotkeys. */
 	private addReaderCommands(): void {
+		// reader-aloud: read-aloud commands on the active reader view, no default hotkeys.
+		const readAloudCommands: [string, string, (v: ReaderView) => void][] = [
+			["tts-toggle", "Play or pause reading aloud", (v) => v.readAloud.userToggle()],
+			["tts-stop", "Stop reading aloud", (v) => v.readAloud.userStop()],
+			["tts-skip-back", "Skip back while reading aloud", (v) => v.readAloud.userSkip(-1)],
+			["tts-skip-forward", "Skip forward while reading aloud", (v) => v.readAloud.userSkip(1)],
+			["tts-faster", "Speed up reading aloud", (v) => v.readAloud.userNudgeRate(1)],
+			["tts-slower", "Slow down reading aloud", (v) => v.readAloud.userNudgeRate(-1)],
+			["tts-voice", "Choose a read-aloud voice", (v) => v.readAloud.openVoicePicker()],
+			["tts-return", "Return to the spoken text", (v) => v.readAloud.userReturn()],
+			["tts-read-here", "Read aloud from this page", (v) => v.readAloud.userReadFromHere()],
+			["tts-auto-turn", "Turn pages automatically while reading aloud", (v) => v.readAloud.userToggleAutoTurn()],
+		];
+		for (const [id, name, run] of readAloudCommands) {
+			this.addCommand({
+				id,
+				name,
+				checkCallback: (checking) => {
+					const v = this.activeReaderView();
+					if (!v) return false;
+					if (!checking) run(v);
+					return true;
+				},
+			});
+		}
 		this.addCommand({
 			id: "open-library",
 			name: "Open Library",
@@ -7210,6 +7481,8 @@ export default class ThirdMindReader extends Plugin {
 		configureLibraryPaths(this.settings.libraryRoot, this.settings.annotationsFolder, this.settings.annotationsNoteName);
 		this.settings.systemPrompts = { ...this.settings.systemPrompts };
 		this.settings.glossbar = { ...this.settings.glossbar };
+		// reader-aloud: validated copy, never the shared default.
+		this.settings.readAloud = normaliseReadAloud(data?.readAloud);
 		let needsPersist = this.migrateApiKeysToSecretStorage();
 		// Migration: prompts used to be saved in full whether edited or not, which
 		// froze untouched ones at the default of the day. Unedited copies go.
@@ -7395,35 +7668,10 @@ export default class ThirdMindReader extends Plugin {
  *  button (calls `probeProvider()`) and a delete affordance. The default-
  *  model picker selects which provider new conversations use; every mode
  *  falls through to `primaryProviderId`. */
-// ─── Feedback form ───────────────────────────────────────────────────────────
-// Anonymous Google Form opened in the browser, with plugin/Obsidian/OS versions prefilled.
+// ─── Feedback and support ────────────────────────────────────────────────────
+// reader-aloud: feedback goes to the fork; the tip jar supports the original author.
+const FEEDBACK_URL = "https://github.com/skobylite/obsidian-reader-aloud";
 const KOFI_URL = "https://ko-fi.com/M7I223W2ID";
-const FEEDBACK_FORM_BASE =
-	"https://docs.google.com/forms/d/e/1FAIpQLSeHKYS9X0lG4ty2ZiRTry5FDBl2GOCbeeBxBBsGbRKdHVBlRg/viewform";
-const FEEDBACK_ENTRY = {
-	pluginVersion: "entry.1098526630",
-	obsidianVersion: "entry.855869142",
-	os: "entry.1381515979",
-};
-
-function feedbackOsLabel(): string {
-	if (Platform.isMacOS) return "macOS";
-	if (Platform.isWin) return "Windows";
-	if (Platform.isLinux) return "Linux";
-	if (Platform.isIosApp) return "iOS";
-	if (Platform.isAndroidApp) return "Android";
-	return "Unknown";
-}
-
-/** Build the prefilled Google Form URL. OS comes from Obsidian's `Platform` (not
- *  `navigator`, which the ESLint plugin flags). Opened in the system browser. */
-function buildFeedbackUrl(pluginVersion: string): string {
-	const params = new URLSearchParams({ usp: "pp_url" });
-	params.set(FEEDBACK_ENTRY.pluginVersion, pluginVersion);
-	params.set(FEEDBACK_ENTRY.obsidianVersion, apiVersion);
-	params.set(FEEDBACK_ENTRY.os, feedbackOsLabel());
-	return `${FEEDBACK_FORM_BASE}?${params.toString()}`;
-}
 
 /** Thoreau, Walden (1854). Book prose, not UI copy, so kept out of the
  *  sentence-case lint, which would lowercase every "I". */
@@ -7903,7 +8151,7 @@ export class TmrSettingTab extends PluginSettingTab {
 				items: [
 					{
 						name: "Help and feedback",
-						aliases: ["How to use", "Feedback", "Tip jar"],
+						aliases: ["How to use", "Feedback", "Tip jar", "Support the original author"],
 						render: (setting) => this.renderFooterButtons(setting),
 					},
 				],
@@ -8008,9 +8256,9 @@ export class TmrSettingTab extends PluginSettingTab {
 
 		tile("How to use", "circle-help", () => new HelpModal(this.app, this.plugin.settings).open());
 		tile("Feedback", "message-square", () => {
-			window.open(buildFeedbackUrl(this.plugin.manifest.version), "_blank");
+			window.open(FEEDBACK_URL, "_blank");
 		});
-		tile("Tip jar", "coffee", () => { window.open(KOFI_URL, "_blank"); });
+		tile("Support the original author", "coffee", () => { window.open(KOFI_URL, "_blank"); });
 	}
 
 	private aiPage(): SettingDefinitionPage {
@@ -8114,7 +8362,7 @@ export class TmrSettingTab extends PluginSettingTab {
 		const provider = settings.aiProviders[idx];
 		if (!provider) return false;
 		const label = provider.id || `this ${provider.kind} provider`;
-		if (!await confirmAction(this.app, "Remove provider?", `Remove ${label} from Third Mind Reader?`, "Remove")) return false;
+		if (!await confirmAction(this.app, "Remove provider?", `Remove ${label} from Reader Aloud?`, "Remove")) return false;
 		const [removed] = settings.aiProviders.splice(idx, 1);
 		if (removed && settings.aiDefaults.primaryProviderId === removed.id) {
 			// Hand the slot to whoever resolution would have fallen back to anyway,

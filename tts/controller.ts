@@ -1,0 +1,1548 @@
+// reader-aloud: the read-aloud session state machine.
+// One controller for each reader view; one session for the whole window (`activeSession`).
+// Everything reaches the DOM, the engines, the device store, Notices and the painter
+// only through `host` and `deps`, so unit tests can drive it with fakes.
+
+import { Component, Notice } from "obsidian";
+import type { EpubBook } from "../epub";
+import { resolveEngine as defaultResolveEngine, disposeEngines } from "./engines";
+import { blocksFor, firstRect, positionOf, rangeOf } from "./extract";
+import { HighlightPainter, disposeHighlightPainter, highlightPainter } from "./highlight";
+import { deviceStore, disposeDeviceStore, platformInfo } from "./device";
+import { PlayerUi } from "./player-ui";
+import { buildChunks, chunkToPos, fingerprint, posToChunk, sentenceSpan, sentenceStarts, skipTarget } from "./text";
+import {
+	CHARS_PER_SECOND, RATE_MAX, RATE_MIN,
+	type BlockDom, type BlockInfo, type DetachReason, type DeviceStore, type EngineEnv, type EngineKind,
+	type PlatformInfo, type PlayerActions, type PlayerState, type PlayerStatus, type ReadAloudHost,
+	type ReadAloudSettings, type ReadAloudViewHooks, type SleepChoice, type SpeakCallbacks, type SpeechChunk,
+	type TextPos, type TtsEngine, type TtsError,
+} from "./types";
+
+/* ── Testing seam ─────────────────────────────────────────────────────────── */
+
+export interface ControllerDeps {
+	resolveEngine(env: EngineEnv): TtsEngine | null;
+	device: DeviceStore;
+	platform: PlatformInfo;
+	/** `supported` is an instance flag here; HighlightPainter has it as a static check. */
+	painter: Pick<HighlightPainter, "setMode" | "setColours" | "paint" | "clear"> & { readonly supported: boolean };
+	notify(text: string): void;
+	blocks(root: HTMLElement, spine: number, bookLang: string | null): BlockDom[];
+	rangeOf(block: BlockDom, start: number, end: number): Range | null;
+	positionOf(blocks: readonly BlockDom[], node: Node, offset: number): { blockKey: string; char: number } | null;
+	/** For the landing rect handed to host.showSpine. */
+	firstRect(range: Range): DOMRect | null;
+	ui(actions: PlayerActions): { mount(root: HTMLElement, shell: Component): void; update(state: PlayerState): void };
+	/** Clock for the age of a selection captured at pointerdown. */
+	now(): number;
+}
+
+export type PauseReason = "user" | "external" | "error" | "sleep";
+
+export interface ControllerSnapshot {
+	status: PlayerStatus;
+	pauseReason: PauseReason | null;
+	engine: EngineKind | null;
+	planSpine: number | null;
+	planLength: number;
+	index: number;
+	wordPos: TextPos | null;
+	following: boolean;
+	away: boolean;
+	stalled: boolean;
+	rate: number;
+	volume: number;
+	/** This view owns the window's session. */
+	owner: boolean;
+}
+
+/* ── Session data ─────────────────────────────────────────────────────────── */
+
+/** All chunks of one spine item, built for one engine policy. */
+interface Plan {
+	spine: number;
+	key: string;
+	chunks: SpeechChunk[];
+	blocks: readonly BlockInfo[];
+}
+
+/** A spine item could not be loaded (for example a file missing from the book). */
+const LOAD_FAILED = "failed";
+type Loaded = Plan | null | typeof LOAD_FAILED;
+
+/** The next spine item, extracted ahead. `plan` is undefined while the job runs, null when there is none. */
+interface Ahead {
+	from: number;
+	key: string;
+	job: Promise<Loaded>;
+	plan: Loaded | undefined;
+}
+
+/** Where speech goes once a load finishes: the next spine item after `after`, or `at`. */
+type Pending = { after: number } | { at: TextPos };
+
+interface Point {
+	index: number;
+	char: number;
+	resumable: boolean;
+}
+
+interface Session {
+	book: EpubBook;
+	path: string | null;
+	engine: TtsEngine;
+	status: "loading" | "playing" | "paused";
+	pauseReason: PauseReason | null;
+	plan: Plan;
+	index: number;
+	/** `fromChar` of the current speak() call. */
+	fromChar: number;
+	/** Chunk offset of the word being spoken (or of the pause point). */
+	char: number;
+	word: { start: number; end: number } | null;
+	wordPos: TextPos;
+	token: number;
+	point: Point | null;
+	following: boolean;
+	resyncDue: boolean;
+	stalled: boolean;
+	away: boolean;
+	ahead: Ahead | null;
+	/** Paused because a phone or tablet put Obsidian in the background. */
+	backgrounded: boolean;
+	/** A move waiting for a spine item to load; a pause keeps it so P resumes there. */
+	pending: Pending | null;
+}
+
+interface SkipWindow {
+	plan: Plan;
+	base: { index: number; char: number };
+	presses: number;
+	target: { index: number; char: number; clamped: "start" | "end" | null };
+}
+
+interface MoveOpts {
+	/** Play after the move. Default: keep playing or paused as now. */
+	play?: boolean;
+	/** Natural continuation: keep "playing" with a spinner instead of "loading". */
+	seamless?: boolean;
+}
+
+/* ── Constants and texts ──────────────────────────────────────────────────── */
+
+const SELECTION_MAX_AGE_MS = 1500;
+const SKIP_WINDOW_MS = 350;
+const RESTART_DEBOUNCE_MS = 250;
+const RELOCK_DELAY_MS = 400;
+const FLASH_MS = 1200;
+const TICK_MS = 1000;
+const SAVE_EVERY_TICKS = 15;
+const AHEAD_WHEN_LEFT = 5;
+const PREFETCH_COUNT = 2;
+const OFF: SleepChoice = { kind: "off" };
+
+const TEXT = {
+	setup: "This voice source is not set up yet. Choose System voices in the read-aloud settings.",
+	nothing: "Nothing to read on this page.",
+	finished: "Finished reading the book.",
+	sleepTime: "Sleep timer: reading paused.",
+	sleepChapter: "Paused at the end of the chapter.",
+	sleepSetChapter: "Reading will pause at the end of the chapter.",
+	background: "Paused while Obsidian was in the background.",
+	highlight: "Word highlighting needs iOS 17.2 or later. Reading carries on without it.",
+	voicePicker: "Voice choice arrives with the settings page.",
+	loadFailed: "Read aloud paused. This part of the book could not be loaded.",
+};
+
+function sleepSetText(minutes: number): string {
+	return `Reading will pause in ${minutes} minutes.`;
+}
+
+function withMessage(base: string, message: string): string {
+	return message ? `${base} ${message}` : base;
+}
+
+/** Fixed text for each error kind (ux-ui "Notices"); `message` is already safe to show. */
+function errorText(err: TtsError, mobile: boolean): string {
+	const retry = mobile ? "Tap play to try again." : "Press P to try again.";
+	const m = err.message.trim();
+	switch (err.kind) {
+		case "auth": return "Read aloud paused. The server refused the API key. Check it in Read aloud settings.";
+		case "credit": return "Read aloud paused. Your OpenRouter account is out of credit.";
+		case "rate": return `Read aloud paused. The voice server is busy. ${retry}`;
+		case "timeout": return `Read aloud paused. The voice server took too long to answer. ${retry}`;
+		case "network": return withMessage("Read aloud paused. Can't reach the voice server.", m);
+		case "server": return withMessage("Read aloud paused. The voice server returned an error:", m || "unknown error.");
+		case "blocked": return "Read aloud paused. The voice server refused to read this text.";
+		case "request": case "capability": case "routing":
+			return withMessage("Read aloud paused. The voice server could not handle this request.", m);
+		case "not-allowed": return `Read aloud paused. ${retry}`;
+		case "no-voice": return withMessage("Read aloud paused. No voice is available for this text.", m);
+		case "setup": return m || TEXT.setup;
+		case "engine": return `Read aloud paused. ${m || "The system voice stopped responding."}`;
+	}
+}
+
+function clamp(v: number, min: number, max: number): number {
+	return Math.min(max, Math.max(min, v));
+}
+
+function documentHidden(): boolean {
+	return typeof document !== "undefined" && document.hidden;
+}
+
+function overlayOpen(): boolean {
+	return typeof document !== "undefined"
+		&& !!document.body?.querySelector(":scope > .modal-container, :scope > .menu");
+}
+
+/** One character outside ASCII: a non-Latin layout, where `e.code` names the key instead. */
+function foreignKey(key: string): boolean {
+	return key.length === 1 && key.charCodeAt(0) > 127;
+}
+
+function consume(e: KeyboardEvent): true {
+	e.preventDefault();
+	e.stopPropagation();
+	return true;
+}
+
+let activeSession: ReadAloudController | null = null;
+let speakSeq = 0;
+
+function setActiveSession(owner: ReadAloudController | null): void {
+	activeSession = owner;
+}
+
+/* ── Controller ───────────────────────────────────────────────────────────── */
+
+export class ReadAloudController extends Component implements ReadAloudViewHooks {
+	private readonly deps: ControllerDeps;
+	private readonly env: EngineEnv;
+	private readonly ui: ReturnType<ControllerDeps["ui"]>;
+	private readonly callbacks: SpeakCallbacks;
+
+	private session: Session | null = null;
+	private runId = 0;
+	private root: HTMLElement | null = null;
+	private sleep: SleepChoice = OFF;
+	private sleepLeftMs = 0;
+	private flash: string | null = null;
+	private captured: { range: Range | null; at: number } | null = null;
+	private skip: SkipWindow | null = null;
+	private suspended: { pos: TextPos; playing: boolean; reason: PauseReason | null } | null = null;
+	private showing = false;
+	private deviceKey: string;
+
+	private tickTimer: number | null = null;
+	private ticks = 0;
+	private skipTimer: number | null = null;
+	private restartTimer: number | null = null;
+	private relockTimer: number | null = null;
+	private followTimer: number | null = null;
+	private flashTimer: number | null = null;
+
+	constructor(private readonly host: ReadAloudHost, deps: Partial<ControllerDeps> = {}) {
+		super();
+		this.deps = {
+			resolveEngine: deps.resolveEngine ?? defaultResolveEngine,
+			device: deps.device ?? deviceStore(host.app),
+			platform: deps.platform ?? platformInfo(),
+			painter: deps.painter ?? defaultPainter(),
+			notify: deps.notify ?? ((text) => { new Notice(text); }),
+			blocks: deps.blocks ?? blocksFor,
+			rangeOf: deps.rangeOf ?? rangeOf,
+			positionOf: deps.positionOf ?? positionOf,
+			firstRect: deps.firstRect ?? firstRect,
+			ui: deps.ui ?? ((actions) => new PlayerUi(actions)),
+			now: deps.now ?? (() => performance.now()),
+		};
+		this.env = {
+			app: host.app,
+			settings: () => host.settings(),
+			device: this.deps.device,
+			platform: this.deps.platform,
+		};
+		this.deviceKey = this.deviceSignature();
+		this.callbacks = this.makeCallbacks();
+		this.ui = this.deps.ui({
+			captureSelection: () => this.captureSelection(),
+			toggle: () => this.userToggle(),
+			stop: () => this.userStop(),
+			skip: (dir) => this.userSkip(dir),
+			returnToVoice: () => this.userReturn(),
+			readHere: () => this.userReadFromHere(),
+			setRate: (rate) => (activeSession ?? this).applyRate(rate),
+			setSleep: (choice) => (activeSession ?? this).setSleep(choice),
+			toggleAutoTurn: () => this.userToggleAutoTurn(),
+			openVoicePicker: () => this.openVoicePicker(),
+			openSettings: () => this.host.openSettings(),
+		});
+	}
+
+	onload(): void {
+		this.register(this.deps.device.onChange(() => this.onDeviceChange()));
+		this.registerEvent(this.host.app.workspace.on("css-change", () => {
+			if (this.session && this.root) this.deps.painter.setColours(this.root);
+		}));
+		if (typeof document !== "undefined") {
+			this.registerDomEvent(document, "visibilitychange", () => this.onVisibilityChange());
+		}
+	}
+
+	onunload(): void {
+		this.detach("view-closed");
+		this.clearTimers();
+	}
+
+	/* ── View hooks: state ───────────────────────────────────────────────── */
+
+	get active(): boolean {
+		return this.session !== null;
+	}
+
+	get busy(): boolean {
+		return !!this.session && this.session.status !== "paused";
+	}
+
+	snapshot(): ControllerSnapshot {
+		const s = this.session;
+		const d = this.deps.device.get();
+		return {
+			status: s ? s.status : "idle",
+			pauseReason: s ? s.pauseReason : null,
+			engine: s ? s.engine.kind : null,
+			planSpine: s ? s.plan.spine : null,
+			planLength: s ? s.plan.chunks.length : 0,
+			index: s ? s.index : 0,
+			wordPos: s ? { ...s.wordPos } : null,
+			following: !!s && s.following,
+			away: !!s && s.away,
+			stalled: !!s && s.stalled,
+			rate: d.rate,
+			volume: d.volume,
+			owner: activeSession === this,
+		};
+	}
+
+	/* ── View hooks: keys and UI ─────────────────────────────────────────── */
+
+	handleKey(e: KeyboardEvent, typing: boolean): boolean {
+		if (typing || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.key === "Process" || overlayOpen()) return false;
+		const foreign = foreignKey(e.key);
+		if (e.key.toLowerCase() === "p" || (foreign && e.code === "KeyP")) {
+			if (!e.repeat) {
+				if (e.shiftKey) this.userStop();
+				else this.userToggle();
+			}
+			return consume(e);
+		}
+		if (!activeSession) return false;
+		if (e.key === "," || (foreign && e.code === "Comma")) {
+			this.userNudgeRate(-1);
+			return consume(e);
+		}
+		if (e.key === "." || (foreign && e.code === "Period")) {
+			this.userNudgeRate(1);
+			return consume(e);
+		}
+		if (!e.shiftKey || e.key.indexOf("Arrow") !== 0) return false;
+		// Shift+Arrow extends a selection: leave that to the reader.
+		if (this.host.selectionRange()) return false;
+		switch (e.key) {
+			case "ArrowLeft": this.userSkip(-1); return consume(e);
+			case "ArrowRight": this.userSkip(1); return consume(e);
+			case "ArrowUp": return activeSession.nudgeVolume(1) ? consume(e) : false;
+			case "ArrowDown": return activeSession.nudgeVolume(-1) ? consume(e) : false;
+			default: return false;
+		}
+	}
+
+	mountUi(root: HTMLElement, shell: Component): void {
+		this.root = root;
+		this.ui.mount(root, shell);
+		root.classList.add("tmr-tts-ready");
+		if (this.session) this.deps.painter.setColours(root);
+		this.render();
+	}
+
+	/* ── View hooks: reader events ───────────────────────────────────────── */
+
+	onUnitMounted(): void {
+		const s = this.session;
+		if (!s) return;
+		s.resyncDue = true;
+		this.scheduleFollow();
+	}
+
+	onPageChanged(_record: boolean): void {
+		const s = this.session;
+		if (!s) return;
+		if (!s.following) this.relock(s);
+		this.updateAway(s);
+		if (s.following) {
+			s.resyncDue = true;
+			this.scheduleFollow();
+		}
+	}
+
+	onUserNavigate(): void {
+		const s = this.session;
+		if (!s) return;
+		s.following = false;
+		this.clearTimer("relockTimer");
+		this.relockTimer = window.setTimeout(() => {
+			this.relockTimer = null;
+			if (!this.alive(s)) return;
+			this.relock(s);
+			this.updateAway(s);
+		}, RELOCK_DELAY_MS);
+	}
+
+	onShown(): void {
+		const s = this.session;
+		if (!s) return;
+		s.resyncDue = true;
+		this.scheduleFollow();
+	}
+
+	suspend(): void {
+		const s = this.session;
+		if (!s || activeSession !== this) return;
+		const paused = s.status === "paused";
+		this.suspended = { pos: this.stopPos(s), playing: !paused, reason: paused ? s.pauseReason : null };
+		this.stopSession(true);
+	}
+
+	resume(): void {
+		const sus = this.suspended;
+		this.suspended = null;
+		const book = this.host.book();
+		if (!sus || activeSession || !book) return;
+		const engine = this.deps.resolveEngine(this.env);
+		if (!engine) return;
+		const run = ++this.runId;
+		void this.loadPlan(sus.pos.spine, book, engine, sus.pos).then((plan) => {
+			if (this.runId !== run || activeSession || this.host.book() !== book || !plan || plan === LOAD_FAILED) return;
+			const at = posToChunk(plan.chunks, sus.pos);
+			if (at) this.openSession(book, engine, plan, at, sus.playing ? null : sus.reason ?? "user");
+		});
+	}
+
+	detach(reason: DetachReason): void {
+		if (reason !== "book-closed") this.suspended = null;
+		// Also abandons a resume() that is still loading, which owns no session yet.
+		this.runId++;
+		if (activeSession !== this) return;
+		this.stopSession(true);
+	}
+
+	/* ── User actions ────────────────────────────────────────────────────── */
+
+	userToggle(): void {
+		const owner = activeSession;
+		if (owner && owner !== this) {
+			if (owner.busy) {
+				owner.pauseSession("user");
+				return;
+			}
+			owner.detach("preempted");
+		}
+		const s = this.session;
+		if (!s) this.start(false);
+		else if (s.status === "paused") this.resumePlayback(s);
+		else this.pauseSession("user");
+	}
+
+	userStop(): void {
+		if (activeSession) {
+			activeSession.stopSession(true);
+			return;
+		}
+		// A resume() after a reload may still be loading: stop means it must not start.
+		this.runId++;
+		this.suspended = null;
+	}
+
+	userSkip(direction: 1 | -1): void {
+		activeSession?.skipBy(direction);
+	}
+
+	userNudgeRate(direction: 1 | -1): void {
+		const owner = activeSession ?? this;
+		owner.applyRate(owner.deps.device.get().rate + direction * 0.1);
+	}
+
+	userReturn(): void {
+		activeSession?.returnToVoice();
+	}
+
+	userReadFromHere(): void {
+		const owner = activeSession;
+		const s = this.session;
+		if (owner !== this || !s) {
+			owner?.detach("preempted");
+			this.start(true);
+			return;
+		}
+		const engine = this.refreshEngine(s);
+		if (!engine) return;
+		engine.prime();
+		const pos = this.firstOnPage();
+		if (!pos) {
+			this.deps.notify(TEXT.nothing);
+			return;
+		}
+		s.following = true;
+		this.restartAt(pos, { play: true });
+	}
+
+	userToggleAutoTurn(): void {
+		const settings = this.host.settings();
+		settings.autoTurn = !settings.autoTurn;
+		this.host.persistSettings();
+		const s = this.session;
+		if (s && settings.autoTurn) {
+			s.following = true;
+			this.follow();
+		}
+		if (s) this.updateAway(s);
+		this.render();
+	}
+
+	openVoicePicker(): void {
+		this.deps.notify(TEXT.voicePicker);
+	}
+
+	private captureSelection(): void {
+		this.captured = { range: this.host.selectionRange(), at: this.deps.now() };
+	}
+
+	/* ── Start ───────────────────────────────────────────────────────────── */
+
+	/** Runs synchronously inside the key or click handler up to engine.speak (iOS gesture rule). */
+	private start(pageOnly: boolean): void {
+		const book = this.host.book();
+		if (!book) return;
+		const engine = this.deps.resolveEngine(this.env);
+		if (!engine) {
+			this.deps.notify(TEXT.setup);
+			return;
+		}
+		engine.prime();
+		this.runId++;
+		const pos = (pageOnly ? null : this.selectionStart() ?? this.lastStopStart()) ?? this.firstOnPage();
+		const blocks = pos ? this.liveBlocks(pos.spine) : null;
+		const plan = pos && blocks ? this.makePlan(pos.spine, blocks, engine, pos) : null;
+		const at = pos && plan ? posToChunk(plan.chunks, pos) : null;
+		if (!plan || !at) {
+			this.deps.notify(TEXT.nothing);
+			return;
+		}
+		this.openSession(book, engine, plan, at, null);
+	}
+
+	private openSession(book: EpubBook, engine: TtsEngine, plan: Plan, at: { index: number; char: number },
+		pausedAs: PauseReason | null): void {
+		const chunk = plan.chunks[at.index];
+		const s: Session = {
+			book, path: this.host.bookPath(), engine,
+			status: "loading", pauseReason: null,
+			plan, index: at.index, fromChar: at.char, char: at.char, word: null,
+			wordPos: chunkToPos(chunk, at.char), token: 0, point: null,
+			following: true, resyncDue: true, stalled: false, away: false, ahead: null, backgrounded: false,
+			pending: null,
+		};
+		this.session = s;
+		setActiveSession(this);
+		const settings = this.host.settings();
+		this.deps.painter.setMode(settings.highlight);
+		if (this.root) this.deps.painter.setColours(this.root);
+		this.highlightNotice(settings);
+		if (pausedAs) {
+			s.status = "paused";
+			s.pauseReason = pausedAs;
+			s.point = { index: at.index, char: at.char, resumable: false };
+			this.paint(s, chunk, at.char, null);
+		} else {
+			this.speakCurrent(s, at.char);
+		}
+		this.render();
+	}
+
+	private highlightNotice(settings: ReadAloudSettings): void {
+		if (settings.highlight === "off" || this.deps.painter.supported) return;
+		if (this.deps.device.get().highlightNoticeShown) return;
+		this.deps.device.update({ highlightNoticeShown: true });
+		this.deps.notify(TEXT.highlight);
+	}
+
+	/** Rule a: the selection kept at pointerdown, or the live one. */
+	private selectionStart(): TextPos | null {
+		const kept = this.captured;
+		this.captured = null;
+		const fresh = kept && this.deps.now() - kept.at <= SELECTION_MAX_AGE_MS ? kept.range : null;
+		const range = fresh ?? this.host.selectionRange();
+		if (!range) return null;
+		this.host.clearSelection();
+		for (const spine of this.host.mountedSpines()) {
+			const blocks = this.liveBlocks(spine);
+			const hit = blocks && this.deps.positionOf(blocks, range.startContainer, range.startOffset);
+			if (hit) return { spine, blockKey: hit.blockKey, char: hit.char };
+		}
+		return null;
+	}
+
+	/** Rule b: where reading aloud last stopped, when that sentence is on the visible page. */
+	private lastStopStart(): TextPos | null {
+		const path = this.host.bookPath();
+		const stop = path ? this.deps.device.lastStop(path) : null;
+		const place = this.host.place();
+		if (!stop || !place || this.host.mountedSpines().indexOf(stop.spine) < 0) return null;
+		const block = this.liveBlocks(stop.spine)?.find((b) => b.key === stop.blockKey);
+		if (!block || fingerprint(block.text) !== stop.fp || stop.char >= block.text.length) return null;
+		const starts = sentenceStarts(block.text, block.lang, block.verse);
+		let start = 0;
+		for (const st of starts) if (st <= stop.char) start = st;
+		if (this.pageOf(block, start) !== place.spread) return null;
+		return { spine: stop.spine, blockKey: stop.blockKey, char: stop.char };
+	}
+
+	/** Rule c: the first sentence that starts on the visible page, else the one that runs into it. */
+	private firstOnPage(): TextPos | null {
+		const place = this.host.place();
+		if (!place) return null;
+		const skipFootnotes = this.host.settings().skipFootnotes;
+		const list: Array<{ spine: number; block: BlockDom }> = [];
+		for (const spine of this.host.mountedSpines()) {
+			if (this.host.isNavSpine(spine)) continue;
+			for (const block of this.liveBlocks(spine) ?? []) {
+				if (!(skipFootnotes && block.skipped)) list.push({ spine, block });
+			}
+		}
+		const spread = place.spread;
+		const pageCache = new Map<number, number>();
+		const blockPage = (i: number): number => {
+			let p = pageCache.get(i);
+			if (p === undefined) {
+				p = this.pageOf(list[i].block, 0);
+				pageCache.set(i, p);
+			}
+			return p;
+		};
+		// A block with no rect takes the page of the next block that has one.
+		const knownPage = (i: number): number => {
+			for (let j = i; j < list.length; j++) {
+				const p = blockPage(j);
+				if (p >= 0) return p;
+			}
+			return Infinity;
+		};
+		// Pages grow with document order: find the first block that starts on or after the page.
+		let lo = 0;
+		let hi = list.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >> 1;
+			if (knownPage(mid) < spread) lo = mid + 1;
+			else hi = mid;
+		}
+		let before: TextPos | null = null;
+		for (let i = Math.max(0, lo - 1); i < list.length; i++) {
+			const { spine, block } = list[i];
+			for (const st of sentenceStarts(block.text, block.lang, block.verse)) {
+				const p = this.pageOf(block, st);
+				if (p === spread) return { spine, blockKey: block.key, char: st };
+				if (p > spread) return before;
+				if (p >= 0) before = { spine, blockKey: block.key, char: st };
+			}
+		}
+		return before;
+	}
+
+	/* ── Speaking ────────────────────────────────────────────────────────── */
+
+	private speakCurrent(s: Session, fromChar = 0): void {
+		const chunk = s.plan.chunks[s.index];
+		const token = ++speakSeq;
+		s.token = token;
+		s.fromChar = fromChar;
+		s.char = fromChar;
+		s.word = null;
+		s.point = null;
+		s.pending = null;
+		s.wordPos = chunkToPos(chunk, fromChar);
+		// This speak already uses the current rate and volume: a pending restart would repeat words.
+		this.clearTimer("restartTimer");
+		const device = this.deps.device.get();
+		s.engine.speak({ chunk, fromChar, rate: this.clampRate(device.rate, s.engine), volume: device.volume, token }, this.callbacks);
+		// A callback inside speak() may already have moved on, failed or paused.
+		if (s.token !== token || this.session !== s) return;
+		this.deps.painter.setMode(this.host.settings().highlight);
+		this.paint(s, chunk, fromChar, null);
+		if (s.status === "paused") return;
+		if (s.plan.chunks.length - s.index - 1 <= AHEAD_WHEN_LEFT) this.aheadFor(s, s.plan.spine);
+		this.prefetch(s);
+		this.follow({ chunkStart: true });
+	}
+
+	private prefetch(s: Session): void {
+		const list = s.plan.chunks.slice(s.index + 1, s.index + 1 + PREFETCH_COUNT);
+		const ahead = s.ahead;
+		const next = ahead && ahead.from === s.plan.spine && ahead.key === s.plan.key ? readyPlan(ahead) : null;
+		if (next && !this.chapterStopsAt(s, next.spine)) {
+			for (const chunk of next.chunks) {
+				if (list.length >= PREFETCH_COUNT) break;
+				list.push(chunk);
+			}
+		}
+		s.engine.prefetch(list);
+	}
+
+	private chapterStopsAt(s: Session, spine: number): boolean {
+		return this.sleep.kind === "chapter" && this.host.topLevelSection(spine) !== this.host.topLevelSection(s.plan.spine);
+	}
+
+	private makeCallbacks(): SpeakCallbacks {
+		const byToken = (token: number): Session | null => {
+			const s = this.session;
+			return s && s.token === token ? s : null;
+		};
+		return {
+			onStart: (token) => {
+				const s = byToken(token);
+				if (!s || s.status === "paused") return;
+				s.status = "playing";
+				s.pauseReason = null;
+				s.stalled = false;
+				this.startTick();
+				this.render();
+			},
+			onWord: (token, start, end) => {
+				const s = byToken(token);
+				if (!s || s.status === "paused") return;
+				const chunk = s.plan.chunks[s.index];
+				s.char = start;
+				s.word = { start, end };
+				s.wordPos = chunkToPos(chunk, start);
+				// While a skip collects presses, its target stays highlighted.
+				if (this.skip) return;
+				this.paint(s, chunk, start, s.word);
+				this.follow();
+			},
+			onEnd: (token) => {
+				const s = byToken(token);
+				if (!s || s.status === "paused") return;
+				this.onChunkEnd(s);
+			},
+			onStalled: (token, waiting) => {
+				const s = byToken(token);
+				if (!s || s.status === "paused") return;
+				s.stalled = waiting;
+				this.render();
+			},
+			onPaused: (token) => {
+				const s = byToken(token);
+				if (!s || s.status === "paused") return;
+				this.pauseSession("external");
+			},
+			onResumed: (token) => {
+				const s = byToken(token);
+				// Only a pause the engine holds in place can resume; any other point needs a new speak.
+				if (!s || s.status !== "paused" || !s.point || !s.point.resumable) return;
+				s.status = "playing";
+				s.pauseReason = null;
+				s.point = null;
+				this.startTick();
+				this.render();
+			},
+			onError: (token, err) => {
+				const s = byToken(token);
+				if (!s || s.status === "paused") return;
+				this.failSession(s, err);
+			},
+		};
+	}
+
+	private onChunkEnd(s: Session): void {
+		const chunks = s.plan.chunks;
+		if (s.index + 1 >= chunks.length) {
+			this.advanceSpine(s, "end", s.plan.spine);
+			return;
+		}
+		// A settings change (skip footnotes, engine policy) applies from the next chunk on.
+		if (s.plan.key !== this.planKey(s.engine)) {
+			this.restartAt(chunkToPos(chunks[s.index + 1], 0), { seamless: true });
+			return;
+		}
+		s.index++;
+		this.speakCurrent(s);
+	}
+
+	/** Move to the first chunk of the next spine item that has text. */
+	private advanceSpine(s: Session, why: "end" | "skip", from: number): void {
+		const run = this.runId;
+		const go = (next: Loaded): void => {
+			if (!this.current(s, run)) return;
+			s.stalled = false;
+			s.pending = null;
+			if (next === LOAD_FAILED) {
+				this.failLoad(s);
+				return;
+			}
+			if (!next) {
+				if (why === "end") this.finishBook(s);
+				else this.render();
+				return;
+			}
+			if (why === "end" && this.chapterStopsAt(s, next.spine)) {
+				this.sleepAtChapter(s, next);
+				return;
+			}
+			if (why === "end") {
+				// The natural continuation: no engine.stop(), which would drop what was prefetched.
+				this.usePlan(s, next);
+				s.index = 0;
+				s.pauseReason = null;
+				this.speakCurrent(s, 0);
+				this.render();
+				return;
+			}
+			this.restartAt(chunkToPos(next.chunks[0], 0));
+		};
+		const ahead = this.aheadFor(s, from);
+		if (ahead.plan !== undefined) {
+			go(ahead.plan);
+			return;
+		}
+		s.pending = { after: from };
+		if (s.status !== "paused") {
+			s.stalled = true;
+			this.render();
+		}
+		void ahead.job.then(go);
+	}
+
+	private sleepAtChapter(s: Session, next: Plan): void {
+		this.halt(s);
+		this.usePlan(s, next);
+		s.index = 0;
+		s.pending = null;
+		this.setPaused(s, "sleep", { index: 0, char: 0, resumable: false });
+		this.saveLastStop(s);
+		this.sleep = OFF;
+		this.paint(s, next.chunks[0], 0, null);
+		this.deps.notify(TEXT.sleepChapter);
+		this.render();
+	}
+
+	private finishBook(s: Session): void {
+		this.deps.notify(TEXT.finished);
+		if (s.path) this.deps.device.setLastStop(s.path, null);
+		this.stopSession(false);
+	}
+
+	/* ── Pause, resume, stop ─────────────────────────────────────────────── */
+
+	private pauseSession(reason: PauseReason): void {
+		const s = this.session;
+		if (!s || s.status === "paused") return;
+		const p = s.engine.pause();
+		// A rate or volume change still waiting to restart: the paused sound has the old one.
+		const stale = this.restartTimer !== null;
+		this.clearTimer("restartTimer");
+		const point = { index: s.index, char: p ? p.char : s.fromChar, resumable: !!p && p.resumable && !stale };
+		if (!point.resumable) {
+			this.runId++;
+			// Nothing was being spoken, or the held sound is stale: make sure nothing starts later.
+			if (!p || p.resumable) s.engine.stop();
+		}
+		this.setPaused(s, reason, point);
+		this.saveLastStop(s);
+		this.render();
+	}
+
+	private setPaused(s: Session, reason: PauseReason, point: Point): void {
+		s.status = "paused";
+		s.pauseReason = reason;
+		s.stalled = false;
+		s.point = point;
+		s.char = point.char;
+		s.wordPos = chunkToPos(s.plan.chunks[point.index], point.char);
+		this.stopTick();
+	}
+
+	private failSession(s: Session, err: TtsError): void {
+		this.halt(s);
+		s.pending = null;
+		const chunk = s.plan.chunks[s.index];
+		this.setPaused(s, "error", { index: s.index, char: sentenceSpan(chunk, s.char).start, resumable: false });
+		this.saveLastStop(s);
+		this.deps.notify(errorText(err, this.deps.platform.mobile));
+		this.render();
+	}
+
+	/** A spine item failed to load: pause with a Notice instead of waiting forever. P tries again. */
+	private failLoad(s: Session): void {
+		this.halt(s);
+		s.ahead = null;
+		s.pending = null;
+		const chunk = s.plan.chunks[s.index];
+		this.setPaused(s, "error", { index: s.index, char: sentenceSpan(chunk, s.char).start, resumable: false });
+		this.saveLastStop(s);
+		this.deps.notify(TEXT.loadFailed);
+		this.render();
+	}
+
+	private resumePlayback(s: Session): void {
+		const engine = this.refreshEngine(s);
+		if (!engine) return;
+		engine.prime();
+		const point = s.point ?? { index: s.index, char: s.char, resumable: false };
+		s.backgrounded = false;
+		const pending = s.pending;
+		if (pending) {
+			// Paused while a spine item loaded: go where speech was heading, not back to the old chunk.
+			s.pending = null;
+			if ("at" in pending) {
+				this.restartAt(pending.at, { play: true });
+				return;
+			}
+			s.status = "loading";
+			s.pauseReason = null;
+			s.point = null;
+			this.render();
+			this.advanceSpine(s, "end", pending.after);
+			return;
+		}
+		if (point.resumable && engine.resume()) {
+			s.status = "playing";
+			s.pauseReason = null;
+			s.point = null;
+			this.startTick();
+			this.render();
+			return;
+		}
+		const pos = chunkToPos(s.plan.chunks[point.index], point.char);
+		if (s.plan.key !== this.planKey(engine)) {
+			this.restartAt(pos, { play: true });
+			return;
+		}
+		s.index = point.index;
+		s.status = "loading";
+		s.pauseReason = null;
+		this.speakCurrent(s, point.char);
+		this.render();
+	}
+
+	/** Re-resolve the engine before playing again: the device source may have changed. */
+	private refreshEngine(s: Session): TtsEngine | null {
+		const engine = this.deps.resolveEngine(this.env);
+		if (!engine) {
+			this.deps.notify(TEXT.setup);
+			return null;
+		}
+		if (engine !== s.engine) {
+			s.engine.stop();
+			s.engine = engine;
+			if (s.point) s.point.resumable = false;
+		}
+		return engine;
+	}
+
+	private stopSession(save: boolean): void {
+		const s = this.session;
+		if (!s) return;
+		if (save) this.saveLastStop(s);
+		this.runId++;
+		s.engine.stop();
+		this.deps.painter.clear(this);
+		this.clearTimers();
+		this.skip = null;
+		this.showing = false;
+		this.session = null;
+		if (activeSession === this) setActiveSession(null);
+		this.sleep = OFF;
+		this.render();
+	}
+
+	/** Abandon in-flight work and silence the engine. */
+	private halt(s: Session): void {
+		this.runId++;
+		s.engine.stop();
+		s.stalled = false;
+	}
+
+	/* ── Moving speech ───────────────────────────────────────────────────── */
+
+	/** The one way to move speech. Paused sessions only move the pause point. */
+	private restartAt(pos: TextPos, opts: MoveOpts = {}): void {
+		const s = this.session;
+		if (!s) return;
+		const play = opts.play ?? s.status !== "paused";
+		const seamless = !!opts.seamless && s.status === "playing";
+		this.halt(s);
+		s.pending = null;
+		const plan = this.planFor(s, pos);
+		if (plan) {
+			this.land(s, plan, pos, play, seamless);
+			return;
+		}
+		s.pending = { at: pos };
+		if (play) {
+			if (seamless) s.stalled = true;
+			else s.status = "loading";
+			s.pauseReason = null;
+			this.render();
+		}
+		const run = this.runId;
+		void this.loadPlan(pos.spine, s.book, s.engine, pos).then((loaded) => {
+			if (!this.current(s, run)) return;
+			s.pending = null;
+			if (loaded === LOAD_FAILED) this.failLoad(s);
+			else if (loaded) this.land(s, loaded, pos, play, seamless);
+			else if (play) this.setPausedHere(s);
+		});
+	}
+
+	private land(s: Session, plan: Plan, pos: TextPos, play: boolean, seamless: boolean): void {
+		s.pending = null;
+		const at = posToChunk(plan.chunks, pos);
+		if (!at) {
+			// Nothing speakable after `pos` in its spine item: continue with the next one.
+			if (play) {
+				s.status = seamless ? "playing" : "loading";
+				s.pauseReason = null;
+			}
+			this.advanceSpine(s, play ? "end" : "skip", plan.spine);
+			return;
+		}
+		this.usePlan(s, plan);
+		s.index = at.index;
+		s.stalled = false;
+		if (play) {
+			if (!seamless) s.status = "loading";
+			s.pauseReason = null;
+			this.speakCurrent(s, at.char);
+		} else {
+			this.setPaused(s, s.pauseReason ?? "user", { index: at.index, char: at.char, resumable: false });
+			this.paint(s, plan.chunks[at.index], at.char, null);
+			this.saveLastStop(s);
+		}
+		this.render();
+	}
+
+	/** Loading failed: keep the session, paused where it was. */
+	private setPausedHere(s: Session): void {
+		this.setPaused(s, "user", { index: s.index, char: s.char, resumable: false });
+		this.render();
+	}
+
+	private usePlan(s: Session, plan: Plan): void {
+		if (plan === s.plan) return;
+		s.plan = plan;
+		if (s.ahead && s.ahead.plan === plan) s.ahead = null;
+	}
+
+	/** A plan that holds `pos`, without waiting. Null when the spine item must be loaded. */
+	private planFor(s: Session, pos: TextPos): Plan | null {
+		const key = this.planKey(s.engine);
+		const ahead = readyPlan(s.ahead);
+		for (const plan of [s.plan, ahead]) {
+			if (!plan || plan.spine !== pos.spine || plan.key !== key) continue;
+			const at = posToChunk(plan.chunks, pos);
+			// A server voice without audio for that chunk starts faster from a fresh single-sentence chunk.
+			const slow = at && at.char !== 0 && s.engine.kind === "server" && !s.engine.hasAudio(plan.chunks[at.index].id);
+			if (at && !slow) return plan;
+		}
+		const blocks = this.liveBlocks(pos.spine);
+		return blocks ? this.makePlan(pos.spine, blocks, s.engine, pos) : null;
+	}
+
+	private planKey(engine: TtsEngine): string {
+		const policy = engine.policy();
+		return `${engine.kind}|${policy.maxChars}|${policy.mergeUpTo}|${this.host.settings().skipFootnotes ? 1 : 0}`;
+	}
+
+	private makePlan(spine: number, blocks: readonly BlockInfo[], engine: TtsEngine, from: TextPos | null): Plan {
+		const chunks = buildChunks(blocks, engine.policy(), {
+			from: from ? { blockKey: from.blockKey, char: from.char } : undefined,
+			skipFootnotes: this.host.settings().skipFootnotes,
+		});
+		return { spine, key: this.planKey(engine), chunks, blocks };
+	}
+
+	private async loadPlan(spine: number, book: EpubBook, engine: TtsEngine, from: TextPos | null): Promise<Loaded> {
+		try {
+			const live = this.liveBlocks(spine);
+			if (live) return this.makePlan(spine, live, engine, from);
+			const root = await this.host.spineRoot(spine, book);
+			if (!root || this.host.book() !== book) return null;
+			return this.makePlan(spine, this.deps.blocks(root, spine, this.host.bookLanguage()), engine, from);
+		} catch {
+			return LOAD_FAILED;
+		}
+	}
+
+	/** The next spine item after `from`, extracted once for each plan key. */
+	private aheadFor(s: Session, from: number): Ahead {
+		const key = this.planKey(s.engine);
+		if (s.ahead && s.ahead.from === from && s.ahead.key === key) return s.ahead;
+		const engine = s.engine;
+		const ahead: Ahead = { from, key, plan: undefined, job: Promise.resolve(null) };
+		ahead.job = this.findPlanAfter(s, from, engine).then((plan) => plan, (): Loaded => LOAD_FAILED).then((plan) => {
+			ahead.plan = plan;
+			return plan;
+		});
+		s.ahead = ahead;
+		return ahead;
+	}
+
+	/** A spine item that fails to load is skipped; only when nothing after it loads is that a failure. */
+	private async findPlanAfter(s: Session, from: number, engine: TtsEngine): Promise<Loaded> {
+		let failed = false;
+		for (let spine = from + 1; spine < this.host.spineCount(); spine++) {
+			if (this.host.isNavSpine(spine)) continue;
+			const plan = await this.loadPlan(spine, s.book, engine, null);
+			if (!this.alive(s)) return null;
+			if (plan === LOAD_FAILED) failed = true;
+			else if (plan && plan.chunks.length) return plan;
+		}
+		return failed ? LOAD_FAILED : null;
+	}
+
+	/* ── Skip ────────────────────────────────────────────────────────────── */
+
+	private skipBy(direction: 1 | -1): void {
+		const s = this.session;
+		if (!s) return;
+		if (!this.skip || this.skip.plan !== s.plan) {
+			const base = s.status === "paused" && s.point ? { index: s.point.index, char: s.point.char } : { index: s.index, char: s.char };
+			this.skip = { plan: s.plan, base, presses: 0, target: { ...base, clamped: null } };
+		}
+		const k = this.skip;
+		k.presses += direction;
+		const seconds = k.presses * this.host.settings().skipSeconds;
+		const cps = CHARS_PER_SECOND * this.clampRate(this.deps.device.get().rate, s.engine);
+		k.target = k.presses === 0 ? { ...k.base, clamped: null } : skipTarget(s.plan.chunks, k.base, seconds, cps);
+		const chunk = s.plan.chunks[k.target.index];
+		if (chunk) this.paint(s, chunk, k.target.char, null);
+		this.clearTimer("skipTimer");
+		this.skipTimer = window.setTimeout(() => this.applySkip(s), SKIP_WINDOW_MS);
+	}
+
+	private applySkip(s: Session): void {
+		this.skipTimer = null;
+		const k = this.skip;
+		this.skip = null;
+		if (!k || !this.alive(s) || k.plan !== s.plan || k.presses === 0) return;
+		if (k.target.clamped === "end" && k.presses > 0) {
+			this.advanceSpine(s, "skip", s.plan.spine);
+			return;
+		}
+		this.restartAt(chunkToPos(s.plan.chunks[k.target.index], k.target.char));
+	}
+
+	/* ── Speed, volume, sleep, device changes ────────────────────────────── */
+
+	private rateRange(engine: TtsEngine | null): { min: number; max: number } {
+		if (!engine) return { min: RATE_MIN, max: RATE_MAX };
+		const r = engine.caps().rate;
+		return { min: Math.max(RATE_MIN, r.min), max: Math.min(RATE_MAX, r.max) };
+	}
+
+	private clampRate(rate: number, engine: TtsEngine | null): number {
+		const r = this.rateRange(engine);
+		return clamp(rate, r.min, r.max);
+	}
+
+	private applyRate(raw: number): void {
+		const s = this.session;
+		const rate = this.clampRate(Math.round(raw * 20) / 20, s ? s.engine : null);
+		if (rate !== this.deps.device.get().rate) {
+			this.deps.device.update({ rate });
+			if (s && s.engine.setRate(rate) === "restart") this.needRestart(s);
+		}
+		this.render();
+	}
+
+	private nudgeVolume(direction: 1 | -1): boolean {
+		const s = this.session;
+		if (!s || this.deps.platform.os === "ios" || !s.engine.caps().volume) return false;
+		const volume = clamp(Math.round((this.deps.device.get().volume + direction * 0.1) * 10) / 10, 0, 1);
+		this.deps.device.update({ volume });
+		this.showFlash(`Volume ${Math.round(volume * 100)}%`);
+		if (s.engine.setVolume(volume) === "restart") this.needRestart(s);
+		return true;
+	}
+
+	/** The engine cannot apply a new rate or volume to the current sound. */
+	private needRestart(s: Session): void {
+		if (s.status === "paused") {
+			this.staleSound(s);
+			return;
+		}
+		this.clearTimer("restartTimer");
+		this.restartTimer = window.setTimeout(() => {
+			this.restartTimer = null;
+			if (!this.alive(s) || s.status === "paused") return;
+			this.restartAt(s.wordPos);
+		}, RESTART_DEBOUNCE_MS);
+	}
+
+	private showFlash(text: string): void {
+		this.flash = text;
+		this.clearTimer("flashTimer");
+		this.flashTimer = window.setTimeout(() => {
+			this.flashTimer = null;
+			this.flash = null;
+			this.render();
+		}, FLASH_MS);
+		this.render();
+	}
+
+	private setSleep(choice: SleepChoice): void {
+		this.sleep = choice;
+		if (choice.kind === "minutes") {
+			this.sleepLeftMs = choice.minutes * 60_000;
+			this.deps.notify(sleepSetText(choice.minutes));
+		} else if (choice.kind === "chapter") {
+			this.deps.notify(TEXT.sleepSetChapter);
+			const s = this.session;
+			if (s && s.status !== "paused") this.prefetch(s);
+		}
+		this.render();
+	}
+
+	/** The parts of the device settings that choose the engine or the voice. */
+	private deviceSignature(): string {
+		const d = this.deps.device.get();
+		return JSON.stringify([d.source, d.systemVoices, d.local, d.openrouterKeyId, d.useStream]);
+	}
+
+	private onDeviceChange(): void {
+		const key = this.deviceSignature();
+		const s = this.session;
+		if (key === this.deviceKey || !s) {
+			// Rate or volume, maybe from another view: keep this pill current.
+			this.deviceKey = key;
+			this.render();
+			return;
+		}
+		this.deviceKey = key;
+		const engine = this.deps.resolveEngine(this.env);
+		if (engine !== s.engine) s.engine.stop();
+		if (!engine) {
+			if (s.status !== "paused") {
+				this.runId++;
+				this.setPaused(s, "error", { index: s.index, char: s.char, resumable: false });
+				this.saveLastStop(s);
+			}
+			if (s.point) s.point.resumable = false;
+			this.deps.notify(TEXT.setup);
+			this.render();
+			return;
+		}
+		s.engine = engine;
+		if (s.status === "paused") {
+			this.staleSound(s);
+			this.render();
+			return;
+		}
+		this.restartAt(s.wordPos);
+	}
+
+	/** The paused sound no longer matches the settings: drop it so nothing (not even the OS) resumes it. */
+	private staleSound(s: Session): void {
+		if (s.point && s.point.resumable) this.halt(s);
+		if (s.point) s.point.resumable = false;
+	}
+
+	/* ── Follow, away, painting ──────────────────────────────────────────── */
+
+	/** Turn the page to the spoken word. Never awaits navigation; never runs inside a reader hook. */
+	private follow(opts: { chunkStart?: boolean; force?: boolean } = {}): void {
+		const s = this.session;
+		if (!s) return;
+		// The voice reached the page the user turned to: follow again (not inside the 400 ms after a turn).
+		if (!s.following && this.relockTimer === null && this.host.settings().autoTurn) this.relock(s);
+		if (!s.following || (!opts.force && !this.host.settings().autoTurn)) {
+			this.updateAway(s);
+			return;
+		}
+		this.setAway(s, false);
+		if (!this.host.canAutoTurn() || documentHidden()) {
+			s.resyncDue = true;
+			return;
+		}
+		const pos = s.wordPos;
+		if (this.host.mountedSpines().indexOf(pos.spine) < 0) {
+			if (opts.chunkStart || opts.force || s.resyncDue) this.showVoiceSpine(s);
+			return;
+		}
+		const range = this.rangeAt(pos);
+		const page = range ? this.host.pageOfRange(range) : -1;
+		const place = this.host.place();
+		if (page < 0 || !place) {
+			s.resyncDue = true;
+			return;
+		}
+		s.resyncDue = false;
+		if (page !== place.spread) {
+			void this.host.turnTo(page, place.token).catch(() => {
+				if (this.alive(s)) s.resyncDue = true;
+			});
+		}
+	}
+
+	private showVoiceSpine(s: Session): void {
+		if (this.showing) return;
+		this.showing = true;
+		s.resyncDue = false;
+		const done = (ok: boolean): void => {
+			this.showing = false;
+			if (this.alive(s) && !ok) s.resyncDue = true;
+		};
+		void this.host.showSpine(s.wordPos.spine, () => this.wordRect(s), s.book).then(done, () => done(false));
+	}
+
+	private scheduleFollow(): void {
+		if (this.followTimer !== null) return;
+		this.followTimer = window.setTimeout(() => {
+			this.followTimer = null;
+			const s = this.session;
+			if (!s || !this.alive(s)) return;
+			this.repaint(s);
+			this.follow();
+		}, 0);
+	}
+
+	/** Following comes back when the user's page shows the spoken word. */
+	private relock(s: Session): void {
+		if (!s.following && this.voiceVisible(s)) s.following = true;
+	}
+
+	private updateAway(s: Session): void {
+		const following = s.following && this.host.settings().autoTurn;
+		this.setAway(s, !following && !this.voiceVisible(s));
+	}
+
+	private setAway(s: Session, away: boolean): void {
+		if (s.away === away) return;
+		s.away = away;
+		this.render();
+	}
+
+	private voiceVisible(s: Session): boolean {
+		if (this.host.mountedSpines().indexOf(s.wordPos.spine) < 0) return false;
+		const range = this.rangeAt(s.wordPos);
+		const place = this.host.place();
+		return !!range && !!place && this.host.pageOfRange(range) === place.spread;
+	}
+
+	private returnToVoice(): void {
+		const s = this.session;
+		if (!s) return;
+		this.host.markReturnPoint();
+		s.following = true;
+		s.resyncDue = true;
+		this.follow({ force: true });
+		this.updateAway(s);
+	}
+
+	private repaint(s: Session): void {
+		const index = s.status === "paused" && s.point ? s.point.index : s.index;
+		const chunk = s.plan.chunks[index];
+		if (chunk) this.paint(s, chunk, s.char, s.status === "paused" ? null : s.word);
+	}
+
+	private paint(s: Session, chunk: SpeechChunk, char: number, word: { start: number; end: number } | null): void {
+		if (this.session !== s) return;
+		const visible = this.host.isShown() && this.host.mountedSpines().indexOf(chunk.spine) >= 0;
+		const sentence = sentenceSpan(chunk, char);
+		const sentenceRange = visible ? this.chunkRange(chunk, sentence.start, sentence.end) : null;
+		const wordRange = visible && word ? this.chunkRange(chunk, word.start, word.end) : null;
+		// Nothing paintable: drop the old marks rather than leave them on text that is not being read.
+		if (!sentenceRange && !wordRange) this.deps.painter.clear(this);
+		else this.deps.painter.paint(this, sentenceRange, wordRange);
+	}
+
+	/** A live range for `chunk.text[start, end)`, cut to the block that holds `start`. */
+	private chunkRange(chunk: SpeechChunk, start: number, end: number): Range | null {
+		const piece = chunk.pieces.find((p) => start >= p.start && start < p.end);
+		if (!piece) return null;
+		const block = this.liveBlocks(chunk.spine)?.find((b) => b.key === piece.blockKey);
+		if (!block) return null;
+		const len = piece.end - piece.start;
+		// The live DOM may differ from what is being spoken (a re-render): paint nothing then.
+		if (block.text.slice(piece.blockStart, piece.blockStart + len) !== chunk.text.slice(piece.start, piece.end)) return null;
+		const offset = piece.blockStart - piece.start;
+		return this.deps.rangeOf(block, start + offset, Math.min(end, piece.end) + offset);
+	}
+
+	private rangeAt(pos: TextPos): Range | null {
+		const block = this.liveBlocks(pos.spine)?.find((b) => b.key === pos.blockKey);
+		if (!block) return null;
+		const at = clamp(pos.char, 0, Math.max(0, block.text.length - 1));
+		return this.deps.rangeOf(block, at, Math.min(block.text.length, at + 1));
+	}
+
+	private wordRect(s: Session): DOMRect | undefined {
+		const range = this.rangeAt(s.wordPos);
+		return (range && this.deps.firstRect(range)) ?? undefined;
+	}
+
+	/** Page of a block's text from `start`; -1 when unknown. */
+	private pageOf(block: BlockDom, start: number): number {
+		const range = this.deps.rangeOf(block, start, block.text.length);
+		return range ? this.host.pageOfRange(range) : -1;
+	}
+
+	private liveBlocks(spine: number): BlockDom[] | null {
+		const root = this.host.mountedSpineRoot(spine);
+		return root ? this.deps.blocks(root, spine, this.host.bookLanguage()) : null;
+	}
+
+	/* ── Persistence, background, timers ─────────────────────────────────── */
+
+	private stopPos(s: Session): TextPos {
+		return s.status === "paused" && s.point ? chunkToPos(s.plan.chunks[s.point.index], s.point.char) : s.wordPos;
+	}
+
+	private saveLastStop(s: Session): void {
+		if (!s.path) return;
+		const pos = this.stopPos(s);
+		const block = s.plan.blocks.find((b) => b.key === pos.blockKey);
+		if (!block) return;
+		this.deps.device.setLastStop(s.path, {
+			spine: pos.spine, blockKey: pos.blockKey, char: pos.char, fp: fingerprint(block.text), at: Date.now(),
+		});
+	}
+
+	private onVisibilityChange(): void {
+		const s = this.session;
+		if (!s || !this.alive(s)) return;
+		if (documentHidden()) {
+			// iOS stops system speech in the background; pause so P resumes at the right word.
+			if (this.deps.platform.mobile && s.engine.kind === "system" && s.status !== "paused") {
+				this.pauseSession("external");
+				s.backgrounded = true;
+			} else {
+				this.saveLastStop(s);
+			}
+			return;
+		}
+		if (s.backgrounded) {
+			s.backgrounded = false;
+			this.deps.notify(TEXT.background);
+		}
+		s.resyncDue = true;
+		this.scheduleFollow();
+	}
+
+	/** Listening time: sleep minutes and the 15 s lastStop save count only while playing. */
+	private startTick(): void {
+		if (this.tickTimer !== null) return;
+		this.tickTimer = window.setInterval(() => {
+			const s = this.session;
+			if (!s || !this.alive(s) || s.status !== "playing") return;
+			this.ticks++;
+			if (this.ticks % SAVE_EVERY_TICKS === 0) this.saveLastStop(s);
+			if (this.sleep.kind !== "minutes") return;
+			this.sleepLeftMs -= TICK_MS;
+			if (this.sleepLeftMs > 0) {
+				if (this.sleepLeftMs % 60_000 === 0) this.render();
+				return;
+			}
+			this.sleep = OFF;
+			this.pauseSession("sleep");
+			this.deps.notify(TEXT.sleepTime);
+		}, TICK_MS);
+	}
+
+	private stopTick(): void {
+		if (this.tickTimer !== null) window.clearInterval(this.tickTimer);
+		this.tickTimer = null;
+	}
+
+	private clearTimer(name: "skipTimer" | "restartTimer" | "relockTimer" | "followTimer" | "flashTimer"): void {
+		const id = this[name];
+		if (id !== null) window.clearTimeout(id);
+		this[name] = null;
+	}
+
+	private clearTimers(): void {
+		this.stopTick();
+		this.clearTimer("skipTimer");
+		this.clearTimer("restartTimer");
+		this.clearTimer("relockTimer");
+		this.clearTimer("followTimer");
+		this.clearTimer("flashTimer");
+		this.flash = null;
+	}
+
+	private alive(s: Session): boolean {
+		return this.session === s && this.host.book() === s.book;
+	}
+
+	private current(s: Session, run: number): boolean {
+		return this.runId === run && this.alive(s);
+	}
+
+	/* ── Player UI ───────────────────────────────────────────────────────── */
+
+	private sleepState(): SleepChoice {
+		if (this.sleep.kind !== "minutes") return this.sleep;
+		return { kind: "minutes", minutes: Math.max(1, Math.ceil(this.sleepLeftMs / 60_000)) };
+	}
+
+	private render(): void {
+		const s = this.session;
+		const range = this.rateRange(s ? s.engine : null);
+		const state: PlayerState = {
+			status: s ? s.status : "idle",
+			stalled: !!s && s.stalled,
+			away: !!s && s.away,
+			rate: clamp(this.deps.device.get().rate, range.min, range.max),
+			rateRange: range,
+			sleep: this.sleepState(),
+			autoTurn: this.host.settings().autoTurn,
+			flash: this.flash,
+		};
+		this.ui.update(state);
+		if (this.root) {
+			this.root.classList.toggle("tmr-tts-active", !!s);
+			this.root.classList.toggle("tmr-tts-away", state.away);
+		}
+	}
+}
+
+function readyPlan(ahead: Ahead | null): Plan | null {
+	const plan = ahead ? ahead.plan : null;
+	return plan && plan !== LOAD_FAILED ? plan : null;
+}
+
+/** The main-window painter, looked up at each call so a disposed one is never reused. */
+function defaultPainter(): ControllerDeps["painter"] {
+	return {
+		get supported() { return HighlightPainter.supported(window); },
+		setMode: (mode) => highlightPainter().setMode(mode),
+		setColours: (root) => highlightPainter().setColours(root),
+		paint: (owner, sentence, word) => highlightPainter().paint(owner, sentence, word),
+		clear: (owner) => highlightPainter().clear(owner),
+	};
+}
+
+/** The window's one session owner. */
+export function activeReadAloud(): ReadAloudController | null {
+	return activeSession;
+}
+
+/** Plugin unload: stop the session and free every window-level singleton. */
+export function disposeReadAloud(): void {
+	activeSession?.detach("unload");
+	activeSession = null;
+	disposeEngines();
+	disposeHighlightPainter();
+	disposeDeviceStore();
+}

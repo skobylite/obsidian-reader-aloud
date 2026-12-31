@@ -1,11 +1,13 @@
 {
-  "id": "third-mind-reader",
-  "name": "Third Mind Reader",
-  "version": "1.1.0",
+  "id": "reader-aloud",
+  "name": "Reader Aloud",
+  "version": "1.1.0-aloud.1",
   "minAppVersion": "1.13.0",
-  "description": "An opinionated EPUB and PDF reader: highlights, linked companion notes, and an inline AI librarian.",
-  "author": "Rohan Bell",
-  "authorUrl": "https://github.com/Hipst3rMusic",
-  "fundingUrl": "https://ko-fi.com/M7I223W2ID",
+  "description": "An EPUB reader that reads aloud: system, OpenRouter or local voices, highlights, linked notes and an inline AI librarian. A fork of Third Mind Reader.",
+  "author": "Rohan Bell; read-aloud fork by skobylite",
+  "authorUrl": "https://github.com/skobylite/obsidian-reader-aloud",
+  "fundingUrl": {
+    "Support the original author (Rohan Bell)": "https://ko-fi.com/M7I223W2ID"
+  },
   "isDesktopOnly": false
 }

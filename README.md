@@ -1,15 +1,18 @@
-# Third Mind Reader
+# Reader Aloud
+
+> **This is Reader Aloud, a modified version of [Third Mind Reader](https://github.com/Hipst3rMusic/obsidian-third-mind-reader) 1.1.0 by Rohan Bell.** It is licensed under AGPL-3.0-or-later, like the original, and has been modified from December 2026. It is not the original plugin and not a release by its author.
+>
+> What this fork adds: read-aloud. Press **P** to hear the book, with the spoken sentence and word highlighted and the pages turning to follow the voice. It works with system voices, OpenRouter voices and local speech servers (Kokoro-FastAPI, Ollama or any OpenAI-compatible speech server), on a computer, iPhone and iPad.
+>
+> Report problems with this fork at [skobylite/obsidian-reader-aloud](https://github.com/skobylite/obsidian-reader-aloud). The rest of this page is the original author's description of the reader, with the install steps and a few notes changed for this fork.
+
+---
 
 <p align="center">
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="assets/hero.png">
   <img src="assets/hero.webp" alt="Third Mind Reader on a tablet, a laptop and a phone: the Library, a drawn chapter initial, search, a highlight and an AI conversation">
 </picture>
-</p>
-
-<p align="center">
-  <a href="https://community.obsidian.md/plugins/third-mind-reader"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fobsidianmd%2Fobsidian-releases%2FHEAD%2Fcommunity-plugin-stats.json&amp;query=%24%5B%22third-mind-reader%22%5D.downloads&amp;label=Downloads&amp;labelColor=353535&amp;color=568175&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZTFkZWUwIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI%2BPHBhdGggZD0iTTEyIDE1VjNNNyAxMGw1IDUgNS01TTIxIDE1djRhMiAyIDAgMCAxLTIgMkg1YTIgMiAwIDAgMS0yLTJ2LTQiLz48L3N2Zz4%3D" alt="Downloads"></a>
-  <a href="https://github.com/Hipst3rMusic/obsidian-third-mind-reader"><img src="https://img.shields.io/github/stars/Hipst3rMusic/obsidian-third-mind-reader?style=flat&amp;label=Stars&amp;labelColor=353535&amp;color=568175&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZTFkZWUwIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI%2BPHBhdGggZD0ibTEyIDIgMy4xIDYuMyA2LjkgMS01IDQuOSAxLjIgNi44LTYuMi0zLjJMNS44IDIxIDcgMTQuMiAyIDkuM2w2LjktMXoiLz48L3N2Zz4%3D" alt="Stars"></a>
 </p>
 
 <p align="center">
@@ -146,10 +149,13 @@ If you'd rather keep inference local but read on your phone, turn on deferred AI
 
 ## Install
 
-1. In Obsidian, go to **Settings → Community plugins → Browse**.
-2. Search for **Third Mind Reader** and install it.
-3. Enable it.
-4. Open any `.epub` in your vault to start reading — or select text in a PDF to annotate it.
+Reader Aloud is not in the Obsidian community plugin list. For now, build it from source:
+
+1. Clone [skobylite/obsidian-reader-aloud](https://github.com/skobylite/obsidian-reader-aloud).
+2. Run `npm ci`, then `npm run build`.
+3. Copy `main.js`, `manifest.json` and `styles.css` into `<vault>/.obsidian/plugins/reader-aloud/`.
+4. In Obsidian, go to **Settings → Community plugins** and enable **Reader Aloud**.
+5. Open any `.epub` in your vault to start reading, and press **P** to hear it read aloud.
 
 ## Keys
 
@@ -164,6 +170,8 @@ A cheat sheet — **"How to use the reader"** — opens the first time you open 
 | `s` | Search in book |
 | `1`–`5` | Gloss options, in the order they appear on the bar (while text is selected) |
 | `Esc` | Close a panel, or dismiss the Gloss toolbar |
+| `p` | Read aloud, or pause (this fork) |
+| `Shift`+`p` | Stop reading aloud (this fork) |
 
 On mobile, tap the left or right edge to turn the page and the middle to reveal the controls. On phones, you can also swipe up or down to turn it.
 
@@ -171,11 +179,11 @@ On mobile, tap the left or right edge to turn the page and the middle to reveal 
 
 - **Desktop and mobile.** Phones and tablets are fully supported, though Android has seen less testing than iOS; reports welcome. Importing books from outside the vault is desktop-only (it uses Node/Electron APIs mobile doesn't have). Books already in your vault open anywhere.
 - **DRM-free books only.** Encrypted EPUBs (Adobe DRM, Readium LCP) are detected and refused with an explanation rather than opening as garbage. This won't change; LCP decryption needs a certified licensee key an open-source plugin has nowhere to keep. Font-obfuscated books (common in InDesign exports) are unaffected and open normally.
-- **Network use is optional.** AI features send the text you select plus your prompt to the provider you configure. **No network request is made unless you actively use an AI feature.** No telemetry, no ads.
+- **Network use is optional.** AI features send the text you select plus your prompt to the provider you configure. **No network request is made unless you actively use an AI feature.** In this fork, reading aloud with an OpenRouter voice sends the text being read to OpenRouter, and a local speech server receives it on your own network. System voices make no request. No telemetry, no ads.
 - **Streaming replies.** Replies from an OpenAI-compatible server (LM Studio, Ollama, OpenRouter, Groq) stream in through one `fetch` call, because Obsidian's `requestUrl` waits for the whole reply. If the server refuses it, the reply comes through `requestUrl` instead. Anthropic, OpenAI and Gemini always use `requestUrl`.
 - **API keys.** Cloud providers need your own key, entered in settings and held in Obsidian's encrypted secret storage. Local models need none of course.
 - **Your data.** Annotations are written to companion notes in your vault. The source EPUB is never touched.
-- **Signed releases.** Since 1.1.0, each release is built by GitHub Actions from this repository and signed. Check a download with `gh attestation verify main.js -R Hipst3rMusic/obsidian-third-mind-reader`.
+- **Builds of this fork.** Reader Aloud is not a signed Third Mind Reader release. Any release of this fork is built by GitHub Actions from [skobylite/obsidian-reader-aloud](https://github.com/skobylite/obsidian-reader-aloud), and you can check it with `gh attestation verify main.js -R skobylite/obsidian-reader-aloud`.
 - **Pop-out windows.** The reader works in Obsidian's main window; a book moved into a pop-out window says so and offers to move itself back. Full pop-out support is on the list.
 
 ## How this was built
@@ -196,6 +204,7 @@ Building this has given me a new appreciation for how professionals write softwa
 
 ## Credits & licensing
 
+- Reader Aloud is a modified version of [Third Mind Reader](https://github.com/Hipst3rMusic/obsidian-third-mind-reader) by Rohan Bell. The read-aloud changes were made from December 2026 and are licensed under the same AGPL-3.0-or-later.
 - Licensed under **AGPL-3.0-or-later** — see [LICENSE](LICENSE).
 - Built on [jszip](https://stuk.github.io/jszip/) (MIT), [@chenglou/pretext](https://github.com/chenglou/pretext) (MIT), and [DOMPurify](https://github.com/cure53/DOMPurify) (MPL-2.0 / Apache-2.0).
 - Chapter initials are drawn by [Initialis](https://github.com/azlen/initialis) by Azlen Elza (MIT), vendored in `initials/vendor` with its licence.
@@ -207,6 +216,8 @@ Building this has given me a new appreciation for how professionals write softwa
 
 I'm not looking for external contributions at the moment, but I'd encourage you to **fork it and make the reader yours**. Suggestions and bug reports are welcome via issues, or the feedback button in the plugin settings.
 
-If you're feeling generous, you can send me a little tip here:
+For this fork, please report issues at [skobylite/obsidian-reader-aloud](https://github.com/skobylite/obsidian-reader-aloud), not to the original author.
+
+If you're feeling generous, you can support the original author here:
 
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/M7I223W2ID)

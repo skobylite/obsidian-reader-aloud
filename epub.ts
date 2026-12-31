@@ -189,7 +189,7 @@ async function readCover(
  *  reporting a bug. */
 export class EpubDrmError extends Error {
 	constructor(public scheme: string) {
-		super(`This epub is protected by ${scheme} and can't be opened. Third Mind Reader only reads DRM-free epubs.`);
+		super(`This epub is protected by ${scheme} and can't be opened. Reader Aloud only reads DRM-free epubs.`);
 		this.name = "EpubDrmError";
 	}
 }
@@ -514,7 +514,9 @@ let lastYield = 0;
 /** Lets the window paint once a frame's worth of work has run since it last did. */
 export async function yieldToFrame(): Promise<void> {
 	if (performance.now() - lastYield < WORK_PER_FRAME_MS) return;
-	await new Promise<void>((r) => window.requestAnimationFrame(() => r()));
+	// reader-aloud: a hidden document runs no animation frames, and read-aloud renders while hidden.
+	if (document.hidden) await new Promise<void>((r) => window.setTimeout(r, 0));
+	else await new Promise<void>((r) => window.requestAnimationFrame(() => r()));
 	lastYield = performance.now();
 }
 
@@ -564,6 +566,33 @@ export async function renderSpineRange(
 		);
 	}
 	return true;
+}
+
+/** reader-aloud: one spine item parsed into a detached document, for reading its text
+ *  without mounting it. Same markup and wrapper as `renderSpineRange`, but no images
+ *  are attached and nothing is imported into the live document. */
+export async function renderSpineInert(book: EpubBook, i: number): Promise<HTMLElement | null> {
+	if (i < 0 || i >= book.spine.length) return null;
+	let cache = spineHtmlCache.get(book);
+	if (!cache) {
+		cache = new Map<number, Promise<SpineMarkup>>();
+		spineHtmlCache.set(book, cache);
+	}
+	let building = cache.get(i);
+	if (!building) {
+		const map = cache;
+		building = buildSpineItemHtml(book, i);
+		map.set(i, building);
+		building.catch(() => map.delete(i));
+	}
+	const markup = await building;
+	const doc = new DOMParser().parseFromString(`<!DOCTYPE html><body><div class="tmr-spine-item"></div>${markup.html}`, "text/html");
+	const wrapper = doc.body.firstElementChild as HTMLElement;
+	wrapper.setAttribute("data-spine-index", String(i));
+	const lang = markup.lang ?? book.language;
+	if (lang) wrapper.setAttribute("lang", lang);
+	while (wrapper.nextSibling) wrapper.appendChild(wrapper.nextSibling);
+	return wrapper;
 }
 
 /** The chapter's sanitised, reader-ready markup. Every render parses this string,
@@ -1206,6 +1235,11 @@ function ensurePurifyHook(): void {
  *  IN_PLACE so the element references the surrounding pipeline has already built
  *  up (layout styles, citation ids) survive untouched. */
 function sanitizeEpubBody(body: Element): void {
+	// reader-aloud: DOMPurify drops epub:type; keep its value where no reader CSS matches it.
+	body.querySelectorAll("[epub\\:type]").forEach((el) => {
+		const type = el.getAttribute("epub:type");
+		if (type) el.setAttribute("data-tmr-epub-type", type);
+	});
 	ensurePurifyHook();
 	DOMPurify.sanitize(body, {
 		IN_PLACE: true,
