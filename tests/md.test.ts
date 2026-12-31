@@ -1310,7 +1310,8 @@ test("R-CONV-03 an embed alone in a footnote definition keeps the footnote's mar
 	};
 	const inner = new Map<string, string | Uint8Array>([["T.md", "Inner text."], ["F.md", "Inner text[^a].\n\n[^a]: inner def."],
 		["S.md", "## S\n\nSection text. ^b1"], ["p.png", PNG]]);
-	for (const def of ["![[T]]", "![[S#S]]", "![[S#^b1]]", "![x](https://ex.org/a.png)", "![[p.png]]", "First line\n    ![[T]]\n    last line", "![[Gone]]"]) {
+	for (const def of ["![[T]]", "![[S#S]]", "![[S#^b1]]", "![x](https://ex.org/a.png)", "![[p.png]]", "First line\n    ![[T]]\n    last line", "![[Gone]]",
+		"^only-an-id"]) {
 		const { c, html, root } = await (async () => {
 			const conv = await convert(`Text[^1].\n\n[^1]: ${def}`, inner);
 			return { c: conv, html: /<body>([\s\S]*)<\/body>/.exec(conv.chapters[0].html)?.[1] ?? "", root: conv.chapters[0].root };
@@ -1322,6 +1323,10 @@ test("R-CONV-03 an embed alone in a footnote definition keeps the footnote's mar
 		assertFootnoteLinks(c);
 		assert.deepEqual(spoken(c), ["Text."], def);
 	}
+	// A7 splitting in a tight list keeps the item's paragraphs closed.
+	const split = await convert("- one\n  ![[T]]\n  three\n- next", inner);
+	balanced(/<body>([\s\S]*)<\/body>/.exec(split.chapters[0].html)?.[1] ?? "");
+	assert.deepEqual(spoken(split), ["one", "T", "Inner text.", "three", "next"]);
 	const quote = (await convert("Text[^1].\n\n[^1]: ![[T]]", inner)).chapters[0].root;
 	assert.equal(quote.querySelector("li#md-fn1 > blockquote.md-embed > p:last-child")?.textContent, "Inner text.", "the item holds the quote");
 
@@ -1387,6 +1392,8 @@ test("R-CONV-06 an escaped character is that character: no tag, task, callout, b
 	for (const [text, said] of [["a \\* b \\$ c \\= d \\~ e \\_ f", "a * b $ c = d ~ e _ f"], ["See https://a.org/x\\_y now", "See a.org now"]]) {
 		assert.deepEqual(spoken(await convert(text)), [said], text);
 	}
+	assert.deepEqual(spoken(await convert("[https://x.org/a\\-b](https://x.org/a-b)")), ["x.org"], "an escape inside a link's address text");
+	assert.deepEqual(spoken(await convert("\\#1 Source: https://a.org")), [], "an escape inside a short label");
 	const code = await page("Code `\\#x` here");
 	assert.equal(code.root.querySelector("code")?.textContent, "\\#x");
 	assert.deepEqual(spoken(await convert("Use #draft and - [ ] x")), ["Use draft and - [ ] x"]);
