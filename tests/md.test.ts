@@ -1328,3 +1328,17 @@ test("R-CONV-04 a footnote that only an unreferenced definition refers to is not
 	assert.equal(places.chapters[0].root.querySelectorAll("li[id^=md-fn]").length, 6);
 	assertFootnoteLinks(places);
 });
+
+test("R-CONV-05 a tag that opens a callout title, or sits in bold, italic or a highlight after white space, is spoken without its #", async () => {
+	const callout = await page("> [!todo] #urgent call the bank\n> body #home");
+	assert.deepEqual(spoken(callout.c), ["urgent call the bank", "body home"]);
+	assert.match(callout.html, /<strong><span class="tmr-unspoken">#<\/span>urgent call/);
+	assert.deepEqual(spoken(await convert("**#urgent** and *#later* and ==#mark== text and **#tag**")), ["urgent and later and mark text and tag"]);
+	assert.deepEqual(spoken(await convert("Line\n**#next** line")), ["Line\nnext line"]);
+	for (const text of ["word**#tag**", "C# and issue#5", "**#123**", "A [**#x**](https://a.org)", "x *y#z*"]) {
+		assert.doesNotMatch((await page(text)).html, /tmr-unspoken/, text);
+	}
+	assert.deepEqual(spoken(await convert("> [!note] A title\n> body")), ["A title", "body"]);
+	assert.deepEqual(spoken(await convert("> [!note] #tag title ^c1\n> body")), ["tag title", "body"], "an id on the title line (A8)");
+	assert.deepEqual(spoken(await convert("## About #topic")), ["About #topic"], "not in a heading");
+});

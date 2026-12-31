@@ -766,7 +766,7 @@ function tags(state: StateCore, kids: Token[]): void {
 		const t = kids[k];
 		if (t.type === "link_open") k = Math.max(k, closeOf(kids, k));
 		if (t.type !== "text" || !t.content.includes("#")) continue;
-		const lineStart = k === 0 || isBreak(kids[k - 1]);
+		const lineStart = tagCanStart(kids, k);
 		const parts: Token[] = [];
 		let last = 0;
 		for (const m of t.content.matchAll(TAG)) {
@@ -783,6 +783,18 @@ function tags(state: StateCore, kids: Token[]): void {
 		kids.splice(k, 1, ...parts);
 		k += parts.length - 1;
 	}
+}
+
+const OPENING = new Set(["strong_open", "em_open", "s_open", "mark_open"]);
+
+/** Whether a tag can start at the start of `kids[k]`: after the line start or white space, also with
+ *  bold, italic, a strike or a highlight opening between (a callout title is bold). */
+function tagCanStart(kids: Token[], k: number): boolean {
+	let j = k - 1;
+	// Empty text is left where markdown-it took the markers out.
+	while (j >= 0 && (OPENING.has(kids[j].type) || (kids[j].type === "text" && !kids[j].content))) j--;
+	const t = kids[j];
+	return !t || isBreak(t) || ((t.type === "text" || t.type === "md_unspoken") && /\s$/.test(t.content));
 }
 
 /** The last token before `end` that is not blank text. */
