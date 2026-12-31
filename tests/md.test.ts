@@ -1113,6 +1113,18 @@ test("A12 an address is never spoken in full; host names lose a leading www.", a
 	assert.deepEqual(spoken(inText.c), ["Label: ++example.org++"], "V6: an address inside a link's text");
 	assert.equal(inText.root.querySelector('a[href="https://example.org/a/b?x=1"]')?.textContent, "++example.org++");
 	assert.deepEqual(spoken(await convert("See https://www.example.org/page now")), ["See example.org now"], "V6: www.");
+	// N-SPEECH-2-04: link text that is the address without its scheme is an address too.
+	for (const [link, href, said] of [["[www.example.com](https://www.example.com)", "https://www.example.com", "example.com"],
+		["[www.example.com/](https://www.example.com/)", "https://www.example.com/", "example.com"],
+		["[www.example.com/page](https://www.example.com/page)", "https://www.example.com/page", "example.com"],
+		["[example.com](https://www.example.com)", "https://www.example.com", "example.com"],
+		["[Read this](https://www.example.com)", "https://www.example.com", "Read this"]]) {
+		const { c, root } = await page(`See ${link} now`);
+		assert.deepEqual(spoken(c), [`See ${said} now`], link);
+		assert.equal(root.querySelector(`a[href="${href}"]`)?.textContent, said, `${link} stays a link`);
+	}
+	assert.deepEqual(spoken(await convert("Visit www.example.com today.")), ["Visit www.example.com today."], "bare www. text stays as written");
+	assert.deepEqual(spoken(await convert("[www.x.org](obsidian://www.x.org)")), ["www.x.org"], "not a web link: plain text (ruling 9)");
 	assert.deepEqual(spoken(await convert("[Www.X.org](https://www.x.org) and <https://WWW.y.org/p>")), ["Www.X.org and y.org"],
 		"only a host the design shows loses www.; words stay as written");
 

@@ -739,8 +739,12 @@ function links(state: StateCore, kids: Token[]): void {
 		const href = String(open.attrGet("href") ?? "");
 		const inner = kids.slice(k + 1, close);
 		const text = inner.map((c) => c.type === "text" || c.type === "md_escaped" ? c.content : "").join("");
+		// Case counts: "Www.X.org" is a word as written, not an address (A12).
+		const bare = (s: string): string => s.trim().replace(/\/$/, "");
 		const address = open.markup === "linkify" || open.markup === "autolink" || text === href
-			|| state.md.normalizeLink(text) === href;
+			|| state.md.normalizeLink(text) === href
+			// "www.example.com" for https://www.example.com: the address without its scheme.
+			|| (WEB.test(href) && ["https://", "http://"].some((p) => bare(state.md.normalizeLink(p + text.trim())) === bare(href)));
 		if (WEB.test(href)) {
 			if (address) {
 				open.meta = { ...open.meta, address: true };
