@@ -7585,6 +7585,14 @@ body.is-mobile:has(> .tmr-gloss-bar:not(.tmr-hidden)) .tmr-root .tmr-tts-player 
 .tmr-root.tmr-note .tmr-content {
 	overflow-wrap: anywhere;
 }
+
+/* In a table, "anywhere" lets a column shrink to one letter, so a short word broke ("Cou" / "nt").
+   A floor of 3.5em keeps short words whole. On a phone or tablet the page is about as wide as the
+   screen, so up to four columns of at most 16vw always fit; longer words still wrap anywhere, and
+   wider tables are left as they were. */
+body.is-mobile .tmr-root.tmr-note .tmr-content table:not(:has(tr > :nth-child(5))) :is(th, td) {
+	min-width: min(3.5em, 16vw);
+}
 /* ── reader-aloud: end ── */
 
 /* ── reader-aloud settings: begin ── */
