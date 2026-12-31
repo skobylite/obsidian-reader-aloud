@@ -430,7 +430,12 @@ export class SystemEngine implements TtsEngine {
 			a.cb.onError(a.token, { kind: "not-allowed", message: MSG_NOT_ALLOWED });
 			return;
 		}
-		a.cb.onError(a.token, { kind: "engine", message: MSG_FAILED });
+		a.cb.onError(a.token, this.noVoicesOr(MSG_FAILED));
+	}
+
+	/** With no voices at all (Linux without speech-dispatcher), the source needs setting up. */
+	private noVoicesOr(message: string): TtsError {
+		return this.voices().raw.length === 0 ? { kind: "setup", message: MSG_NO_VOICES } : { kind: "engine", message };
 	}
 
 	/** Someone paused the window-wide synth (another plugin, an OS interruption): report, do not fight it. */
@@ -453,7 +458,7 @@ export class SystemEngine implements TtsEngine {
 		if (this.cur !== a) return;
 		a.tries++;
 		if (a.tries >= START_TRIES) {
-			this.fail(a, { kind: "engine", message: MSG_NO_START });
+			this.fail(a, this.noVoicesOr(MSG_NO_START));
 			return;
 		}
 		this.retry(a, a.offset);

@@ -515,6 +515,8 @@ interface ReaderPosition {
 	pct?: number;
 	/** The page was saved before the book was counted, so `pct` is still behind it. */
 	pctDue?: boolean;
+	/** reader-aloud: the anchor is where the voice stopped, not the page on screen. A save of the page clears it. */
+	voiceAnchor?: boolean;
 	/** Epoch ms of the last position change, written alongside `pct`. Sorts the
 	 *  Library shelf most-recent-first. Absent on books never opened *and* on
 	 *  everything read before this shipped — both sort to the alphabetical tail,
@@ -607,6 +609,14 @@ function glossHelpRows(touch: boolean, settings: GlossHostSettings): HelpRow[] {
  *  from the controls themselves (`table-of-contents`, `tmr-icon-book-search`,
  *  `BOOKMARK_MODE.icon`, `pencil-line`). */
 function helpGroups(touch: boolean, settings: GlossHostSettings): { heading: string; rows: HelpRow[] }[] {
+	// reader-aloud: one key list for a computer and a tablet with a keyboard.
+	const listenKeys: HelpRow[] = [
+		{ key: "p", desc: "Play or pause" },
+		{ key: "Shift P", desc: "Stop" },
+		{ key: "Shift ← / →", desc: "Skip back or forward" },
+		{ key: ", / .", desc: "Slower or faster" },
+		...(Platform.isIosApp ? [] : [{ key: "Shift ↑ / ↓", desc: "Volume" }]),
+	];
 	return [
 		{
 			heading: "Reading",
@@ -632,16 +642,10 @@ function helpGroups(touch: boolean, settings: GlossHostSettings): { heading: str
 			rows: touch
 				? [
 					{ icon: "headphones", desc: "Listen; the player stays on screen while you read" },
-					// A tablet may have a keyboard, where P works as on a computer.
-					...(Platform.isTablet ? [{ key: "p", desc: "With a keyboard: play or pause" }] : []),
+					// A tablet may have a keyboard, where the keys work as on a computer.
+					...(Platform.isTablet ? [{ key: "p", desc: "With a keyboard: play or pause" }, ...listenKeys.slice(1)] : []),
 				]
-				: [
-					{ key: "p", desc: "Play or pause" },
-					{ key: "Shift P", desc: "Stop" },
-					{ key: "Shift ← / →", desc: "Skip back or forward" },
-					{ key: ", / .", desc: "Slower or faster" },
-					...(Platform.isIosApp ? [] : [{ key: "Shift ↑ / ↓", desc: "Volume" }]),
-				],
+				: listenKeys,
 		},
 		{ heading: "Annotating – Select Text, Then Press", rows: glossHelpRows(touch, settings) },
 	];
@@ -1006,6 +1010,10 @@ export class ReaderView extends ItemView {
 	/** Set only around the controller's own synchronous advance/retreat/savePosition calls. */
 	private readAloudTurning = false;
 	private readAloudTouchDown = false;
+	/** reader-aloud: a re-layout is pending or running, so the page is not where it will settle. */
+	private readAloudRelayout = false;
+	/** reader-aloud: resize passes queued or running in the layout chain. */
+	private readAloudPasses = 0;
 	private readAloudGestureAt = 0;
 	private readAloudPersist: Debouncer<[], void> | null = null;
 	/** reader-aloud: bumped by resetViewState; work started for an older load must not land. */
@@ -1321,12 +1329,30 @@ export class ReaderView extends ItemView {
 			selectionRange: () => {
 				const sel = window.getSelection();
 				const range = sel && !sel.isCollapsed && sel.rangeCount ? sel.getRangeAt(0) : null;
-				return range && this.contentNode?.contains(range.commonAncestorContainer) ? range.cloneRange() : null;
+				if (range && this.contentNode?.contains(range.commonAncestorContainer)) return range.cloneRange();
+				return this.quickHighlightRange();
 			},
 			clearSelection: () => this.dismissGloss(),
 			isShown: () => this.containerEl.isShown(),
 		};
 		return host;
+	}
+
+	/** reader-aloud: Quick highlight moves the selection into its note field on desktop. While that
+	 *  note is still empty, the selection it holds is the one to read from. */
+	private quickHighlightRange(): Range | null {
+		const content = this.contentNode;
+		if (!content || !this.activeHighlight || this.editingNoteIdx !== null || !this.glossSurface.inputOpen) return null;
+		const field = Array.from(document.querySelectorAll<HTMLInputElement>(".tmr-gloss-input-field"))
+			.find((el) => this.glossSurface.containsNode(el));
+		if (!field || field.value.trim() !== "") return null;
+		const ranges = this.offsetMap.cursorsToRanges(this.activeHighlight);
+		if (ranges.length === 0) return null;
+		const range = document.createRange();
+		range.setStart(ranges[0].startContainer, ranges[0].startOffset);
+		const last = ranges[ranges.length - 1];
+		range.setEnd(last.endContainer, last.endOffset);
+		return content.contains(range.commonAncestorContainer) ? range : null;
 	}
 
 	/** reader-aloud: store the spoken place as this book's reading position, without moving the
@@ -1367,7 +1393,8 @@ export class ReaderView extends ItemView {
 		const char = Math.min(before.toString().length, Math.max(0, length - 1));
 		const prefix = text.replace(/\s+/g, " ").trim().slice(0, ANCHOR_PREFIX_LEN);
 		const existing = this.plugin.settings.bookPositions[path] ?? {};
-		this.plugin.settings.bookPositions[path] = { ...existing, anchor: { para, prefix, char }, lastRead: Date.now() };
+		// The Library's share read is out of date now: the next save on this book corrects it.
+		this.plugin.settings.bookPositions[path] = { ...existing, anchor: { para, prefix, char }, lastRead: Date.now(), pctDue: true, voiceAnchor: true };
 		void this.plugin.persistSettings();
 	}
 
@@ -1383,7 +1410,8 @@ export class ReaderView extends ItemView {
 			&& !this.holdsSelection() && !this.isExtending
 			&& !(isTextInputFocused() && this.contentEl.contains(document.activeElement)) && !this.softKeyboardUp()
 			&& !this.tocOpen && !this.searchOpen && !(Platform.isMobile && this.pane.isOpen)
-			&& !this.readAloudTouchDown && performance.now() - this.readAloudGestureAt > 1000;
+			&& !this.readAloudTouchDown && performance.now() - this.readAloudGestureAt > 1000
+			&& !this.readAloudRelayout;
 	}
 
 	/** The book-shaped seam the Highlights pane reads the reader through: the
@@ -1446,6 +1474,7 @@ export class ReaderView extends ItemView {
 	async onOpen(): Promise<void> {
 		this.resizeObserver = new ResizeObserver(() => {
 			this.syncFrameClearance();
+			this.readAloudRelayout = true; // reader-aloud
 			if (this.resizeTimer !== null) window.clearTimeout(this.resizeTimer);
 			this.resizeTimer = window.setTimeout(() => {
 				this.resizeTimer = null;
@@ -1515,6 +1544,10 @@ export class ReaderView extends ItemView {
 
 		this.registerDomEvent(document, "selectionchange", () => {
 			if (this.contentNode) tintCapitals(this.contentNode);
+			// reader-aloud: on touch the Listen button must stay tappable over a selection, to start there.
+			const sel = window.getSelection();
+			this.contentEl.toggleClass("tmr-tts-selecting", !!sel && !sel.isCollapsed && sel.rangeCount > 0
+				&& !!this.spreadEl?.contains(sel.getRangeAt(0).startContainer));
 		});
 
 		// iOS can kill a backgrounded app without closing its views, so `onClose`
@@ -3044,7 +3077,14 @@ export class ReaderView extends ItemView {
 				this.pane.restoreTab();
 				if (!this.spreadEl?.isConnected) return; // torn down mid-build
 				this.restoredAnchor = start.anchor ?? null;
-				if (start.anchor && await this.mountAtAnchor(start.anchor)) return;
+				if (start.anchor && await this.mountAtAnchor(start.anchor)) {
+					// reader-aloud: a place the voice stored keeps the old share read until a save.
+					const stored = this.plugin.settings.bookPositions[this.currentFile?.path ?? ""];
+					// The page on screen is that place now, so a finished count may save it.
+					if (stored) stored.voiceAnchor = undefined;
+					if (stored?.pctDue && this.countsReady) this.schedulePositionSave();
+					return;
+				}
 				this.restoredAnchor = null;
 				if (!this.hasSize()) this.unplaced = start;
 				await this.mountPlace(start);
@@ -3613,7 +3653,9 @@ export class ReaderView extends ItemView {
 		this.buildProgressSegments();
 		this.paintTocPages();
 		this.updateProgress();
-		if (this.plugin.settings.bookPositions[this.currentFile?.path ?? ""]?.pctDue) this.schedulePositionSave();
+		const stored = this.plugin.settings.bookPositions[this.currentFile?.path ?? ""];
+		// reader-aloud: a save now would store the page on screen over the voice's place; the reopen corrects the share.
+		if (stored?.pctDue && !stored.voiceAnchor) this.schedulePositionSave();
 	}
 
 	/** Builds the units from the counts there are. The chapter on screen stays on screen. */
@@ -4276,13 +4318,20 @@ export class ReaderView extends ItemView {
 		// nothing to reflow; the shorter root just clips it, under the keyboard.
 		if (this.softKeyboardUp()) {
 			this.applyFrozenHeight();
+			if (this.resizeTimer === null && this.readAloudPasses === 0) this.readAloudRelayout = false; // reader-aloud
 			return;
 		}
 		this.contentEl.removeClass("tmr-kbd-frozen");
 		const id = ++this.layoutPassId;
+		this.readAloudPasses++; // reader-aloud
 		void this.runLayoutPass(async () => {
-			if (id !== this.layoutPassId) return;
-			await this.handleResize(() => id !== this.layoutPassId);
+			try {
+				if (id !== this.layoutPassId) return;
+				await this.handleResize(() => id !== this.layoutPassId);
+			} finally {
+				// reader-aloud: automatic turns wait for the pass to settle the page, and for a resize still in its timer.
+				if (--this.readAloudPasses === 0 && this.resizeTimer === null) this.readAloudRelayout = false;
+			}
 		});
 	}
 
@@ -6273,6 +6322,7 @@ export class ReaderView extends ItemView {
 			frontMatter: true,
 			pct,
 			pctDue: !this.countsReady || undefined,
+			voiceAnchor: undefined, // reader-aloud
 			// Activity, not opening: this runs on page turns (and the close flush),
 			// so a book left open in a background tab doesn't outrank one actually
 			// being read.

@@ -2,9 +2,9 @@
 
 > **This is Reader Aloud, a modified version of [Third Mind Reader](https://github.com/Hipst3rMusic/obsidian-third-mind-reader) 1.1.0 by Rohan Bell.** It is licensed under AGPL-3.0-or-later, like the original, and has been modified from December 2026. It is not the original plugin and not a release by its author.
 >
-> What this fork adds: read-aloud. Press **P** to hear the book, with the spoken sentence and word highlighted and the pages turning to follow the voice. It works with system voices, OpenRouter voices and local speech servers (Kokoro-FastAPI, Ollama or any OpenAI-compatible speech server), on a computer, iPhone and iPad.
+> What this fork adds: read-aloud. Press **P** to hear the book, with the spoken sentence and word highlighted and the pages turning to follow the voice. It works with system voices, OpenRouter voices and local speech servers (Kokoro-FastAPI, Ollama or any OpenAI-compatible speech server). It is built for a computer, iPhone, iPad and Android. So far it is tested on a computer only; see [Limits](#limits).
 >
-> Report problems with this fork at [skobylite/obsidian-reader-aloud](https://github.com/skobylite/obsidian-reader-aloud). The rest of this page is the original author's description of the reader, with the install steps and a few notes changed for this fork.
+> This fork's home is [skobylite/obsidian-reader-aloud](https://github.com/skobylite/obsidian-reader-aloud). Please do not send read-aloud problems to the original author. The rest of this page is the original author's description of the reader, with the install steps and a few notes changed for this fork.
 
 ---
 
@@ -57,6 +57,8 @@ This fork can read your book out loud. Press **P** in a book, or tap the headpho
 
 Reading starts at your text selection if you have one. Otherwise it starts where you last stopped, if that is on the page, or else at the first sentence on the page.
 
+On a computer with **Quick highlight** on, a mouse selection becomes a highlight at once and the cursor moves to its note field. Click the headphones button to start reading from that selection. **P** in the note field types a letter.
+
 ### Keys
 
 | Key | Action |
@@ -74,7 +76,7 @@ The player also has a speed menu, a sleep timer, a voice picker and a switch for
 Choose the voice source in **Settings → Reader Aloud → Read aloud**. The choice is kept for each device.
 
 - **System voices.** The voices of your computer, iPhone or iPad. They are free, work offline and send nothing anywhere.
-- **Local server.** A speech server you run yourself, on your computer or your network. Nothing goes to the internet. There are two presets:
+- **Local server.** A speech server you run yourself, on your computer or your network. The text goes only to the address you enter. For the presets, that is your own computer or network. There are two presets:
   - **Kokoro-FastAPI**, at `http://localhost:8880/v1`. It gives exact word timing.
   - **Ollama**, at `http://localhost:11434/v1`, with the `phonon` model. It reads English only.
   - **Custom** works with any server that speaks the OpenAI `/audio/speech` format. Set the address (ending in `/v1`), the model, the voice and the audio format.
@@ -85,13 +87,15 @@ In the voice picker, each voice has a **Play sample** button, so you can hear it
 ### Phones and tablets
 
 - System voices stop when the screen locks. Keep the screen on (the **Keep screen awake** setting), or use a server voice.
-- Server voices keep playing when the screen locks, and the lock screen shows play and pause where the system allows it.
-- To use a local server from a phone, run the server on your computer and point the phone at the computer's address on the network, such as `http://my-mac.local:8880/v1`. On a phone, `localhost` means the phone itself. iPhone and iPad block plain `http` to a numeric address such as `192.168.1.20`, so use the computer's `.local` name, or `https`. The server must accept connections from the network: for Ollama, start it with `OLLAMA_HOST=0.0.0.0`.
+- Server voices are built to keep playing when the screen locks. On iPhone and iPad they also show play and pause on the lock screen. Android has no lock-screen controls in this version. This is not yet checked on a real device.
+- To use a local server from a phone, run the server on your computer and point the phone at the computer's address on the network. On Android use its numeric address, such as `http://192.168.1.20:8880/v1`. iPhone and iPad block plain `http` to a numeric address, so there use the computer's `.local` name, such as `http://my-mac.local:8880/v1`, or `https`. On a phone, `localhost` means the phone itself. The server must accept connections from the network: for Ollama, start it with `OLLAMA_HOST=0.0.0.0`.
 
 ### Limits
 
+- Read aloud is tested on a computer (macOS). The iPhone, iPad and Android versions use the same code, but they are not yet tested on a real device.
 - PDFs are not read aloud. Only EPUB and FB2 books are.
 - Android has no system voices in Obsidian, so on Android choose a local server or OpenRouter.
+- On Linux, system voices need speech-dispatcher. Without it, choose a local server or OpenRouter.
 
 ## Gloss — The Annotation Layer
 
@@ -200,7 +204,7 @@ Reader Aloud is not in the Obsidian community plugin list. For now, build it fro
 5. In Obsidian, go to **Settings → Community plugins** and enable **Reader Aloud**.
 6. Open any `.epub` in your vault to start reading, and press **P** to hear it read aloud.
 
-Third Mind Reader's settings, reading positions and hotkeys do not carry over automatically. To bring its settings across, copy its `data.json` from `.obsidian/plugins/third-mind-reader/` into `.obsidian/plugins/reader-aloud/` before you turn Reader Aloud on. Hotkeys need setting again.
+Third Mind Reader's settings and reading positions do not carry over automatically. To bring them across, copy its `data.json` from `.obsidian/plugins/third-mind-reader/` into `.obsidian/plugins/reader-aloud/` before you turn Reader Aloud on. Hotkeys need setting again.
 
 ## Keys
 
@@ -225,11 +229,11 @@ On mobile, tap the left or right edge to turn the page and the middle to reveal 
 
 - **Desktop and mobile.** Phones and tablets are fully supported, though Android has seen less testing than iOS; reports welcome. Importing books from outside the vault is desktop-only (it uses Node/Electron APIs mobile doesn't have). Books already in your vault open anywhere.
 - **DRM-free books only.** Encrypted EPUBs (Adobe DRM, Readium LCP) are detected and refused with an explanation rather than opening as garbage. This won't change; LCP decryption needs a certified licensee key an open-source plugin has nowhere to keep. Font-obfuscated books (common in InDesign exports) are unaffected and open normally.
-- **Network use is optional.** AI features send the text you select plus your prompt to the provider you configure. **No network request is made unless you actively use an AI feature.** In this fork, reading aloud with an OpenRouter voice sends the text being read to OpenRouter, and a local speech server receives it on your own network. System voices make no request. No telemetry, no ads.
+- **Network use is optional.** AI features send the text you select plus your prompt to the provider you configure. **No network request is made unless you actively use an AI feature.** In this fork, read aloud also makes network requests: an OpenRouter voice sends the text being read to OpenRouter, a local server source sends it to the server address you set, the OpenRouter pickers load OpenRouter's public model list, and the settings page asks a local server for its voice list. System voices make no request. If a speech server answers with a redirect, Obsidian follows it and sends the same request, with the text and any API key, to the new address, so use only a server you trust. No telemetry, no ads.
 - **Streaming replies.** Replies from an OpenAI-compatible server (LM Studio, Ollama, OpenRouter, Groq) stream in through one `fetch` call, because Obsidian's `requestUrl` waits for the whole reply. If the server refuses it, the reply comes through `requestUrl` instead. Anthropic, OpenAI and Gemini always use `requestUrl`.
 - **API keys.** Cloud providers need your own key, entered in settings and held in Obsidian's encrypted secret storage. Local models need none of course.
 - **Your data.** Annotations are written to companion notes in your vault. The source EPUB is never touched.
-- **Builds of this fork.** Reader Aloud is not a signed Third Mind Reader release. Any release of this fork is built by GitHub Actions from [skobylite/obsidian-reader-aloud](https://github.com/skobylite/obsidian-reader-aloud), and you can check it with `gh attestation verify main.js -R skobylite/obsidian-reader-aloud`.
+- **Builds of this fork.** Reader Aloud is not a signed Third Mind Reader release. There is no release of this fork yet. When there is one, it is built by GitHub Actions from [skobylite/obsidian-reader-aloud](https://github.com/skobylite/obsidian-reader-aloud), and you can check it with `gh attestation verify main.js -R skobylite/obsidian-reader-aloud`.
 - **Pop-out windows.** The reader works in Obsidian's main window; a book moved into a pop-out window says so and offers to move itself back. Full pop-out support is on the list.
 
 ## How this was built

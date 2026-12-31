@@ -1080,6 +1080,96 @@ test("a failed stream recovers once on a swap sink, from the current word", asyn
 	assert.equal(d.errors[0].message, "Server audio could not play.");
 });
 
+test("H2: one stream failure keeps the swap sink for that play only; the second keeps it for good", async () => {
+	const w = world({ stream: true });
+	const d = new Driver(w, CHUNKS);
+	d.speak(0);
+	await flush();
+	w.sink().events.onError("failed", "stuck");
+	await flush();
+	assert.equal(w.sinks.length, 2);
+	const swap = w.sink();
+	assert.equal(swap.kind, "swap");
+	// The rest of that play stays on the swap sink: the next chunk continues there.
+	swap.pos = { clipId: CHUNKS[0].id, time: 0.1 };
+	swap.events.onTick();
+	swap.events.onClipEnd(CHUNKS[0].id);
+	await flush();
+	assert.equal(d.index, 1);
+	assert.equal(w.sinks.length, 2, "no new sink inside the recovered play");
+	assert.equal(d.errors.length, 0);
+
+	// The next play (a start after a stop) tries the stream again, from prime() on.
+	w.engine.stop();
+	w.engine.prime();
+	assert.equal(w.sink().kind, "stream");
+	d.speak(0, 0, false);
+	await flush();
+	assert.equal(w.sink().kind, "stream");
+	const stream2 = w.sink();
+	assert.equal(stream2.clips[0].id, CHUNKS[0].id);
+
+	// The second failure: recovered on a swap sink, and every later play stays there.
+	stream2.events.onError("failed", "stuck again");
+	await flush();
+	assert.equal(w.sink().kind, "swap");
+	assert.equal(d.errors.length, 0);
+	const count = w.sinks.length;
+	w.engine.stop();
+	w.engine.prime();
+	d.speak(1, 0, false);
+	await flush();
+	assert.equal(w.sink().kind, "swap");
+	d.speak(2, 5, false);
+	await flush();
+	assert.equal(w.sink().kind, "swap");
+	assert.equal(w.sinks.length, count, "no stream sink is made again");
+});
+
+test("RC3-LOGIC-2: a hushed jump inside a recovered play keeps the same swap element", async () => {
+	const w = world({ stream: true });
+	const d = new Driver(w, CHUNKS);
+	d.speak(0);
+	await flush();
+	w.sink().events.onError("failed", "stuck");
+	await flush();
+	const swap = w.sink();
+	assert.equal(swap.kind, "swap");
+	// The controller's restartAt: hush(), then speak(), perhaps behind a locked screen.
+	w.engine.hush();
+	d.speak(2, 0, false);
+	await flush();
+	assert.equal(w.sinks.length, 2, "no new element outside a gesture");
+	assert.equal(w.sink(), swap);
+	assert.equal(swap.kind, "swap");
+	assert.ok(!swap.calls.includes("dispose"));
+	w.engine.hush();
+	d.speak(1, 5, false);
+	await flush();
+	assert.equal(w.sink(), swap);
+});
+
+test("H2: a start after stop() following a recovered play gets the stream again", async () => {
+	const w = world({ stream: true });
+	const d = new Driver(w, CHUNKS);
+	d.speak(0);
+	await flush();
+	w.sink().events.onError("failed", "stuck");
+	await flush();
+	assert.equal(w.sink().kind, "swap");
+	w.engine.stop();
+	d.speak(2, 5, false);
+	await flush();
+	assert.equal(w.sink().kind, "stream");
+	// A swap sink failure inside a recovered play is final: one silent recovery only.
+	w.sink().events.onError("failed", "stuck");
+	await flush();
+	const swap = w.sink();
+	assert.equal(swap.kind, "swap");
+	swap.events.onError("failed", "broken");
+	assert.equal(d.log[d.log.length - 1], "error:2:engine");
+});
+
 test("NotAllowedError gives not-allowed and keeps the stream", async () => {
 	const w = world({ stream: true });
 	const d = new Driver(w, CHUNKS);
@@ -1612,4 +1702,100 @@ test("SNK-1: a clip the stream cannot decode is an error for that clip; the stre
 	await flush();
 	assert.equal(w.sink().kind, "stream");
 	assert.ok(w.sink().clips.some((c) => c.id === CHUNKS[1].id));
+});
+
+test("F2-AUD-1: a stream failure while paused does not start the sound; resume() does", async () => {
+	const w = world({ stream: true });
+	const d = new Driver(w, CHUNKS);
+	d.speak(0);
+	await flush();
+	const stream = w.sink();
+	stream.pos = { clipId: CHUNKS[0].id, time: 0.2 };
+	stream.events.onTick();
+	assert.deepEqual(w.engine.pause(), { char: 0, resumable: true });
+	const logged = d.log.length;
+	stream.events.onError("failed", "refused while paused");
+	await flush();
+	const swap = w.sink();
+	assert.equal(swap.kind, "swap");
+	assert.ok(!swap.actions().includes("play"), JSON.stringify(swap.actions()));
+	assert.ok(!d.log.slice(logged).some((l) => l.startsWith("start:") || l.startsWith("word:")), JSON.stringify(d.log.slice(logged)));
+	assert.equal(w.engine.resume(), true);
+	await flush();
+	assert.ok(swap.actions().includes("play"));
+});
+
+test("F2-AUD-2: a key copy in another case across the 600-character cut is removed whole", async () => {
+	const words = "The quiet river ran past the old mill and under the stone bridge. ";
+	let text = "";
+	while (text.length < 600) text += words;
+	text = text.trim().slice(0, 585);
+	const w = world({
+		device: { source: "local" },
+		local: { preset: "custom", endpoint: "http://127.0.0.1:8898/v1", model: "m", format: "mp3", apiKeyId: "local-key", voices: { en: "alto" } },
+		answer: () => json({ error: { message: `${text} key ${KEY_VALUE.toUpperCase()}` } }, 400),
+	});
+	const d = new Driver(w, [chunk(9, text)]);
+	d.speak(0, 0, false);
+	await flush();
+	const m = d.errors[0]?.message ?? "";
+	assert.ok(m.length > 0);
+	assert.ok(!/TEST-KEY/i.test(m), m);
+});
+
+test("F2-AUD-3: a one-letter chunk leaves the server's message whole", async () => {
+	const w = world({
+		device: { source: "local" },
+		local: { preset: "custom", endpoint: "http://127.0.0.1:8898/v1", model: "m", format: "mp3", voices: { en: "alto" } },
+		answer: () => json({ error: { message: "Voice service overloaded, try a different voice" } }, 400),
+	});
+	const d = new Driver(w, [chunk(7, "V")]);
+	d.speak(0, 0, false);
+	await flush();
+	const m = d.errors[0]?.message ?? "";
+	assert.ok(m.includes("Voice service overloaded, try a different voice"), m);
+});
+
+test("F2-AUD-3: a short chunk standing alone in the server's message is still removed", async () => {
+	const w = world({
+		device: { source: "local" },
+		local: { preset: "custom", endpoint: "http://127.0.0.1:8898/v1", model: "m", format: "mp3", voices: { en: "alto" } },
+		answer: () => json({ error: { message: "Cannot read 'Ninety.' aloud with this voice" } }, 400),
+	});
+	const d = new Driver(w, [chunk(7, "Ninety.")]);
+	d.speak(0, 0, false);
+	await flush();
+	const m = d.errors[0]?.message ?? "";
+	assert.ok(m.includes("aloud with this voice") && !m.includes("Ninety"), m);
+});
+
+test("RC3-LOGIC-3: a short chunk echoed in another case is still removed", async () => {
+	for (const [text, message, gone] of [
+		["Chapter IX.", "Unsupported input: chapter ix. Try again", /chapter ix/i],
+		["Seven", "Cannot read SEVEN now", /seven/i],
+	] as const) {
+		const w = world({
+			device: { source: "local" },
+			local: { preset: "custom", endpoint: "http://127.0.0.1:8898/v1", model: "m", format: "mp3", voices: { en: "alto" } },
+			answer: () => json({ error: { message } }, 400),
+		});
+		const d = new Driver(w, [chunk(7, text)]);
+		d.speak(0, 0, false);
+		await flush();
+		const m = d.errors[0]?.message ?? "";
+		assert.ok(m.length > 0 && !gone.test(m), m);
+	}
+});
+
+test("RC2-LOGIC-4: a short Chinese chunk inside the server's message is removed", async () => {
+	const w = world({
+		device: { source: "local" },
+		local: { preset: "custom", endpoint: "http://127.0.0.1:8898/v1", model: "m", format: "mp3", voices: { en: "alto" } },
+		answer: () => json({ error: { message: "无法合成第一章的音频" } }, 400),
+	});
+	const d = new Driver(w, [chunk(7, "第一章")]);
+	d.speak(0, 0, false);
+	await flush();
+	const m = d.errors[0]?.message ?? "";
+	assert.ok(!m.includes("第一章"), m);
 });

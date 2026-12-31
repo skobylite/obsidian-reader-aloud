@@ -33,6 +33,8 @@ const LAST_END_SLACK = 0.3;
 const EOS_WAIT_MS = 1000;
 const HOLD_AHEAD = 10;
 const WAIT_REPORT_MS = 150;
+/** More than this between two checks is a sleep (suspended app, frozen page); a hidden page still checks about once a second. */
+const CHECK_GAP_MS = 2000;
 
 function managedSourceClass(win: Window): MediaSourceClass | null {
 	const c = (win as unknown as Record<string, unknown>).ManagedMediaSource;
@@ -501,6 +503,8 @@ export class StreamSink extends BaseSink {
 	private lastT = -1;
 	private lastMove = 0;
 	private evictedSince = 0;
+	/** performance.now() of the previous check while playing; 0 after a pause, a seek or a new source. */
+	private lastCheck = 0;
 	/** Operations queued on the source buffer and not yet finished. */
 	private queued = 0;
 	/** performance.now() of the endOfStream() that flushes the last clip's tail; null when none. */
@@ -540,6 +544,7 @@ export class StreamSink extends BaseSink {
 		this.fresh = true;
 		this.setWaiting(false);
 		this.evictedSince = 0;
+		this.lastCheck = 0;
 		this.eosAt = null;
 		this.endedAtEos = false;
 		if (this.maxEnd > 0) {
@@ -668,6 +673,7 @@ export class StreamSink extends BaseSink {
 		for (let i = 0; i < this.clips.length; i++) this.clips[i].endSent = i < idx;
 		this.setWaiting(false);
 		this.lastMove = this.w.performance.now();
+		this.lastCheck = 0;
 		this.audio.currentTime = c.start + offset;
 		// Inside the buffered sound again: the element is no longer at its end.
 		this.endedAtEos = false;
@@ -694,9 +700,14 @@ export class StreamSink extends BaseSink {
 	}
 
 	protected check(): void {
-		if (this.audio.paused || this.fresh || this.disposed) return;
+		if (this.audio.paused || this.fresh || this.disposed) {
+			this.lastCheck = 0;
+			return;
+		}
 		const t = this.audio.currentTime;
 		const now = this.w.performance.now();
+		const slept = this.lastCheck > 0 && now - this.lastCheck > CHECK_GAP_MS;
+		this.lastCheck = now;
 		if (this.waiting && t > this.waitingAt + 0.05) this.setWaiting(false);
 		for (let i = 0; i < this.clips.length && !this.disposed; i++) {
 			const c = this.clips[i];
@@ -714,6 +725,12 @@ export class StreamSink extends BaseSink {
 			this.events.onClipEnd(c.id);
 		}
 		if (this.disposed || this.fresh) return;
+		// The checker slept: the element had no chance to move, so the three measurements start over from now.
+		if (slept) {
+			this.lastMove = now;
+			this.evictedSince = 0;
+			if (this.waiting) this.waitingSince = now;
+		}
 		// A clock that stands still while sound is buffered ahead.
 		if (t !== this.lastT) {
 			this.lastT = t;
@@ -825,6 +842,7 @@ export class StreamSink extends BaseSink {
 			this.sourceUrl = this.w.URL.createObjectURL(ms);
 			this.audio.src = this.sourceUrl;
 		}
+		this.lastCheck = 0;
 		this.sourceChanged();
 		this.applyRate();
 	}

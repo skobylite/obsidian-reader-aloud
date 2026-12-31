@@ -579,3 +579,40 @@ test("TXT-6 an inline footnote does not split its sentence", () => {
 	assert.deepEqual(positionOf(blocks, textNode(root, "the note"), 2), { blockKey: "b1", char: 2 });
 	assert.deepEqual(positionOf(blocks, textNode(root, "Next."), 1), { blockKey: "b2", char: 1 });
 });
+
+test("F2-RDR-1 EPUB 2 notes files with the id beside or around the lead link are skipped", () => {
+	const notes = (note: (i: number) => string, n = 5) => {
+		let html = "<h2>Notes</h2>";
+		for (let i = 1; i <= n; i++) html += note(i);
+		return extract(spine(html));
+	};
+	const cases: Record<string, BlockDom[]> = {
+		"empty anchor": notes((i) => `<p><a id="n${i}"></a><a href="ch1.xhtml#r${i}">${i}.</a> Note text ${i}.</p>`),
+		"id on sup": notes((i) => `<p><sup id="n${i}"><a href="ch1.xhtml#r${i}">${i}</a></sup> Note text ${i}.</p>`),
+		"id on span": notes((i) => `<p><span id="n${i}"><a href="ch1.xhtml#r${i}">${i}</a></span> Note text ${i}.</p>`),
+		"two notes": notes((i) => `<p id="n${i}"><a href="ch1.xhtml#r${i}">${i}.</a> Note text ${i}.</p>`, 2),
+	};
+	for (const [name, blocks] of Object.entries(cases)) {
+		assert.ok(blocks.length > 1 && blocks.every((b) => b.skipped === "footnote"), name);
+	}
+	// Still read: a short file of cross-file marks with no id anywhere.
+	assert.ok(notes((i) => `<p><a href="index.xhtml#gen1-${i}">${i}</a> In the beginning verse ${i}.</p>`, 2)
+		.every((b) => b.skipped === null));
+});
+
+test("RC1-LOGIC-1 verse anchors and short chapters with ids are still read", () => {
+	const chapter = (title: string, verse: (i: number) => string, n = 5) => {
+		let html = `<h2>${title}</h2>`;
+		for (let i = 1; i <= n; i++) html += verse(i);
+		return extract(spine(html));
+	};
+	const cases: Record<string, BlockDom[]> = {
+		"verse anchor": chapter("Genesis 1", (i) => `<p><a id="v1_${i}"></a><a href="index.xhtml#gen1-${i}">${i}</a> In the beginning verse ${i}.</p>`),
+		"verse span": chapter("Genesis 1", (i) => `<p><span class="verse" id="v1_${i}"><a href="index.xhtml#gen1">${i}</a></span> In the beginning verse ${i}.</p>`),
+		"short psalm": chapter("Psalm 117", (i) => `<p id="v${i}"><a href="index.xhtml#ps117">${i}</a> Praise the LORD, verse ${i}.</p>`, 2),
+		"one paragraph": extract(spine('<p id="p1"><a href="ch3.xhtml#x">1.</a> Continued from the last chapter we go on.</p>')),
+	};
+	for (const [name, blocks] of Object.entries(cases)) {
+		assert.ok(blocks.length > 0 && blocks.every((b) => b.skipped === null), name);
+	}
+});

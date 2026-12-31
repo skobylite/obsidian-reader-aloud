@@ -138,6 +138,11 @@ test("R-UI-1: onStart runs once, when the sample's sound starts", async () => {
 	assert.equal(started, 1);
 });
 
+test("F2-TST-12: playSample declares onStart as its fourth parameter, so the Test voice button can say Loading", () => {
+	// settings-page.ts reads playSample.length >= 4. A default value on onStart would make it 3.
+	assert.ok(playSample.length >= 4, `playSample.length is ${playSample.length}`);
+});
+
 test("the sample text is cut at 160 characters on a word boundary", async () => {
 	const { env } = makeEnv();
 	const long = "word ".repeat(60);

@@ -166,16 +166,19 @@ export class PlayerUi {
 
 		this.set("away", String(state.away), () => {
 			const away = state.away;
-			// Hand focus to the replacement before hiding the focused button.
+			// Hand focus to the replacement. A hidden button takes no focus, so show it first.
 			const focused = els.pill.doc.activeElement;
-			if (away && focused === els.back) els.ret.focus();
-			if (away && focused === els.forward) els.here.focus();
-			if (!away && focused === els.ret) els.back.focus();
-			if (!away && focused === els.here) els.forward.focus();
 			els.back.toggleClass("tmr-hidden", away);
 			els.forward.toggleClass("tmr-hidden", away);
 			els.ret.toggleClass("tmr-hidden", !away);
 			els.here.toggleClass("tmr-hidden", !away);
+			if (away && focused === els.back) els.ret.focus();
+			if (away && focused === els.forward) els.here.focus();
+			if (!away && focused === els.ret) els.back.focus();
+			if (!away && focused === els.here) els.forward.focus();
+			// A narrow pane or a phone hides Stop while away (styles.css).
+			const narrow = els.root.hasClass("tmr-tts-narrow") || !!els.root.win.matchMedia?.("(max-width: 550px)").matches;
+			if (away && focused === els.close && narrow) els.here.focus();
 		});
 
 		const rate = formatRate(state.rate);

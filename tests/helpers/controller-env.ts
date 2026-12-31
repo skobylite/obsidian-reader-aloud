@@ -101,6 +101,13 @@ export class ManualClock {
 		this.now = end;
 	}
 
+	/** The window is throttled or the phone is locked for `ms`: the clock moves and no timer fires.
+	 *  Each overdue timer fires once on the next tick, as a browser runs a late interval once. */
+	sleep(ms: number): void {
+		this.now += ms;
+		for (const v of this.timers.values()) if (v.at < this.now) v.at = this.now;
+	}
+
 	get pending(): number {
 		return this.timers.size;
 	}

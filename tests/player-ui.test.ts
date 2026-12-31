@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Component, Menu } from "obsidian";
 import { PlayerUi, sleepTitle } from "../tts/player-ui";
@@ -80,6 +81,12 @@ function mountPill(): {
 	return { ui, root, shell, calls, q, doc: dom.document };
 }
 
+/** Compares by identity: a failing assert.equal on two DOM elements hangs while it prints them. */
+function assertFocus(doc: Document, el: Element): void {
+	const at = doc.activeElement as HTMLElement | null;
+	assert.ok(at === el, `focus is on ${at?.className || at?.tagName}`);
+}
+
 const click = (el: HTMLElement): void => { el.dispatchEvent(new (el.win as unknown as { Event: typeof Event }).Event("click", { bubbles: true })); };
 
 test("pill: hidden while idle, shown otherwise; idle moves focus out of the pill to the toggle", () => {
@@ -92,7 +99,7 @@ test("pill: hidden while idle, shown otherwise; idle moves focus out of the pill
 	q("tmr-tts-close").focus();
 	ui.update(state());
 	assert.ok(pill.hasClass("tmr-hidden"));
-	assert.equal(doc.activeElement, q("tmr-tts-toggle"));
+	assertFocus(doc, q("tmr-tts-toggle"));
 });
 
 test("pill: aria-pressed, the play label and the busy state follow the status", () => {
@@ -128,12 +135,12 @@ test("pill: away swaps the skips for Return and Read here, and focus goes with t
 	ui.update(state({ status: "playing", away: true }));
 	assert.ok(back.hasClass("tmr-hidden") && forward.hasClass("tmr-hidden"));
 	assert.ok(!ret.hasClass("tmr-hidden") && !here.hasClass("tmr-hidden"));
-	assert.equal(doc.activeElement, ret);
+	assertFocus(doc, ret);
 	ui.update(state({ status: "playing", away: false }));
-	assert.equal(doc.activeElement, back);
+	assertFocus(doc, back);
 	forward.focus();
 	ui.update(state({ status: "playing", away: true }));
-	assert.equal(doc.activeElement, here);
+	assertFocus(doc, here);
 });
 
 test("pill: Read here's accessible name starts with its visible text (WCAG 2.5.3)", () => {
@@ -324,6 +331,9 @@ test("API key pre-fill takes only a provider on https://openrouter.ai itself", (
 	// Look-alike host, a path match, plain http and nonsense are not OpenRouter.
 	assert.equal(look("https://openrouter.ai.my-proxy.example/api"), "");
 	assert.equal(look("https://proxy.example/openrouter.ai/v1"), "");
+	// F2-TST-8: hosts that only end in "openrouter.ai" are not it either.
+	assert.equal(look("https://evil-openrouter.ai/api/v1"), "");
+	assert.equal(look("https://x.notopenrouter.ai/"), "");
 	assert.equal(look("http://openrouter.ai/api/v1"), "");
 	assert.equal(look("openrouter.ai"), "");
 	// The first real one wins over an earlier look-alike.
@@ -374,4 +384,49 @@ test("voice picker: a current voice moved to the top is labelled Current, and no
 	// Nothing reordered: plain group headings.
 	assert.deepEqual(mine.map((_, i) => voiceGroupHeading(mine, i, false)), ["English", "", "Other languages"]);
 	assert.equal(voiceGroupHeading(mine, 9, false), "");
+});
+
+test("F2-UI-2: in a narrow pane, Stop hides while away, so its focus moves to Read here", () => {
+	const { ui, root, q, doc } = mountPill();
+	ui.update(state({ status: "playing" }));
+	root.addClass("tmr-tts-narrow");
+	const close = q("tmr-tts-close");
+	close.focus();
+	ui.update(state({ status: "playing", away: true }));
+	assertFocus(doc, q("tmr-tts-here"));
+});
+
+test("F2-UI-2: in a wide pane Stop stays shown while away and keeps its focus", () => {
+	const { ui, q, doc } = mountPill();
+	ui.update(state({ status: "playing" }));
+	const close = q("tmr-tts-close");
+	close.focus();
+	ui.update(state({ status: "playing", away: true }));
+	assertFocus(doc, close);
+});
+
+test("F2-UI-3: a re-draw of the settings page after a voice change stops a sample still loading", () => {
+	// The stub Setting builds no DOM, so the page cannot be drawn here; check the source instead.
+	const src = readFileSync(new URL("../tts/settings-page.ts", import.meta.url), "utf8");
+	const at = src.indexOf("\tdraw(focusKey: string | null): void {");
+	assert.ok(at >= 0);
+	const draw = src.slice(at, src.indexOf("\n\t}\n", at));
+	const stop = draw.indexOf("if (focusKey !== null) stopSample();");
+	assert.ok(stop >= 0, "draw stops the sample");
+	assert.ok(stop < draw.indexOf("el.empty();"), "before the old Test voice button goes");
+	for (const key of ["source", "preset"]) assert.ok(src.includes(`this.draw("${key}");`), `the ${key} change re-draws`);
+});
+
+test("F2-TST-12: opening the Speed menu over the More menu resets More's aria-expanded", () => {
+	const { ui, q } = mountPill();
+	const more = q("tmr-tts-more");
+	const speed = q("tmr-tts-speed");
+	ui.update(state({ status: "playing" }));
+	shownMenus.length = 0;
+	click(more);
+	assert.equal(more.getAttribute("aria-expanded"), "true");
+	click(speed);
+	assert.equal(shownMenus.length, 2);
+	assert.equal(more.getAttribute("aria-expanded"), "false");
+	assert.equal(speed.getAttribute("aria-expanded"), "true");
 });

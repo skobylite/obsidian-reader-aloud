@@ -7082,10 +7082,14 @@ body.theme-light .tmr-root:not(.tmr-3c-mode),
 	}
 }
 
-/* Invisible chrome must not eat taps meant for the page. */
+/* Invisible chrome must not eat taps meant for the page. Over a selection it shows, so a tap can start there. */
 @media (hover: none) {
-	.tmr-root:not(.tmr-chrome-visible) .tmr-tts-toggle {
+	.tmr-root:not(.tmr-chrome-visible):not(.tmr-tts-selecting) .tmr-tts-toggle {
 		pointer-events: none;
+	}
+
+	.tmr-root.tmr-tts-selecting .tmr-tts-toggle {
+		opacity: 1;
 	}
 }
 
@@ -7410,9 +7414,11 @@ body.theme-light .tmr-root:not(.tmr-3c-mode) .tmr-tts-player,
 		width: auto;
 	}
 
+	/* 44px tall: overflow clips the ::after reach, so the box itself is the tap height. */
 	.tmr-root .tmr-tts-player button.tmr-tts-text {
 		padding: 0 4px;
-		line-height: 39px;
+		height: 44px;
+		line-height: 44px;
 	}
 
 	/* Return and Read here need the room; Stop stays in the More menu. */

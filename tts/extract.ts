@@ -74,6 +74,8 @@ const CLOSING = /[.,;:!?)\]”’»]/;
 const NOTES_ITEM_SHARE = 0.8;
 /** Fewer blocks than this are too few to call a file a notes file by that share. */
 const NOTES_ITEM_MIN = 3;
+/** The title of a notes file. Weaker note tests count only under such a title. */
+const NOTES_TITLE = /^(?:(?:end|foot|chapter )?notes?|notas|anmerkungen|endnoten|fu(?:ß|ss)noten|noten|примечания)(?!\p{L})/iu;
 const NUMERIC_TABLE_CELLS = 12;
 const NUMERIC_TABLE_SHARE = 0.6;
 const LONG_INLINE_CODE = 40;
@@ -173,6 +175,8 @@ function isLowerLetter(ch: string): boolean {
 class Extractor {
 	readonly blocks: BlockDom[] = [];
 	private readonly foreignLead: boolean[] = [];
+	/** The lead passes only the weaker id test: an id on a wrapper or an empty anchor before it. */
+	private readonly looseLead: boolean[] = [];
 	private host: Host;
 	private ids: Map<string, Element> | null = null;
 
@@ -474,7 +478,10 @@ class Extractor {
 			runs,
 			el: host.el,
 		});
-		this.foreignLead.push(!host.heading && this.isForeignMarker(lead) && this.isNoteTarget(lead, host.el));
+		const foreign = !host.heading && this.isForeignMarker(lead);
+		const strict = foreign && this.isNoteTarget(lead, host.el);
+		this.foreignLead.push(strict);
+		this.looseLead.push(foreign && !strict && this.isLooseNoteTarget(lead, host.el));
 	}
 
 	/** `[12]` that the reader did not turn into a citation link. */
@@ -578,6 +585,20 @@ class Extractor {
 		return !!parent && parent !== this.root && parent.hasAttribute("id") && parent.querySelector("a[href]") === lead;
 	}
 
+	/** Older and Calibre books: the id sits on an inline wrapper of the lead (<sup id>, <span id>),
+	 *  or on an empty anchor just before it (<a id="n1"></a><a href="ch1.xhtml#r1">1.</a>).
+	 *  Verse ids look the same, so this counts only in a file with a notes title. */
+	private isLooseNoteTarget(lead: Element | null, el: Element): boolean {
+		if (!lead || !contains(el, lead)) return false;
+		for (let node: Element | null = lead; node && node !== el; node = node.parentElement) {
+			if (node !== lead && node.hasAttribute("id")) return true;
+			for (let sib = node.previousElementSibling; sib; sib = sib.previousElementSibling) {
+				if (sib.hasAttribute("id") && trimmedText(sib) === "") return true;
+			}
+		}
+		return false;
+	}
+
 	/** A heading with its own note reference into this file: a title page, not a notes title. */
 	private hasOwnNote(el: Element): boolean {
 		if (el.querySelector('[role~="doc-noteref"], [data-tmr-epub-type~="noteref"]')) return true;
@@ -593,15 +614,17 @@ class Extractor {
 		let total = 0;
 		let marked = 0;
 		let notes = 0;
+		const titled = this.blocks.some((b) => b.heading && NOTES_TITLE.test(trimmedText(b.el)));
 		this.blocks.forEach((b, i) => {
 			if (b.heading) return;
 			total++;
-			if (this.foreignLead[i]) marked++;
+			if (this.foreignLead[i] || (titled && this.looseLead[i])) marked++;
 			if (b.skipped) notes++;
 		});
 		if (total === 0) return;
 		// A notes file, or a file with nothing but notes: its title alone ("Notes") is not worth reading.
-		if (total >= NOTES_ITEM_MIN && marked / total >= NOTES_ITEM_SHARE) {
+		// A short file counts only under a notes title, and only when every note is marked.
+		if ((total >= NOTES_ITEM_MIN || (titled && marked === total)) && marked / total >= NOTES_ITEM_SHARE) {
 			for (const b of this.blocks) b.skipped = "footnote";
 		} else if (notes === total) {
 			for (const b of this.blocks) {

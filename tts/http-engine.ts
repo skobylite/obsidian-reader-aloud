@@ -53,12 +53,16 @@ const CACHE_MOBILE = 6;
 const SEEN_MAX = 64;
 const APPEND_AHEAD = 2;
 const REQUEST_CHARS = 1000;
+/** After this many stream failures, every play uses the swap sink until the plugin reloads. */
+const STREAM_FAILURE_LIMIT = 2;
 /** After a 503 that a request without timestamps fixed, that model is asked without them for this long. */
 const NO_TIMESTAMPS_MS = 5 * 60 * 1000;
 /** Book text shorter than this in a server message is ordinary words, not a copy of the request. */
 const SCRUB_MIN_RUN = 12;
 /** Copies of a key are removed down to this length, in any case. */
 const SCRUB_KEY_RUN = 12;
+/** How much of a server message is searched for key copies before it is cut to 600 characters. */
+const SCRUB_SCAN = 4096;
 
 const FORBIDDEN_KEYS: readonly string[] = ["speed", "instructions", "output_delivery", "stream_format", "user", "session_id"];
 const OPENROUTER_HOST = "openrouter.ai";
@@ -227,6 +231,33 @@ function removeRuns(s: string, t: string, minRun: number): string {
 	return out;
 }
 
+/** Removes copies of a short `t` that stand alone, in any case: "V" goes from "chapter V failed", not from "Voice".
+ *  Scripts written without spaces have no word edges, so there every copy goes. */
+function removeWhole(s: string, t: string): string {
+	const spaceless = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u.test(t);
+	// Search in lower case only where that keeps every index in place.
+	const lower = s.toLowerCase().length === s.length && t.toLowerCase().length === t.length;
+	const hay = lower ? s.toLowerCase() : s;
+	const needle = lower ? t.toLowerCase() : t;
+	const word = (c: string): boolean => /[\p{L}\p{N}]/u.test(c);
+	let out = "";
+	let i = 0;
+	let at = hay.indexOf(needle);
+	while (at >= 0) {
+		const end = at + needle.length;
+		const left = spaceless || !word(t.charAt(0)) || !word(s.charAt(at - 1));
+		const right = spaceless || !word(t.charAt(t.length - 1)) || !word(s.charAt(end));
+		if (left && right) {
+			out += s.slice(i, at) + " ";
+			i = end;
+			at = hay.indexOf(needle, end);
+		} else {
+			at = hay.indexOf(needle, at + 1);
+		}
+	}
+	return out + s.slice(i);
+}
+
 function squash(s: string): string {
 	return s.replace(/\s+/g, " ").trim();
 }
@@ -235,14 +266,17 @@ function squash(s: string): string {
  *  key, and anything that looks like a key. When partial matches took more than half of what was left, the
  *  server's own words have lost their meaning: nothing is kept. */
 function scrub(message: string, texts: readonly string[], secrets: readonly string[] = []): string {
-	let s = squash(message).slice(0, 600);
+	// Keys come out before the cut to 600: a copy across the cut would leave a piece too short to match.
+	let s = squash(message).slice(0, SCRUB_SCAN);
 	for (const raw of secrets) {
 		if (raw.length >= 4) s = removeRuns(s.split(raw).join(" "), raw, SCRUB_KEY_RUN);
 	}
+	s = s.slice(0, 600);
 	const cleaned = texts.map(squash).filter((t) => t);
-	for (const t of cleaned) s = s.split(t).join(" ");
+	for (const t of cleaned) s = t.length >= SCRUB_MIN_RUN ? s.split(t).join(" ") : removeWhole(s, t);
 	const before = squash(s).length;
-	for (const t of cleaned) s = removeRuns(s, t, SCRUB_MIN_RUN);
+	// Shorter book text ("V", a chapter number) is only removed as a whole copy, above: its letters are ordinary words.
+	for (const t of cleaned) if (t.length >= SCRUB_MIN_RUN) s = removeRuns(s, t, SCRUB_MIN_RUN);
 	if (squash(s).length * 2 < before) return "";
 	s = s.replace(/Bearer\s+\S+/gi, " ").replace(/\bsk-[A-Za-z0-9_-]{6,}/g, " ");
 	s = squash(s);
@@ -350,7 +384,8 @@ export class HttpEngine implements TtsEngine {
 	/** Paused by the listener: no new prefetch request until resume() or the next speak(). */
 	private held = false;
 	/** Loading the first clip of a jump. */
-	private jump: { char: number; stalled: boolean } | null = null;
+	/** `held`: a jump made while the listener had paused (a recovery): the clip loads but does not play. */
+	private jump: { char: number; stalled: boolean; held: boolean } | null = null;
 	/** Sequential: the earlier clips ended and this one is still loading. */
 	private seqWait: { stalled: boolean } | null = null;
 	private appendingRun: number | null = null;
@@ -363,7 +398,10 @@ export class HttpEngine implements TtsEngine {
 	private readonly noTimestampsUntil = new Map<string, number>();
 	private readonly captionOff = new Set<string>();
 	private readonly warmOrigins = new Set<string>();
-	private streamFailed = false;
+	/** Stream failures since the plugin loaded. */
+	private streamFailures = 0;
+	/** The current play was recovered on a swap sink and stays there; cleared by stop(), which ends a play. */
+	private swapThisPlay = false;
 	private timer: number | null = null;
 	private hushTimer: number | null = null;
 	private rate = 1;
@@ -464,6 +502,7 @@ export class HttpEngine implements TtsEngine {
 	stop(): void {
 		if (this.disposed) return;
 		this.clearHush();
+		this.swapThisPlay = false;
 		this.abandonRun();
 		this.unbind();
 		this.setPlaying(false);
@@ -611,13 +650,14 @@ export class HttpEngine implements TtsEngine {
 			return;
 		}
 
-		// 3. A jump.
+		// 3. A jump. It stays inside the play and keeps a recovered swap sink; only stop() ends a play.
 		this.bind(req, cb);
 		this.startJump(req, profile, []);
 	}
 
-	private startJump(req: SpeakRequest, profile: ServerProfile, keepPrefetch: SpeechChunk[]): void {
+	private startJump(req: SpeakRequest, profile: ServerProfile, keepPrefetch: SpeechChunk[], held = false): void {
 		this.abandonRun();
+		this.held = held;
 		this.prefetchList = keepPrefetch;
 		const kind = this.kindFor(profile);
 		if (this.sink && this.sink.kind !== kind) this.dropSink();
@@ -627,7 +667,7 @@ export class HttpEngine implements TtsEngine {
 		} else {
 			this.sink.reset();
 		}
-		this.jump = { char: req.fromChar, stalled: false };
+		this.jump = { char: req.fromChar, stalled: false, held };
 		this.stallSoon(req, profile);
 		this.pump();
 	}
@@ -749,7 +789,8 @@ export class HttpEngine implements TtsEngine {
 			}
 			sink.setRate(this.rate);
 			sink.setVolume(this.volume);
-			this.startPlay();
+			// Recovered while paused: resume() starts it.
+			if (!jump.held) this.startPlay();
 			if (jump.stalled && this.cb && this.token === token) this.cb.onStalled(token, false);
 		} else if (this.seqWait) {
 			const wait = this.seqWait;
@@ -1069,7 +1110,7 @@ export class HttpEngine implements TtsEngine {
 	}
 
 	private kindFor(profile: ServerProfile): "swap" | "stream" {
-		if (profile.format !== "mp3" || this.streamFailed) return "swap";
+		if (profile.format !== "mp3" || this.swapThisPlay || this.streamFailures >= STREAM_FAILURE_LIMIT) return "swap";
 		try {
 			return this.streamOk() ? "stream" : "swap";
 		} catch {
@@ -1270,20 +1311,24 @@ export class HttpEngine implements TtsEngine {
 		return cur.fromChar;
 	}
 
-	/** One silent switch from the stream to a swap sink, from the current word. */
+	/** One silent switch from the stream to a swap sink, from the current word. The rest of this play stays on it. */
 	private recover(): void {
-		this.streamFailed = true;
+		this.streamFailures++;
 		const cur = this.cur;
 		const profile = cur ? this.profileFor(cur.chunk.lang) : null;
 		if (!cur || !profile || this.token === null) {
 			this.dropSink();
 			return;
 		}
+		// The sink startJump makes below is a swap sink even while the count is under the limit: no loop.
+		this.swapThisPlay = true;
 		const keep = this.prefetchList.slice();
 		const req: SpeakRequest = { ...cur, fromChar: this.currentChar(), token: this.token };
+		// The listener paused: the swap sink must not start the sound again.
+		const held = this.held;
 		this.dropSink();
 		this.cur = req;
-		this.startJump(req, profile, keep);
+		this.startJump(req, profile, keep, held);
 	}
 
 	private abandonRun(): void {

@@ -45,10 +45,12 @@ export class FakeSourceBuffer extends FakeEvents {
 	get buffered(): FakeRanges { return new FakeRanges(this.ranges.map((r) => [r[0], r[1]])); }
 	get timestampOffset(): number { return this.offset; }
 	set timestampOffset(v: number) {
+		this.refuseWhileBusy();
 		this.parent.reopen();
 		this.offset = v;
 	}
 	appendBuffer(bytes: ArrayBuffer): void {
+		this.refuseWhileBusy();
 		this.parent.reopen();
 		this.appends++;
 		const start = this.next ?? this.timestampOffset;
@@ -65,9 +67,18 @@ export class FakeSourceBuffer extends FakeEvents {
 		this.next = null;
 	}
 	remove(from: number, to: number): void {
+		this.refuseWhileBusy();
 		this.parent.reopen();
 		this.evict(from, to);
 		this.finish();
+	}
+	/** Media Source Extensions refuse these while an operation runs or once the source is closed. */
+	private refuseWhileBusy(): void {
+		if (this.updating || this.parent.readyState === "closed") {
+			const e = new Error("InvalidStateError");
+			e.name = "InvalidStateError";
+			throw e;
+		}
 	}
 	/** Drop [from, to) from the buffered ranges, as a platform eviction does. */
 	evict(from: number, to: number): void {
@@ -127,8 +138,9 @@ export class FakeMediaSource extends FakeEvents {
 export class FakeAudio extends FakeEvents {
 	paused = true;
 	ended = false;
-	currentTime = 0;
+	private time = 0;
 	seeking = false;
+	seeks = 0;
 	muted = false;
 	readyState = 4;
 	volume = 1;
@@ -148,8 +160,28 @@ export class FakeAudio extends FakeEvents {
 	getAttribute(name: string): string | null { return name === "src" && this.srcValue ? this.srcValue : null; }
 	removeAttribute(name: string): void { if (name === "src") this.srcValue = ""; }
 	load(): void {}
+	get currentTime(): number { return this.time; }
+	/** A seek, as in a browser: seeking now, "seeked" on a microtask. Use playTo() for time that plays. */
+	set currentTime(v: number) {
+		this.time = v;
+		// A seek leaves the end, so the element is no longer ended.
+		this.ended = false;
+		this.seeks++;
+		this.seeking = true;
+		this.fire("seeking");
+		queueMicrotask(() => {
+			this.seeking = false;
+			this.fire("seeked");
+		});
+	}
+	/** The element's clock moves as it plays: no seek. */
+	playTo(t: number): void {
+		this.time = t;
+	}
 	play(): Promise<void> {
 		this.plays++;
+		// An ended element starts again from its earliest position.
+		if (this.ended) this.currentTime = 0;
 		if (this.paused) {
 			this.paused = false;
 			this.ended = false;
@@ -186,6 +218,8 @@ export interface FakeWindow {
 	win: Window;
 	now: { t: number };
 	tick(ms: number): void;
+	/** The page sleeps for `ms` (suspended or frozen): the clock moves, no timer fires; overdue timers fire on the next tick. */
+	sleep(ms: number): void;
 	audios: FakeAudio[];
 	urls: { made: number; revoked: string[] };
 	mediaSources: FakeMediaSource[];
@@ -260,7 +294,11 @@ export function fakeWindow(opts: { mediaSource?: boolean; managed?: boolean } = 
 		}
 		now.t = end;
 	};
-	return { win: w as unknown as Window, now, tick, audios, urls, mediaSources };
+	const sleep = (ms: number): void => {
+		now.t += ms;
+		for (const v of timers.values()) if (v.at < now.t) v.at = now.t;
+	};
+	return { win: w as unknown as Window, now, tick, sleep, audios, urls, mediaSources };
 }
 
 /** Let queued microtasks and promise chains run. */

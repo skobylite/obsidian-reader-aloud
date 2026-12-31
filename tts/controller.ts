@@ -137,6 +137,10 @@ interface Session {
 	behind: boolean;
 	/** The page shown is this page + 1 because the spoken word on this page was under the player pill. */
 	pushedFrom: number | null;
+	/** Where the voice was when the pill turn happened: the turn holds only from there on. */
+	pushedAt: TextPos | null;
+	/** The user turned to this page with the spoken word under the pill: no pill turn on it. */
+	noPushOn: number | null;
 	stalled: boolean;
 	away: boolean;
 	ahead: Ahead | null;
@@ -173,6 +177,8 @@ const TICK_MS = 1000;
 const SAVE_EVERY_MS = 15_000;
 /** A longer gap between ticks (a suspended machine) counts as one minute at most. */
 const MAX_TICK_GAP_MS = 60_000;
+/** While the page cannot follow (hidden window, locked phone), how often the 15 s save also moves the book position. */
+const RECORD_EVERY_MS = 60_000;
 const AHEAD_WHEN_LEFT = 5;
 const PREFETCH_COUNT = 2;
 const OFF: SleepChoice = { kind: "off" };
@@ -293,10 +299,17 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	private flash: string | null = null;
 	private captured: { range: Range | null; at: number } | null = null;
 	private skip: SkipWindow | null = null;
-	private suspended: { pos: TextPos; playing: boolean; reason: PauseReason | null; sleep: SleepChoice; sleepLeftMs: number } | null = null;
+	private suspended: {
+		path: string | null; pos: TextPos; playing: boolean; reason: PauseReason | null; sleep: SleepChoice; sleepLeftMs: number;
+	} | null = null;
+	/** The last session stopped with the page turned past the pill: the stop on the page before counts as on this page. */
+	private pushedStop: { path: string | null; spread: number } | null = null;
+	/** lastStopStart took the pushed stop: the new session starts already turned past the pill from this page. */
+	private resumePushedFrom: number | null = null;
 	private showing = false;
 	private deviceKey: string;
 	private settingsKey: string;
+	private lastAutoTurn: boolean;
 	private setupSeq = 0;
 	/** This view last told the media controls about a session. */
 	private mediaShown = false;
@@ -304,6 +317,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	private tickTimer: number | null = null;
 	/** Listening time since the last lastStop save, and the time of the last tick while playing. */
 	private saveLeftMs = SAVE_EVERY_MS;
+	/** Listening time behind a hidden or stuck page since the book position was last moved. */
+	private recordLeftMs = RECORD_EVERY_MS;
 	private lastTickAt: number | null = null;
 	/** The rate the session's sound was last given (speak or setRate). */
 	private appliedRate: number | null = null;
@@ -344,6 +359,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		};
 		this.deviceKey = this.deviceSignature();
 		this.settingsKey = this.settingsSignature();
+		this.lastAutoTurn = this.host.settings().autoTurn;
 		this.callbacks = this.makeCallbacks();
 		this.ui = this.deps.ui({
 			captureSelection: () => this.captureSelection(),
@@ -453,6 +469,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		if (!s) return;
 		s.resyncDue = true;
 		s.pushedFrom = null;
+		s.pushedAt = null;
 		this.scheduleFollow();
 	}
 
@@ -468,11 +485,13 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	}
 
 	onUserNavigate(): void {
+		this.pushedStop = null;
 		const s = this.session;
 		if (!s) return;
 		s.following = false;
 		s.behind = false;
 		s.pushedFrom = null;
+		s.pushedAt = null;
 		this.clearTimer("relockTimer");
 		this.relockTimer = window.setTimeout(() => {
 			this.relockTimer = null;
@@ -494,7 +513,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		if (!s || activeSession !== this) return;
 		const paused = s.status === "paused";
 		this.suspended = {
-			pos: this.stopPos(s), playing: !paused, reason: paused ? s.pauseReason : null,
+			path: s.path, pos: this.stopPos(s), playing: !paused, reason: paused ? s.pauseReason : null,
 			sleep: this.sleep, sleepLeftMs: this.sleepLeftMs,
 		};
 		this.stopSession(true);
@@ -504,7 +523,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const sus = this.suspended;
 		this.suspended = null;
 		const book = this.host.book();
-		if (!sus || activeSession || !book) return;
+		// Another book opened in this tab while the reload ran: do not read it unasked.
+		if (!sus || activeSession || !book || this.host.bookPath() !== sus.path) return;
 		const engine = this.deps.resolveEngine(this.env);
 		if (!engine) return;
 		const run = ++this.runId;
@@ -598,10 +618,13 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	userToggleAutoTurn(): void {
 		const settings = this.host.settings();
 		settings.autoTurn = !settings.autoTurn;
+		this.lastAutoTurn = settings.autoTurn;
 		this.host.persistSettings();
 		const s = this.session;
 		if (s && settings.autoTurn) {
 			s.following = true;
+			// Nothing followed while turns were off: the voice may be in a chapter that is not shown.
+			s.resyncDue = true;
 			this.follow();
 		}
 		if (s) this.updateAway(s);
@@ -637,7 +660,10 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		}
 		engine.prime();
 		this.runId++;
+		this.resumePushedFrom = null;
 		const pos = (pageOnly ? null : this.selectionStart() ?? this.lastStopStart()) ?? this.firstOnPage();
+		const pushedFrom = this.resumePushedFrom;
+		this.resumePushedFrom = null;
 		const blocks = pos ? this.liveBlocks(pos.spine) : null;
 		const plan = pos && blocks ? this.makePlan(pos.spine, blocks, engine, pos) : null;
 		const at = pos && plan ? posToChunk(plan.chunks, pos) : null;
@@ -652,7 +678,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			this.deps.notify(TEXT.nothing);
 			return;
 		}
-		this.openSession(book, engine, plan, at, null);
+		this.openSession(book, engine, plan, at, null, pushedFrom);
 	}
 
 	/** Start at the first chunk of the next spine item after `from` that has text; mounted ones without waiting. */
@@ -689,20 +715,27 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	}
 
 	private openSession(book: EpubBook, engine: TtsEngine, plan: Plan, at: { index: number; char: number },
-		pausedAs: PauseReason | null): void {
+		pausedAs: PauseReason | null, pushedFrom: number | null = null): void {
+		this.pushedStop = null;
 		const chunk = plan.chunks[at.index];
 		const s: Session = {
 			book, path: this.host.bookPath(), engine,
 			status: "loading", pauseReason: null,
 			plan, index: at.index, fromChar: at.char, char: at.char, word: null,
 			wordPos: chunkToPos(chunk, at.char), token: 0, point: null,
-			following: true, resyncDue: true, behind: false, pushedFrom: null, stalled: false, away: false, ahead: null, backgrounded: false,
+			following: true, resyncDue: true, behind: false, pushedFrom: null, pushedAt: null, noPushOn: null, stalled: false, away: false, ahead: null, backgrounded: false,
 			pending: null, ollamaNoticed: false,
 		};
+		if (pushedFrom !== null) {
+			// Resumed on the page before the one shown: the page stays turned past the pill.
+			s.pushedFrom = pushedFrom;
+			s.pushedAt = { ...s.wordPos };
+		}
 		this.session = s;
 		setActiveSession(this);
 		const settings = this.host.settings();
 		this.settingsKey = this.settingsSignature();
+		this.lastAutoTurn = this.host.settings().autoTurn;
 		this.deps.painter.setMode(settings.highlight);
 		if (this.root) this.deps.painter.setColours(this.root);
 		this.highlightNotice(settings);
@@ -806,7 +839,11 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const starts = sentenceStarts(block.text, block.lang, block.verse);
 		let start = 0;
 		for (const st of starts) if (st <= stop.char) start = st;
-		if (this.pageOf(block, start) !== place.spread) return null;
+		const page = this.pageOf(block, start);
+		// The page was turned past the pill: the covered lines at the bottom of the page before were not heard.
+		const pushed = this.pushedStop && this.pushedStop.path === path && this.pushedStop.spread === place.spread;
+		if (page !== place.spread && !(pushed && page === place.spread - 1)) return null;
+		if (page !== place.spread) this.resumePushedFrom = page;
 		return { spine: stop.spine, blockKey: stop.blockKey, char: stop.char };
 	}
 
@@ -1037,7 +1074,14 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		s.index = 0;
 		s.pending = null;
 		this.setPaused(s, "sleep", { index: 0, char: 0, resumable: false });
+		// The page still shows the chapter that ended: the book position must move to the pause point.
+		const followed = s.following && this.host.settings().autoTurn;
+		if (followed) {
+			s.behind = true;
+			s.resyncDue = true;
+		}
 		this.saveLastStop(s);
+		if (followed) this.follow();
 		this.sleep = OFF;
 		this.paint(s, next.chunks[0], 0, null);
 		this.deps.notify(TEXT.sleepChapter);
@@ -1166,6 +1210,9 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const s = this.session;
 		if (!s) return;
 		if (save) this.saveLastStop(s);
+		const place = save ? this.host.place() : null;
+		this.pushedStop = place && s.pushedFrom !== null && place.spread === s.pushedFrom + 1
+			? { path: s.path, spread: place.spread } : null;
 		this.runId++;
 		s.engine.stop();
 		this.deps.painter.clear(this);
@@ -1461,6 +1508,9 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const changed = key !== this.settingsKey;
 		this.settingsKey = key;
 		const s = this.session;
+		const autoTurn = this.host.settings().autoTurn;
+		const turnedOn = autoTurn && !this.lastAutoTurn;
+		this.lastAutoTurn = autoTurn;
 		// The OpenRouter model and voices are synced settings; they matter only while that source speaks.
 		if (s && changed && s.engine.kind === "server" && this.deps.device.get().source === "openrouter") {
 			if (s.status === "paused") this.staleSound(s);
@@ -1469,6 +1519,13 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 				this.restartHere(s);
 				return;
 			}
+		}
+		if (s && turnedOn) {
+			// As userToggleAutoTurn: nothing followed while turns were off.
+			s.following = true;
+			s.resyncDue = true;
+			this.follow();
+			this.updateAway(s);
 		}
 		if (s) this.repaint(s);
 		this.render();
@@ -1559,15 +1616,21 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		}
 		s.resyncDue = false;
 		s.behind = false;
-		if (s.pushedFrom !== page) s.pushedFrom = null;
+		if (s.noPushOn !== page) s.noPushOn = null;
+		// The voice went back before the pill turn (a skip back): the turn no longer holds, unless the word is under the pill too.
+		if (s.pushedFrom !== page || !s.pushedAt || (!this.atOrAfter(s, s.pushedAt) && !this.inPillBand(s))) {
+			s.pushedFrom = null;
+			s.pushedAt = null;
+		}
 		let target = page;
 		if (s.pushedFrom === page && place.spread === page + 1) {
 			// Already turned past the pill: stay until the voice reaches this page.
 			target = page + 1;
-		} else if (page === place.spread && page + 1 < place.pages && this.underPill(s)) {
+		} else if (page === place.spread && page + 1 < place.pages && page !== s.noPushOn && this.underPill(s)) {
 			// The spoken word is on the shown page but under the player pill (phones): show the next page.
 			target = page + 1;
 			s.pushedFrom = page;
+			s.pushedAt = { ...s.wordPos };
 		}
 		if (target !== place.spread) {
 			void this.host.turnTo(target, place.token).catch(() => {
@@ -1578,11 +1641,29 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		}
 	}
 
+	/** The spoken word is at or after `at` in reading order. */
+	private atOrAfter(s: Session, at: TextPos): boolean {
+		const pos = s.wordPos;
+		if (pos.spine !== at.spine) return pos.spine > at.spine;
+		if (pos.blockKey === at.blockKey) return pos.char >= at.char;
+		const a = s.plan.blocks.findIndex((b) => b.key === pos.blockKey);
+		const b = s.plan.blocks.findIndex((x) => x.key === at.blockKey);
+		return a >= 0 && b >= 0 && a > b;
+	}
+
 	private underPill(s: Session): boolean {
 		const pill = this.ui.pillRect?.() ?? null;
 		if (!pill) return false;
 		const word = this.wordRect(s);
 		return !!word && word.bottom > pill.top && word.top < pill.bottom && word.right > pill.left && word.left < pill.right;
+	}
+
+	/** The spoken word's lines are in the pill's band. Columns keep a word's height while another page shows. */
+	private inPillBand(s: Session): boolean {
+		const pill = this.ui.pillRect?.() ?? null;
+		if (!pill) return false;
+		const word = this.wordRect(s);
+		return !!word && word.bottom > pill.top && word.top < pill.bottom;
 	}
 
 	private showVoiceSpine(s: Session): void {
@@ -1611,7 +1692,10 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 
 	/** Following comes back when the user's page shows the spoken word. */
 	private relock(s: Session): void {
-		if (!s.following && this.voiceVisible(s)) s.following = true;
+		if (s.following || !this.voiceVisible(s)) return;
+		s.following = true;
+		// The user turned to the page whose spoken word is under the pill: do not push it away again.
+		s.noPushOn = this.underPill(s) ? this.host.place()?.spread ?? null : null;
 	}
 
 	private updateAway(s: Session): void {
@@ -1703,7 +1787,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		return s.status === "paused" && s.point ? chunkToPos(s.plan.chunks[s.point.index], s.point.char) : s.wordPos;
 	}
 
-	/** `fromTick`: the 15 s save while playing, which only writes this device's lastStop. */
+	/** `fromTick`: the 15 s save while playing, which only writes this device's lastStop. The once-a-minute
+	 *  save behind a page that cannot follow passes false, so the book position moves too. */
 	private saveLastStop(s: Session, fromTick = false): void {
 		if (!s.path) return;
 		const pos = this.stopPos(s);
@@ -1751,6 +1836,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	private startTick(): void {
 		if (this.tickTimer !== null) return;
 		this.lastTickAt = null;
+		this.recordLeftMs = RECORD_EVERY_MS;
 		this.tickTimer = window.setInterval(() => {
 			const s = this.session;
 			if (!s || !this.alive(s) || s.status !== "playing") {
@@ -1762,9 +1848,13 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			const dt = this.lastTickAt === null ? TICK_MS : clamp(now - this.lastTickAt, 0, MAX_TICK_GAP_MS);
 			this.lastTickAt = now;
 			this.saveLeftMs -= dt;
-			if (this.saveLeftMs <= 0) {
+			// The page cannot follow: once a minute the save also moves the book position, in case Obsidian is ended.
+			this.recordLeftMs = documentHidden() || s.behind ? this.recordLeftMs - dt : RECORD_EVERY_MS;
+			const record = this.recordLeftMs <= 0;
+			if (this.saveLeftMs <= 0 || record) {
 				this.saveLeftMs = SAVE_EVERY_MS;
-				this.saveLastStop(s, true);
+				if (record) this.recordLeftMs = RECORD_EVERY_MS;
+				this.saveLastStop(s, !record);
 			}
 			if (this.sleep.kind !== "minutes") return;
 			const minutesBefore = Math.ceil(this.sleepLeftMs / 60_000);

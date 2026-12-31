@@ -58,7 +58,7 @@ const TEXT = {
 	formatDesc: "Auto asks for MP3.",
 	testDesc: "Hear the voice and speed you've chosen.",
 	speedDesc: "0.5× to 3×. System voices on iPhone and iPad stop near 2×.",
-	autoTurnDesc: "Pages follow the voice. Turning a page yourself pauses this until you choose Return.",
+	autoTurnDesc: "Pages follow the voice. If you turn a page yourself, they follow again when the voice reaches your page, or when you choose Return.",
 	highlightDesc: "What is marked on the page while it is read.",
 	footnoteDesc: "Leave out footnote and endnote text. Note numbers in the text are always skipped.",
 	skipDesc: "How far skip back and skip forward move.",
@@ -144,6 +144,8 @@ class ReadAloudPage {
 	draw(focusKey: string | null): void {
 		const el = this.el;
 		if (!el.isConnected && focusKey !== null) return;
+		// A re-draw follows a voice change. A sample still loading belongs to the old voice.
+		if (focusKey !== null) stopSample();
 		el.empty();
 		el.addClass("tmr-tts-settings");
 		this.pendingFocus = focusKey;

@@ -63,7 +63,13 @@ export function obsidianDom(): DomWorld {
 	els.instanceOf = function (this: HTMLElement, type: { prototype: unknown }): boolean {
 		return Object.prototype.isPrototypeOf.call(type.prototype, this);
 	};
-	els.focus = function (this: HTMLElement): void { setActive(this); };
+	// As in a browser: an element that is not rendered (tmr-hidden is display: none) or is disabled takes no focus.
+	const notRendered = (el: Element): boolean => {
+		for (let n: Element | null = el; n; n = n.parentElement) if (n.classList.contains("tmr-hidden")) return true;
+		return false;
+	};
+	const unfocusable = (el: HTMLElement): boolean => notRendered(el) || el.hasAttribute("disabled");
+	els.focus = function (this: HTMLElement): void { if (!unfocusable(this)) setActive(this); };
 	els.blur = function (this: HTMLElement): void { if (active === this) active = null; };
 	els.getBoundingClientRect = function (): DOMRect {
 		const r = { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON: () => ({}) };
@@ -71,7 +77,7 @@ export function obsidianDom(): DomWorld {
 	};
 	Object.defineProperty(proto, "doc", { configurable: true, get: () => document });
 	Object.defineProperty(proto, "win", { configurable: true, get: () => window });
-	Object.defineProperty(document, "activeElement", { configurable: true, get: () => (active && active.isConnected ? active : document.body) });
+	Object.defineProperty(document, "activeElement", { configurable: true, get: () => (active && active.isConnected && !notRendered(active) ? active : document.body) });
 	(window as unknown as { getComputedStyle: () => unknown }).getComputedStyle = () => ({ visibility: "visible", display: "block" });
 
 	return {

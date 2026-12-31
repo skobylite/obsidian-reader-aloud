@@ -708,3 +708,23 @@ test("TST-11: a foreign canceled error (Safari, iOS) pauses with cause external 
 	assert.deepEqual(events.slice(-1), [["paused", 81, "external"]]);
 	assert.deepEqual(engine.pause(), { char: 17, resumable: false });
 });
+
+test("no voices (Linux without speech-dispatcher): a speech that never starts reports setup, not engine", () => {
+	const { clock, synth, engine } = setup({ os: "linux", mobile: false, phone: false });
+	synth.voices = [];
+	const r = recorder();
+	engine.speak({ chunk: chunk(TEXT), fromChar: 0, rate: 1, volume: 0, token: 90 }, r.cb);
+	clock.advance(30000);
+	const last = r.events[r.events.length - 1];
+	assert.deepEqual(last.slice(0, 3), ["error", 90, "setup"]);
+	assert.match(String(last[3]), /No system voices/);
+});
+
+test("no voices: a synthesis error reports setup, not engine", () => {
+	const { synth, engine } = setup({ os: "linux", mobile: false, phone: false });
+	synth.voices = [];
+	const r = recorder();
+	engine.speak({ chunk: chunk(TEXT), fromChar: 0, rate: 1, volume: 0, token: 91 }, r.cb);
+	synth.error("synthesis-failed");
+	assert.deepEqual(r.events[r.events.length - 1].slice(0, 3), ["error", 91, "setup"]);
+});
