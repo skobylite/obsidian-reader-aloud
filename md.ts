@@ -991,7 +991,7 @@ function isCut(tokens: Token[], i: number): boolean {
 /** Pieces start at each cut. A piece opens a new document only when the current one holds
  *  DOC_MIN characters of source and the piece PIECE_MIN, so a boundary depends only on the text
  *  before it and the piece after it: text added at the end never moves an earlier one.
- *  Footnote definitions go to the document of their first reference. */
+ *  Footnote definitions go to the document of their first reference; one that nothing shown refers to is left out. */
 function splitDocuments(tokens: Token[], src: string): NoteDoc[] {
 	const notes = footnoteDefs(tokens);
 	const body = notes.body;
@@ -1014,8 +1014,6 @@ function splitDocuments(tokens: Token[], src: string): NoteDoc[] {
 	const docs = starts.map((s, n) => ({ href: `doc-${n}.xhtml`, tokens: body.slice(s, n + 1 < starts.length ? starts[n + 1] : body.length) }));
 	const taken = new Set<number>();
 	const ids = docs.map((d) => footnotesFor(d.tokens, notes.defs, taken));
-	// Every definition has a reference; this only keeps one that has none from being lost.
-	ids[ids.length - 1].push(...Array.from(notes.defs.keys()).filter((n) => !taken.has(n)));
 	docs.forEach((d, n) => d.tokens.push(...footnoteBlock(ids[n], notes)));
 	return docs;
 }

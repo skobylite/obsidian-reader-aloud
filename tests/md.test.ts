@@ -1314,3 +1314,17 @@ test("R-CONV-03 an embed alone in a footnote definition keeps the footnote's mar
 	assertFootnoteLinks(own);
 	assert.deepEqual(spoken(own), ["Text.", "After."]);
 });
+
+test("R-CONV-04 a footnote that only an unreferenced definition refers to is not shown", async () => {
+	for (const text of ["Text.\n\n[^1]: Def one [^2].\n\n[^2]: Def two.", "Text.\n\n[^1]: Def one\n^[lazy inline]"]) {
+		const c = await convert(text);
+		assert.doesNotMatch(c.chapters[0].html, /doc-endnotes|doc-backlink/, text);
+	}
+	const chain = await convert("Text[^1].\n\n[^1]: Def one [^2].\n\n[^2]: Def two.");
+	assert.deepEqual(Array.from(chain.chapters[0].root.querySelectorAll("li"), (li) => li.id), ["md-fn1", "md-fn2"]);
+	assertFootnoteLinks(chain);
+	const places = await convert("# H[^1]\n\n| a |\n|---|\n| b[^2] |\n\n- item[^3]\n\n> [!note] t\n> c[^4]\n\nInline^[here].\n\n![[N]]\n\n[^1]: one\n[^2]: two\n[^3]: three\n[^4]: four",
+		new Map([["N.md", "Embedded.[^1]\n\n[^1]: its own."]]));
+	assert.equal(places.chapters[0].root.querySelectorAll("li[id^=md-fn]").length, 6);
+	assertFootnoteLinks(places);
+});
