@@ -727,28 +727,41 @@ export function rangeOf(block: BlockDom, start: number, end: number): Range | nu
 	let e = snapToGrapheme(block.text, Math.max(0, Math.min(end, len)), true);
 	if (e <= s) return null;
 
-	let startNode: Text | null = null;
-	let startOff = 0;
-	for (const run of block.runs) {
+	const runs = block.runs;
+	// Runs are in text order and touch: a binary search finds the first run that ends after s.
+	let lo = 0;
+	let hi = runs.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >> 1;
+		if (runs[mid].end <= s) lo = mid + 1;
+		else hi = mid;
+	}
+	let first = -1;
+	for (let i = lo; i < runs.length; i++) {
+		const run = runs[i];
 		if (run.end <= s || !run.node) continue;
 		s = Math.max(s, run.start);
 		if (s >= e) return null;
-		startNode = run.node;
-		startOff = run.nodeStart + (s - run.start);
+		first = i;
 		break;
 	}
+	if (first < 0) return null;
+	const startRun = runs[first];
+	const startNode = startRun.node;
 	if (!startNode) return null;
-	let endNode: Text | null = null;
-	let endOff = 0;
-	for (let i = block.runs.length - 1; i >= 0; i--) {
-		const run = block.runs[i];
-		if (run.start >= e || !run.node) continue;
-		e = Math.min(e, run.end);
-		endNode = run.node;
-		endOff = run.nodeStart + (e - run.start);
-		break;
+	const startOff = startRun.nodeStart + (s - startRun.start);
+	// Runs are in text order: the end run is the last run with a node that starts before e. Walk on from
+	// the start run, which is one of them, so a short range does not pass every run to the block's end.
+	let last = first;
+	for (let i = first + 1; i < runs.length && runs[i].start < e; i++) {
+		if (runs[i].node) last = i;
 	}
-	if (!endNode || e <= s) return null;
+	const endRun = runs[last];
+	const endNode = endRun.node;
+	if (!endNode) return null;
+	e = Math.min(e, endRun.end);
+	const endOff = endRun.nodeStart + (e - endRun.start);
+	if (e <= s) return null;
 	if (!attached(block, startNode, startOff) || !attached(block, endNode, endOff)) return null;
 	try {
 		const range = block.el.ownerDocument.createRange();

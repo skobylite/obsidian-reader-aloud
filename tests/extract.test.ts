@@ -643,3 +643,120 @@ test("C1-LOGIC-3 a preface that ends with its own loose-layout notes is still re
 		assert.ok(extract(spine(notesFile)).every((b) => b.skipped === "footnote"), `${name}: notes file`);
 	}
 });
+
+/* ── Z-POS-2: rangeOf finds the end run by walking forward ───────────────── */
+
+/** A made-up block over fake text nodes: every node holds its run's text at nodeStart, and is in the block. */
+interface ZRange { sn: unknown; so: number; en: unknown; eo: number }
+function zBlock(text: string, runs: BlockDom["runs"]): BlockDom {
+	const doc = {
+		createRange: () => {
+			const r = { sn: null as unknown, so: 0, en: null as unknown, eo: 0,
+				setStart(n: unknown, o: number) { r.sn = n; r.so = o; },
+				setEnd(n: unknown, o: number) { r.en = n; r.eo = o; } };
+			return r;
+		},
+	};
+	const el = { ownerDocument: doc, contains: () => true };
+	return { key: "b0", spine: 0, text, runs, el } as unknown as BlockDom;
+}
+
+/** The rangeOf of 80a533b for ASCII text (no grapheme snapping), kept as the reference. */
+function oldRangeOf(block: BlockDom, start: number, end: number): ZRange | null {
+	const len = block.text.length;
+	let s = Math.max(0, Math.min(start, len));
+	let e = Math.max(0, Math.min(end, len));
+	if (e <= s) return null;
+	let sn: unknown = null;
+	let so = 0;
+	for (const run of block.runs) {
+		if (run.end <= s || !run.node) continue;
+		s = Math.max(s, run.start);
+		if (s >= e) return null;
+		sn = run.node;
+		so = run.nodeStart + (s - run.start);
+		break;
+	}
+	if (!sn) return null;
+	let en: unknown = null;
+	let eo = 0;
+	for (let i = block.runs.length - 1; i >= 0; i--) {
+		const run = block.runs[i];
+		if (run.start >= e || !run.node) continue;
+		e = Math.min(e, run.end);
+		en = run.node;
+		eo = run.nodeStart + (e - run.start);
+		break;
+	}
+	if (!en || e <= s) return null;
+	return { sn, so, en, eo };
+}
+
+function zPlain(range: Range | null): ZRange | null {
+	if (!range) return null;
+	const r = range as unknown as ZRange;
+	return { sn: r.sn, so: r.so, en: r.en, eo: r.eo };
+}
+
+test("Z-POS-2 rangeOf gives the same start and end as the old rangeOf on random run lists", () => {
+	let seed = 777;
+	const rand = (n: number): number => {
+		seed = (seed * 1103515245 + 12345) % 2147483648;
+		return seed % n;
+	};
+	let compared = 0;
+	for (let world = 0; world < 300; world++) {
+		const runs: BlockDom["runs"] = [];
+		let at = 0;
+		const count = 1 + rand(12);
+		for (let i = 0; i < count; i++) {
+			// Empty runs, runs of one character and longer ones; some synthetic (no node).
+			const len = [0, 1, 1, 2, 3, 5, 9][rand(7)];
+			const synthetic = rand(3) === 0;
+			const nodeStart = rand(4);
+			const node = synthetic ? null : ({ data: "x".repeat(nodeStart + len + 2) } as unknown as Text);
+			runs.push({ node, nodeStart: node ? nodeStart : 0, start: at, end: at + len });
+			at += len;
+		}
+		const block = zBlock("a".repeat(at), runs);
+		for (let s = 0; s <= at + 1; s++) {
+			for (let e = 0; e <= at + 1; e++) {
+				assert.deepEqual(zPlain(rangeOf(block, s, e)), oldRangeOf(block, s, e), `world ${world} [${s}, ${e})`);
+				compared++;
+			}
+		}
+	}
+	assert.ok(compared > 10000, `compared ${compared}`);
+});
+
+test("Z-POS-2 a short range from every sentence of a paragraph with an inline word in each reads the runs in a straight line", () => {
+	const reads = (n: number): number => {
+		// Sentence i is "Aaaa " in the outer text node, "em" in its own node, then " bbbb cccc. ": 3n runs.
+		const outer = { data: "y".repeat(25 * n) } as unknown as Text;
+		const runs: BlockDom["runs"] = [];
+		const starts: number[] = [];
+		let at = 0;
+		for (let i = 0; i < n; i++) {
+			starts.push(at);
+			runs.push({ node: outer, nodeStart: at, start: at, end: at + 5 });
+			runs.push({ node: { data: "em" } as unknown as Text, nodeStart: 0, start: at + 5, end: at + 7 });
+			runs.push({ node: outer, nodeStart: at + 7, start: at + 7, end: at + 19 });
+			at += 19;
+		}
+		let count = 0;
+		const counted = new Proxy(runs, {
+			get(target, prop, receiver) {
+				if (typeof prop === "string" && /^[0-9]+$/.test(prop)) count++;
+				return Reflect.get(target, prop, receiver) as unknown;
+			},
+		});
+		const block = zBlock("Aaaa em bbbb cccc. ".repeat(n).slice(0, at), counted);
+		for (const st of starts) assert.ok(rangeOf(block, st, st + 64), `range at ${st}`);
+		return count;
+	};
+	const [a, b, c] = [1000, 2000, 4000].map(reads);
+	// The rangeOf of 80a533b read about 2i runs for the start of sentence i, and the walk from the back passes
+	// every run after the probe: about 3n reads a call, so 4 times the reads for each doubling.
+	assert.ok(b / a < 2.3 && c / b < 2.3, `reads: ${a}, ${b}, ${c}`);
+	assert.ok(c < 40 * 4000, `reads for 4,000 sentences: ${c}`);
+});
