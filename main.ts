@@ -2102,8 +2102,17 @@ export class ReaderView extends ItemView {
 	reloadIfChanged(): void {
 		// A released or restoring tab reads the file again on its own; a second load would race it.
 		if (!this.isNote || this.released || this.restoring) return;
-		const file = this.currentFile;
+		const held = this.currentFile;
+		if (!held) return;
+		// Deleted and made again at the same path (restored from the trash, or a sync tool's delete and create):
+		// a new TFile, and the stamp of the old one never changes. Deleted and not made again: the old text stays.
+		const file = this.app.vault.getFileByPath(held.path);
 		if (!file) return;
+		if (file !== held) {
+			this.currentFile = file;
+			this.reloadInPlace(file);
+			return;
+		}
 		// The note's text holds the text of the notes it embeds: an edit to one of them counts too.
 		const changed = stampOf(file) !== this.noteStamp
 			|| Array.from(this.noteEmbeds).some(([path, stamp]) => stampAt(this.app, path) !== stamp)

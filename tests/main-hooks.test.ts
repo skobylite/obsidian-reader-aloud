@@ -521,11 +521,16 @@ test("MD-H7: opening a note already in a tab reloads it only when it changed, an
 	const now = new Map([["E.md", "5"]]);
 	const stampAt = (_app: unknown, path: string) => now.get(path) ?? "gone";
 	const reloads: unknown[] = [];
-	const view = (o: Record<string, unknown>) => ({
-		isNote: true, released: false, restoring: null, book: null, noteStamp: "1", noteEmbeds: new Map([["E.md", "5"]]), app: {},
-		noteLinks: new Map<string, string | null>([["photo.png", "A/photo.png"], ["Later", null]]),
-		currentFile: { path: "n.md", stat: { mtime: 2 } }, reloadInPlace: (f: unknown) => reloads.push(f), ...o,
-	});
+	// LAST-3: reloadIfChanged looks the note up again by its path; here the vault holds the tab's own file.
+	const view = (o: Record<string, unknown>) => {
+		const v = {
+			isNote: true, released: false, restoring: null, book: null, noteStamp: "1", noteEmbeds: new Map([["E.md", "5"]]), app: {},
+			noteLinks: new Map<string, string | null>([["photo.png", "A/photo.png"], ["Later", null]]),
+			currentFile: { path: "n.md", stat: { mtime: 2 } } as unknown, reloadInPlace: (f: unknown) => reloads.push(f), ...o,
+		};
+		v.app = { vault: { getFileByPath: (p: string) => (p === "n.md" ? v.currentFile : null) } };
+		return v;
+	};
 	reload.call(view({ released: true }), stampOf, stampAt);
 	reload.call(view({ restoring: Promise.resolve() }), stampOf, stampAt);
 	reload.call(view({ noteStamp: "2" }), stampOf, stampAt);
@@ -897,7 +902,9 @@ test("R-TEST-3: the real stampOf changes with the note's time or size, and reloa
 
 	const reload = compileFunction(inner("\treloadIfChanged(): void {"), ["stampOf", "stampAt", "linkTarget"]) as (stampOf: unknown, stampAt: unknown, linkTarget?: unknown) => void;
 	let reloads = 0;
-	const note = file(1, 2);
+	// LAST-3: the open note is in the vault at its path, so reloadIfChanged finds the same file.
+	const note = { path: "n.md", ...file(1, 2) };
+	files.set("n.md", note);
 	const view = { isNote: true, released: false, restoring: null, app, currentFile: note, noteStamp: stampOf(note),
 		noteEmbeds: new Map([["E.md", stampAt(app, "E.md")]]), noteLinks: new Map(), reloadInPlace: () => reloads++ };
 	reload.call(view, stampOf, stampAt);
@@ -909,4 +916,60 @@ test("R-TEST-3: the real stampOf changes with the note's time or size, and reloa
 	files.set("E.md", file(4, 9));
 	reload.call(view, stampOf, stampAt);
 	assert.equal(reloads, 2, "an embedded note grew");
+});
+
+test("LAST-3: a note deleted and made again at the same path reloads once in its open tab, with the new file", () => {
+	const reload = compileFunction(inner("\treloadIfChanged(): void {"), ["stampOf", "stampAt", "linkTarget"]) as (stampOf: unknown, stampAt: unknown, linkTarget: unknown) => void;
+	const stampOf = (f: { stat: { mtime: number; size: number } }) => `${f.stat.mtime}:${f.stat.size}`;
+	const stampAt = () => "gone";
+	const linkTarget = () => null;
+	type File = { path: string; extension: string; stat: { mtime: number; size: number } };
+	const vault = new Map<string, File>();
+	const lookups: string[] = [];
+	const make = (file: File, isNote = true) => {
+		const reloads: File[] = [];
+		const view = {
+			isNote, released: false, restoring: null, currentFile: file, noteStamp: stampOf(file), noteEmbeds: new Map(), noteLinks: new Map(),
+			app: { vault: { getFileByPath: (p: string) => { lookups.push(p); return vault.get(p) ?? null; } } },
+			reloadInPlace: (f: File) => reloads.push(f),
+		};
+		return { view, reloads, run: () => reload.call(view, stampOf, stampAt, linkTarget) };
+	};
+	// (a) The vault holds a new TFile at the same path, even one with the same time and size.
+	const old: File = { path: "Notes/a.md", extension: "md", stat: { mtime: 1, size: 10 } };
+	const remade: File = { path: "Notes/a.md", extension: "md", stat: { mtime: 1, size: 10 } };
+	vault.set(old.path, remade);
+	const a = make(old);
+	a.run();
+	assert.equal(a.reloads.length, 1, "one reload");
+	assert.equal(a.reloads[0], remade, "of the new file");
+	assert.equal(a.view.currentFile, remade, "the tab holds the new file");
+	a.view.noteStamp = stampOf(remade);
+	a.run();
+	assert.equal(a.reloads.length, 1, "a second call does nothing");
+	// (b) Deleted and not made again: no reload, no error, the old text stays.
+	vault.clear();
+	const b = make({ path: "Notes/b.md", extension: "md", stat: { mtime: 1, size: 10 } });
+	assert.doesNotThrow(() => b.run());
+	assert.equal(b.reloads.length, 0);
+	assert.equal(b.view.currentFile.path, "Notes/b.md");
+	// (c) Renamed: the same object at its new path. Unchanged: no reload; edited: reloads the same object.
+	const moved: File = { path: "Moved/c.md", extension: "md", stat: { mtime: 1, size: 10 } };
+	vault.set(moved.path, moved);
+	const c = make(moved);
+	c.run();
+	assert.equal(c.reloads.length, 0, "a rename alone does not reload");
+	moved.stat.size = 11;
+	c.run();
+	assert.deepEqual(c.reloads, [moved], "an edit after the rename reloads, as before");
+	assert.equal(c.view.currentFile, moved);
+	// (d) A book tab: untouched, the vault is not even asked.
+	lookups.length = 0;
+	const book: File = { path: "Books/d.epub", extension: "epub", stat: { mtime: 1, size: 10 } };
+	vault.set(book.path, { ...book });
+	const d = make(book, false);
+	d.run();
+	assert.equal(d.reloads.length, 0);
+	assert.equal(d.view.currentFile, book);
+	assert.deepEqual(lookups, []);
 });
