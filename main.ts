@@ -1890,9 +1890,10 @@ export class ReaderView extends ItemView {
 	}
 
 	private restoreReleased(): Promise<void> {
-		const file = this.currentFile;
 		if (this.restoring) return this.restoring;
-		if (!this.released || !file) return Promise.resolve();
+		if (!this.released || !this.currentFile) return Promise.resolve();
+		const file = this.liveFile(); // reader-aloud
+		if (!file) return Promise.resolve();
 		this.released = false;
 		this.restoring = this.loadFile(file, this.savedStart(file.path))
 			.finally(() => { this.restoring = null; });
@@ -2066,14 +2067,14 @@ export class ReaderView extends ItemView {
 			this.adoptCapitals();
 			return;
 		}
-		this.reloadInPlace(file);
+		this.reloadInPlace(this.liveFile() ?? file); // reader-aloud
 	}
 
 	syncPageFlow(): void {
 		this.syncStacked();
 		const file = this.currentFile;
 		if (!file || !this.book || this.released || this.restoring) return;
-		if (verticalPagesOn(this.app) !== this.verticalPages) this.reloadInPlace(file);
+		if (verticalPagesOn(this.app) !== this.verticalPages) this.reloadInPlace(this.liveFile() ?? file); // reader-aloud
 	}
 
 	private syncStacked(): void {
@@ -2096,6 +2097,17 @@ export class ReaderView extends ItemView {
 	/** A Markdown note, not a book: annotations, bookmarks and chapter initials are off. */
 	get isNote(): boolean {
 		return this.currentFile?.extension === "md";
+	}
+
+	/** reader-aloud: the file this tab holds, for a note looked up again by its path first. Deleted and made
+	 *  again at the same path (restored from the trash, or a sync tool's delete and create) is a new TFile, which
+	 *  the tab then holds. A book, a note that is gone, or a rename (the same object): the held file. */
+	private liveFile(): TFile | null {
+		const held = this.currentFile;
+		if (!held || !this.isNote) return held;
+		const live = this.app.vault.getFileByPath(held.path);
+		if (live && live !== held) this.currentFile = live;
+		return this.currentFile;
 	}
 
 	/** Opening a note that is already in this tab again shows its edits, at the same place. */
@@ -7027,7 +7039,7 @@ export class ReaderView extends ItemView {
 	}
 
 	private async moveToMainWindow(): Promise<void> {
-		const file = this.currentFile;
+		const file = this.liveFile(); // reader-aloud
 		if (!file) return;
 		const { workspace } = this.app;
 		const mainLeaf = workspace.getMostRecentLeaf(workspace.rootSplit);

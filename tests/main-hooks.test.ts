@@ -712,6 +712,7 @@ test("L-PHONE-2-01: opening a note whose tab was released brings it back at once
 	const cleared: unknown[] = [];
 	const win = { clearTimeout: (t: unknown) => cleared.push(t), setTimeout: () => assert.fail("a shown tab starts no release timer") };
 	const restore = compileFunction(inner("\tprivate restoreReleased(): Promise<void> {"), []) as () => Promise<void>;
+	const live = compileFunction(inner("\tprivate liveFile(): TFile | null {"), []) as () => unknown;
 	const loads: string[] = [];
 	const shown: string[] = [];
 	const view = (o: Record<string, unknown>) => {
@@ -724,6 +725,10 @@ test("L-PHONE-2-01: opening a note whose tab was released brings it back at once
 		};
 		v.syncHiddenRelease = () => sync.call(v, 60_000, win);
 		v.restoreReleased = () => restore.call(v);
+		// Z-UI-1: restoreReleased looks the note up again by its path; here the vault holds the tab's own file.
+		v.isNote = true;
+		v.app = { vault: { getFileByPath: () => v.currentFile } };
+		v.liveFile = () => live.call(v);
 		return v;
 	};
 	const released = view({ released: true });
@@ -972,6 +977,108 @@ test("LAST-3: a note deleted and made again at the same path reloads once in its
 	d.run();
 	assert.equal(d.reloads.length, 0);
 	assert.equal(d.view.currentFile, book);
+	assert.deepEqual(lookups, []);
+});
+
+test("Z-UI-1: a released note tab restores with the new file after a delete and create at the same path", async () => {
+	const restoreSrc = inner("\tprivate restoreReleased(): Promise<void> {");
+	const liveSrc = inner("\tprivate liveFile(): TFile | null {");
+	const reloadSrc = inner("\treloadIfChanged(): void {");
+	const syncCapitalsSrc = inner("\tsyncCapitals(): void {");
+	const syncPageFlowSrc = inner("\tsyncPageFlow(): void {");
+	const moveSrc = inner("\tprivate async moveToMainWindow(): Promise<void> {");
+	type File = { path: string; extension: string; stat: { mtime: number; size: number } };
+	const stampOf = (f: File) => `${f.stat.mtime}:${f.stat.size}`;
+	const vault = new Map<string, File>();
+	const lookups: string[] = [];
+	const make = (file: File) => {
+		const loads: File[] = [];
+		const reloads: File[] = [];
+		const opened: File[] = [];
+		const view = {
+			released: true, restoring: null as Promise<void> | null, book: null as unknown, currentFile: file,
+			noteStamp: "", noteEmbeds: new Map(), noteLinks: new Map(), capitalLayout: "a", capitalFamily: "f", verticalPages: false,
+			get isNote() { return this.currentFile.extension === "md"; },
+			app: { vault: { getFileByPath: (p: string) => { lookups.push(p); return vault.get(p) ?? null; } },
+				workspace: { rootSplit: {}, getMostRecentLeaf: () => null, setActiveLeaf: () => undefined,
+					getLeaf: () => ({ openFile: async (f: File) => { opened.push(f); } }) } },
+			leaf: { detach: () => undefined },
+			savedStart: (path: string) => ({ path }),
+			loadFile(f: File) { loads.push(f); this.noteStamp = stampOf(f); this.book = "book"; return Promise.resolve(); },
+			reloadInPlace: (f: File) => reloads.push(f),
+			liveFile(): File | null { return (compileFunction(liveSrc) as () => File | null).call(this); },
+			restoreReleased(): Promise<void> { return (compileFunction(restoreSrc) as () => Promise<void>).call(this); },
+			reloadIfChanged(): void {
+				(compileFunction(reloadSrc, ["stampOf", "stampAt", "linkTarget"]) as (a: unknown, b: unknown, c: unknown) => void)
+					.call(this, stampOf, () => "gone", () => null);
+			},
+			bookCapitals: () => ({ layout: "b", family: "f" }),
+			adoptCapitals: () => undefined, paintCapitals: () => undefined, syncStacked: () => undefined,
+			syncCapitals(): void { (compileFunction(syncCapitalsSrc) as () => void).call(this); },
+			syncPageFlow(): void {
+				(compileFunction(syncPageFlowSrc, ["verticalPagesOn"]) as (v: unknown) => void).call(this, () => true);
+			},
+			moveToMainWindow(): Promise<void> {
+				return (compileFunction(`return (async () => {${moveSrc}\n})();`) as () => Promise<void>).call(this);
+			},
+		};
+		return { view, loads, reloads, opened };
+	};
+	// (a) The vault holds a new TFile at the same path: one load, of the new file, which the tab then holds.
+	const old: File = { path: "Notes/a.md", extension: "md", stat: { mtime: 1, size: 10 } };
+	const remade: File = { path: "Notes/a.md", extension: "md", stat: { mtime: 2, size: 12 } };
+	vault.set(old.path, remade);
+	const a = make(old);
+	await a.view.restoreReleased();
+	assert.deepEqual(a.loads, [remade], "exactly one load, of the new file");
+	assert.equal(a.view.currentFile, remade, "the tab holds the new file");
+	assert.equal(a.view.released, false);
+	a.view.reloadIfChanged();
+	assert.equal(a.reloads.length, 0, "a later open does nothing more");
+	// A restore already in progress: returned as it is, no second load.
+	const busy = make(old);
+	const running = Promise.resolve();
+	busy.view.restoring = running;
+	assert.equal(busy.view.restoreReleased(), running);
+	assert.equal(busy.loads.length, 0);
+	// (b) Deleted and not made again: restores through the old object, with no error.
+	vault.clear();
+	const b = make({ path: "Notes/b.md", extension: "md", stat: { mtime: 1, size: 10 } });
+	await b.view.restoreReleased();
+	assert.equal(b.loads.length, 1);
+	assert.equal(b.loads[0].path, "Notes/b.md");
+	// (c) Renamed: the same object at its new path, so nothing changes.
+	const moved: File = { path: "Moved/c.md", extension: "md", stat: { mtime: 1, size: 10 } };
+	vault.set(moved.path, moved);
+	const c = make(moved);
+	await c.view.restoreReleased();
+	assert.deepEqual(c.loads, [moved]);
+	assert.equal(c.view.currentFile, moved);
+	// (d) A book tab: the vault is not asked, and the held file is loaded, as at 80a533b.
+	lookups.length = 0;
+	const book: File = { path: "Books/d.epub", extension: "epub", stat: { mtime: 1, size: 10 } };
+	vault.set(book.path, { ...book });
+	const d = make(book);
+	await d.view.restoreReleased();
+	assert.deepEqual(d.loads, [book]);
+	assert.deepEqual(lookups, []);
+	// (e) A page-flow or capital-layout reload, and a move to the main window, use the new file too.
+	vault.set(old.path, remade);
+	for (const run of [(v: ReturnType<typeof make>) => v.view.syncPageFlow(), (v: ReturnType<typeof make>) => v.view.syncCapitals()]) {
+		const e = make(old);
+		e.view.released = false;
+		e.view.book = "book";
+		run(e);
+		assert.deepEqual(e.reloads, [remade]);
+		assert.equal(e.view.currentFile, remade);
+	}
+	const m = make(old);
+	await m.view.moveToMainWindow();
+	assert.deepEqual(m.opened, [remade]);
+	const mb = make(book);
+	lookups.length = 0;
+	await mb.view.moveToMainWindow();
+	assert.deepEqual(mb.opened, [book]);
 	assert.deepEqual(lookups, []);
 });
 
