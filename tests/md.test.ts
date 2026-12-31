@@ -461,7 +461,7 @@ test("MD-13 maths follows Obsidian's rule for $: shown as its source, never spok
 	}
 });
 
-test("MD-14 tags are spoken without their #; not in code, links, headings, C# or issue#5", async () => {
+test("MD-14 tags are spoken without their #; not in code, links, C# or issue#5", async () => {
 	const { c, html } = await page("Read #reading and #area/topic, #2026-plan.\n#start of a line");
 	assert.deepEqual(spoken(c), ["Read reading and area/topic, 2026-plan.\nstart of a line"]);
 	assert.equal((html.match(/<span class="tmr-unspoken">#<\/span>/g) ?? []).length, 4, "the # is shown");
@@ -471,8 +471,9 @@ test("MD-14 tags are spoken without their #; not in code, links, headings, C# or
 		const { html: out } = await page(text);
 		assert.doesNotMatch(out, /tmr-unspoken/, text);
 	}
+	// Changed on purpose (ruling 11, L-DESK-3-01): a heading's tag is spoken without its #; the label shows it.
 	const heading = await page("## About #topic\n\n# Heading");
-	assert.deepEqual(spoken(heading.c), ["About #topic", "Heading"]);
+	assert.deepEqual(spoken(heading.c), ["About topic", "Heading"]);
 	assert.deepEqual(labels(toc(heading.c.nav)), ["About #topic", "Heading"]);
 });
 
@@ -1488,7 +1489,36 @@ test("R-CONV-05 a tag that opens a callout title, or sits in bold, italic or a h
 	}
 	assert.deepEqual(spoken(await convert("> [!note] A title\n> body")), ["A title", "body"]);
 	assert.deepEqual(spoken(await convert("> [!note] #tag title ^c1\n> body")), ["tag title", "body"], "an id on the title line (A8)");
-	assert.deepEqual(spoken(await convert("## About #topic")), ["About #topic"], "not in a heading");
+	// Changed on purpose (ruling 11, L-DESK-3-01): in a heading the tag rule applies too.
+	const heading = await page("## About #topic");
+	assert.deepEqual(spoken(heading.c), ["About topic"], "in a heading too");
+	assert.match(heading.html, /<h2 id="md-h0">About <span class="tmr-unspoken">#<\/span>topic<\/h2>/);
+});
+
+test("L-DESK-3-01 a #tag in a heading is spoken without its #; the Contents label keeps it", async () => {
+	const note = await convert("# Title\n\n## Weekly plan #todo\n\nText #tag here.");
+	assert.deepEqual(spoken(note), ["Title", "Weekly plan todo", "Text tag here."]);
+	assert.deepEqual(labels(toc(note.nav)), ["Title", "Weekly plan #todo"], "the label is shown as written");
+	const cases: [string, string[]][] = [
+		["## #todo list", ["todo list"]], ["## Ends with #done", ["Ends with done"]], ["## A **#bold** tag", ["A bold tag"]],
+		["Setext #tag\n===", ["Setext tag"]], ["Setext #two\n---", ["Setext two"]],
+		...[1, 2, 3, 4, 5, 6].map((n): [string, string[]] => [`${"#".repeat(n)} Level #l${n}`, [`Level l${n}`]]),
+	];
+	for (const [text, expected] of cases) assert.deepEqual(spoken(await convert(text)), expected, text);
+	const embedded = await convert("Before.\n\n![[Inner]]", new Map([["Inner.md", "## Inner #head\n\nBody."]]));
+	assert.ok(spoken(embedded).includes("Inner head"), "a heading inside an embedded note");
+	const cut = await convert(piece("## A #first", 12000) + piece("## B #second", 3000));
+	assert.deepEqual(openers(cut), ["h2 A #first", "h2 B #second"], "a heading with a tag is still a cut point");
+	assert.deepEqual(spoken(cut).filter((t) => t.length < 40), ["A first", "B second"]);
+	for (const text of ["## C# basics", "## See issue#5", "## Number #123", "## A word#tag", "## Not \\#draft"]) {
+		const { c, html } = await page(text);
+		assert.doesNotMatch(html, /tmr-unspoken/, text);
+		assert.equal(spoken(c)[0], text.slice(3).replace("\\", ""), text);
+	}
+	const sections = await convert("![[Other#Plan todo]]\n\n![[Other#plan, todo!]]", new Map([["Other.md", "## Plan #todo\n\nIn the plan."]]));
+	assert.deepEqual(spoken(sections).filter((t) => t === "In the plan.").length, 2, "A9 exact and loose section matches still find the heading");
+	const id = await page("## ^only-id");
+	assert.equal(id.root.querySelector("h2")?.textContent, "^only-id", "a heading that is only a block id keeps it as its text");
 });
 
 test("R-CONV-06 an escaped character is that character: no tag, task, callout, block id or line marker", async () => {

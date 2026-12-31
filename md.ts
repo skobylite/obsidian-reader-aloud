@@ -462,8 +462,8 @@ function inlineRules(state: StateCore, kids: Token[], opener: string): string[] 
 	sourceReferences(state, kids);
 	// Headings and table cells are not lines of text.
 	if (opener === "paragraph_open") lineMarkers(state, kids);
+	tags(state, kids);
 	if (!heading) {
-		tags(state, kids);
 		trimEnd(kids);
 		labelAndAddress(state, kids);
 	}
@@ -833,7 +833,7 @@ function addresses(state: StateCore, kids: Token[]): void {
 }
 
 /** `#tag` is spoken without its "#". Not a tag: a "#" after a letter ("C#", "issue#5"),
- *  in a link or a heading, or followed only by digits. */
+ *  in a link, or followed only by digits. A heading has tags too (ruling 11). */
 function tags(state: StateCore, kids: Token[]): void {
 	// Built once: a splice per tag would make a long paragraph quadratic.
 	const out: Token[] = [];
