@@ -1149,6 +1149,8 @@ test("A15 a block marker at the start of a line that did not become a block is s
 		["Text<br>- [x] after a break", ["Text\nafter a break"]],
 		["<p># One</p>\n<ul><li>- [ ] two</li></ul>", ["One", "two"]],
 		["<div>\nfirst\n> quoted\n1. one\n</div>", ["first quoted one"]],
+		["<p>x</p><p>## y</p>", ["x", "y"]],
+		["<div>Text <b>- not at a line start</b> and <i>## nor</i></div>", ["Text - not at a line start and ## nor"]],
 	];
 	for (const [text, expected] of lines) assert.deepEqual(spoken(await convert(text)), expected, text);
 	for (const { place, c } of await everywhere("Line one\n**3. three** and\n*## four*")) assert.deepEqual(said(c), ["Line one\nthree and\nfour"], place);
