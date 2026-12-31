@@ -126,7 +126,7 @@ export async function parseEpub(data: ArrayBuffer): Promise<EpubBook> {
 	return parseEpubZip(await JSZip.loadAsync(data));
 }
 
-async function parseEpubZip(zip: JSZip): Promise<EpubBook> {
+export async function parseEpubZip(zip: JSZip): Promise<EpubBook> {
 	const fs: EpubFS = {
 		readString: (p) => zip.file(p)!.async("string"),
 		exists: async (p) => zip.file(p) !== null,
