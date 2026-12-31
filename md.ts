@@ -58,7 +58,7 @@ const SCHEME = /^\s*(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
 const DOC_MIN = 12000;
 /** ...and the piece that would start the next one holds at least this much. */
 const PIECE_MIN = 3000;
-/** The source characters embeds may inline in all, at least: twice the note's own length when that is more. */
+/** The source characters repeated embeds may inline in all, at least: twice the note's own length when that is more. */
 const EMBED_BUDGET = 500000;
 
 /** Raw HTML tags kept, without their attributes. */
@@ -1247,17 +1247,23 @@ async function embedNotes(md: MarkdownIt, tokens: Token[], source: NoteSource, l
 		parsed.set(path, notes);
 		return notes;
 	};
+	// Only repeats are charged: the first part inlined from each note is free, every later part of it counts.
 	let budget = Math.max(2 * length, EMBED_BUDGET);
+	const inlined = new Set<string>();
 	// Footnote numbers of inlined notes follow the note's own, in reading order, so ids stay unique.
 	let footnotes = tokens.filter((t) => t.type === "footnote_open").length;
 	const shown = embeds.map((e) => {
 		const text = texts.get(e.path);
 		const notes = text == null ? null : parse(e.path, text);
-		const tokens = notes && budget > 0 ? notePart(notes, e.ref) : null;
-		const size = tokens ? sourceSize(tokens) : 0;
+		const repeat = inlined.has(e.path);
+		const tokens = notes && (!repeat || budget > 0) ? notePart(notes, e.ref) : null;
+		const size = tokens && repeat ? sourceSize(tokens) : 0;
 		// Over the budget, the embed is shown like a missing part: by its name.
 		const part = tokens && size <= budget ? { tokens: renumber(tokens, footnotes), footnotes: notes?.defs.size ?? 0 } : null;
-		if (part) budget -= size;
+		if (part) {
+			budget -= size;
+			inlined.add(e.path);
+		}
 		footnotes += part?.footnotes ?? 0;
 		return { e, text, part };
 	});

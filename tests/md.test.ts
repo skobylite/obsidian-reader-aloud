@@ -1336,6 +1336,27 @@ test("R-SEC-01 inlined embeds share one budget: a note that embeds itself stays 
 	assert.equal((part.match(/class="md-embed"/g) ?? []).length, 400);
 });
 
+test("N-FIX-2-01 the embed budget counts only repeats: one large note embedded once is inlined whole", async () => {
+	const big = "x ".repeat(299999) + "end of B.";
+	const once = await rawDocs("Intro\n\n![[B]]", new Map([["B.md", big]]));
+	assert.match(once, /<blockquote class="md-embed">/, "inlined");
+	assert.ok(once.includes("end of B."), "in full");
+	assert.doesNotMatch(once, /<p>B<\/p>/, "not shown by its name");
+
+	// A hub of three large notes, each embedded once, is inlined whole and in order.
+	const hub = new Map(Array.from({ length: 3 }, (_, i) => [`H${i}.md`, `${"y ".repeat(300000)}end of H${i}.`] as [string, string]));
+	const all = await rawDocs("![[H0]]\n\n![[H1]]\n\n![[H2]]", hub);
+	for (let i = 0; i < 3; i++) assert.ok(all.includes(`end of H${i}.`), `H${i} inlined`);
+
+	// The same large note embedded 1,000 times: the first is inlined, the repeats past the budget show the name.
+	const started = Date.now();
+	const many = await rawDocs("![[B]]\n\n".repeat(1000), new Map([["B.md", big]]));
+	assert.ok(Date.now() - started < 3000, `${Date.now() - started} ms`);
+	const inlined = (many.match(/class="md-embed"/g) ?? []).length;
+	assert.equal(inlined, 1, "only the first fits");
+	assert.equal((many.match(/<p>B<\/p>/g) ?? []).length, 999);
+});
+
 test("R-CONV-01 a Markdown link to a note whose text is its own address shows the text without .md", async () => {
 	const cases: [string, string][] = [
 		["[Plan.md](Plan.md)", "Plan"], ["[Market research.md](Market%20research.md)", "Market research"],
