@@ -1342,3 +1342,34 @@ test("R-CONV-05 a tag that opens a callout title, or sits in bold, italic or a h
 	assert.deepEqual(spoken(await convert("> [!note] #tag title ^c1\n> body")), ["tag title", "body"], "an id on the title line (A8)");
 	assert.deepEqual(spoken(await convert("## About #topic")), ["About #topic"], "not in a heading");
 });
+
+test("R-CONV-06 an escaped character is that character: no tag, task, callout, block id or line marker", async () => {
+	const tag = await page("Use \\#draft here");
+	assert.deepEqual(spoken(tag.c), ["Use #draft here"]);
+	assert.doesNotMatch(tag.html, /tmr-unspoken/);
+	const task = await page("- \\[ ] not a task");
+	assert.equal(task.root.querySelector("li")?.className, "");
+	assert.equal(task.root.querySelector("li")?.textContent, "[ ] not a task");
+	const callout = await page("> \\[!note] not a callout");
+	assert.equal(callout.root.querySelector("blockquote")?.className, "");
+	assert.deepEqual(spoken(callout.c), ["[!note] not a callout"]);
+	const id = await page("Price is 5 \\^abc");
+	assert.equal(id.root.querySelector("p")?.textContent, "Price is 5 ^abc");
+	const heading = await convert("## C\\# basics\n\nText.");
+	assert.deepEqual(labels(toc(heading.nav)), ["C# basics"]);
+	for (const [text, said] of [["\\- not a marker", "- not a marker"], ["\\# not a heading", "# not a heading"], ["\\> not a quote", "> not a quote"]]) {
+		const { c, html } = await page(text);
+		assert.deepEqual(spoken(c), [said], text);
+		assert.doesNotMatch(html, /tmr-unspoken/, text);
+	}
+	for (const [text, said] of [["a \\* b \\$ c \\= d \\~ e \\_ f", "a * b $ c = d ~ e _ f"], ["See https://a.org/x\\_y now", "See a.org now"]]) {
+		assert.deepEqual(spoken(await convert(text)), [said], text);
+	}
+	const code = await page("Code `\\#x` here");
+	assert.equal(code.root.querySelector("code")?.textContent, "\\#x");
+	assert.deepEqual(spoken(await convert("Use #draft and - [ ] x")), ["Use draft and - [ ] x"]);
+	const real = await page("- [ ] task\n\n> [!note] t\n> b\n\nPara. ^id1");
+	assert.equal(real.root.querySelector("li")?.className, "md-task");
+	assert.equal(real.root.querySelector("blockquote")?.className, "md-callout");
+	assert.doesNotMatch(real.html, /\^id1/);
+});

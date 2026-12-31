@@ -185,11 +185,13 @@ function createParser(ctx: RenderContext): MarkdownIt {
 	md.inline.ruler.before("link", "md_wikilink", wikilink);
 	md.inline.ruler.before("link", "md_comment", commentInline);
 	md.inline.ruler.before("link", "md_math", mathInline);
+	md.core.ruler.before("text_join", "md_escaped", escapedMarkers);
 	md.core.ruler.after("text_join", "md_obsidian", obsidianRules);
 
 	const rules = md.renderer.rules;
 	const esc = md.utils.escapeHtml;
 	rules.md_wikilink = (t, i) => esc(t[i].content);
+	rules.md_escaped = (t, i) => esc(t[i].content);
 	rules.md_unspoken = (t, i) => `<span class="${UNSPOKEN}">${esc(t[i].content)}</span>`;
 	rules.md_unspoken_open = () => `<span class="${UNSPOKEN}">`;
 	rules.md_unspoken_close = () => "</span>";
@@ -398,6 +400,17 @@ function mathInline(state: StateInline, silent: boolean): boolean {
 	if (!silent) state.push("md_math", "code", 0).content = content;
 	state.pos = end;
 	return true;
+}
+
+/** Characters whose escape (`\#`) must not start a tag, task box, callout, block id or line marker. */
+const ESCAPED = new Set(["#", "[", "^", "-", "*", "+", ">"]);
+
+/** An escaped character is that character (ruling 14): it gets a token of its own, so text_join does
+ *  not merge it into the text the Obsidian rules read. */
+function escapedMarkers(state: StateCore): void {
+	for (const t of state.tokens) {
+		for (const c of t.children ?? []) if (c.type === "text_special" && c.info === "escape" && ESCAPED.has(c.content)) c.type = "md_escaped";
+	}
 }
 
 /** The Obsidian additions, on the finished token stream. Code tokens are never touched. */
@@ -700,7 +713,7 @@ function links(state: StateCore, kids: Token[]): void {
 		}
 		const href = String(open.attrGet("href") ?? "");
 		const inner = kids.slice(k + 1, close);
-		const text = inner.map((c) => c.type === "text" ? c.content : "").join("");
+		const text = inner.map((c) => c.type === "text" || c.type === "md_escaped" ? c.content : "").join("");
 		const address = open.markup === "linkify" || open.markup === "autolink" || text === href
 			|| state.md.normalizeLink(text) === href;
 		if (WEB.test(href)) {
@@ -915,7 +928,7 @@ function labelAndAddress(state: StateCore, kids: Token[]): void {
 		if (t.type === "link_open") {
 			if (t.meta?.address !== true || addresses++ || kids.slice(closeOf(kids, k) + 1).some((c) => !isBlank(c))) return;
 			k = closeOf(kids, k);
-		} else if (t.type === "text") {
+		} else if (t.type === "text" || t.type === "md_escaped") {
 			label += t.content;
 		} else if (!FORMATTING.has(t.type)) {
 			return;
@@ -1373,7 +1386,7 @@ function contents(docs: NoteDoc[], title: string): TocEntry[] {
 
 function plainText(children: Token[]): string {
 	return children.map((c) => {
-		if (c.type === "text" || c.type === "code_inline" || c.type === "md_wikilink" || c.type === "md_unspoken") return c.content;
+		if (["text", "code_inline", "md_wikilink", "md_unspoken", "md_escaped"].includes(c.type)) return c.content;
 		return c.type === "softbreak" || c.type === "hardbreak" ? " " : "";
 	}).join("").replace(/\s+/g, " ").trim();
 }
