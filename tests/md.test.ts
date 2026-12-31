@@ -1249,6 +1249,41 @@ test("A15 a block marker at the start of a line that did not become a block is s
 	assert.ok(!(await page("<pre>\n## x\n- y\n</pre>")).html.includes("tmr-unspoken"), "never inside code in raw HTML");
 });
 
+test("A15 a task box after a number at the start of a wrapped line is shown but not spoken; the number is spoken (N-FIX-3-01)", async () => {
+	const para = await page("Para\n2. [ ] task");
+	assert.deepEqual(spoken(para.c), ["Para\n2. task"]);
+	assert.ok(para.html.includes('2. <span class="tmr-unspoken">[ ] </span>task'), "the box is shown");
+	const cases: [string, string[]][] = [
+		["<div>\n2. [ ] task\n</div>", ["2. task"]],
+		["Para\n10) [X] done", ["Para\n10) done"]],
+		["Para\n3) [x] done three", ["Para\n3) done three"]],
+		["Para\n4. [ ]", ["Para\n4."]],
+		["Para\n**2. [ ] task**", ["Para\n2. task"]],
+		["Para\n*5) [x] it*", ["Para\n5) it"]],
+		["Para  \n6. [ ] after a hard break", ["Para\n6. after a hard break"]],
+		["Para<br>7. [x] after br", ["Para\n7. after br"]],
+		["<p>x<br>\n8. [ ] in html</p>", ["x\n8. in html"]],
+		["<div>Para\n9) [X] in html div\n</div>", ["Para 9) in html div"]],
+		["> Line\n> 2. [ ] quoted", ["Line\n2. quoted"]],
+		["> [!note] T\n> Line\n> 2. [x] in callout", ["T", "Line\n2. in callout"]],
+	];
+	for (const [text, expected] of cases) assert.deepEqual(spoken(await convert(text)), expected, text);
+	const kept: [string, string][] = [
+		["Para\n2. [a] option", "Para\n2. [a] option"], ["Para\n2. [1] cite", "Para\n2. [1] cite"],
+		["Para\n2. \\[ ] x", "Para\n2. [ ] x"], ["Para\n2019. A year", "Para\n2019. A year"], ["Para\n3. three", "Para\n3. three"],
+		["Para\n10) tenth", "Para\n10) tenth"], ["Para\n`2. [ ] code`", "Para\n2. [ ] code"], ["Para\n2.[ ] tight", "Para\n2.[ ] tight"],
+	];
+	for (const [text, expected] of kept) {
+		const { c, html } = await page(text);
+		assert.deepEqual(spoken(c), [expected], text);
+		assert.doesNotMatch(html, /tmr-unspoken/, text);
+	}
+	const real = await page("1. [ ] x");
+	assert.equal(real.root.querySelector("li")?.getAttribute("data-task"), "todo", "1. [ ] x is still a task list");
+	assert.ok(!(await page("<pre>\n2. [ ] x\n</pre>")).html.includes("tmr-unspoken"), "never inside code in raw HTML");
+	assert.ok(!(await page("```\nPara\n2. [ ] x\n```")).html.includes("tmr-unspoken"), "never in a fence");
+});
+
 test("A15 never silences a number: a year, date, count or amount at the start of a wrapped line is spoken", async () => {
 	const cases: [string, string[]][] = [
 		["The project began in late\n2019. It grew quickly.", ["The project began in late\n2019. It grew quickly."]],

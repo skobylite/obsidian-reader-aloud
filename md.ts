@@ -32,6 +32,8 @@ const UNPAIRED = /~~|==|\[\[|\]\]|%%|\[\^[^\]\s]+\]/g;
  *  marker, each with a task box or not, or a task box alone. Shown, not spoken. A number such as
  *  "2019." is never a marker here: it is a year, a date or an amount, and it is spoken. */
 const LINE_MARKER = /^(?:(?:#{1,6}|[-*+>])[ \t]+(?:\[[ xX]\](?:[ \t]+|$))?|\[[ xX]\](?:[ \t]+|$))/;
+/** A number and a task box at the start of a line of text: the number (group 1) is spoken, the box (group 2) is not. */
+const NUMBER_BOX = /^(\d{1,9}[.)][ \t]+)(\[[ xX]\](?:[ \t]+|$))/;
 /** Link text that is an address between `++`, as Readwise writes it: space before, address, space after. */
 const PLUS_ADDRESS = /^(\s*)\+\+(https?:\/\/[^\s<>"'`]+?)\+\+(\s*)$/i;
 /** In the text of raw HTML: an address (group 1) or an unpaired marker. */
@@ -703,7 +705,10 @@ function htmlText(text: string, state: HtmlState): string {
 	});
 	const lines = text.split("\n").map((line, n) => {
 		const indent = /^[ \t]*/.exec(line)?.[0] ?? "";
-		const m = n > 0 || state.line ? LINE_MARKER.exec(line.slice(indent.length)) : null;
+		const start = n > 0 || state.line;
+		const m = start ? LINE_MARKER.exec(line.slice(indent.length)) : null;
+		const box = start && !m ? NUMBER_BOX.exec(line.slice(indent.length)) : null;
+		if (box) return `${indent}${box[1]}<span class="${UNSPOKEN}">${box[2]}</span>${rules(line.slice(indent.length + box[0].length))}`;
 		if (!m) return rules(line);
 		return `${indent}<span class="${UNSPOKEN}">${m[0]}</span>${rules(line.slice(indent.length + m[0].length))}`;
 	});
@@ -911,17 +916,21 @@ function lineIds(kids: Token[]): string[] {
 	return ids;
 }
 
-/** A block marker at the start of a line of a paragraph, also inside bold or italic, becomes an unspoken token. */
+/** A block marker at the start of a line of a paragraph, also inside bold or italic, becomes an unspoken token;
+ *  after a number only the task box does. */
 function lineMarkers(state: StateCore, kids: Token[]): void {
 	const out: Token[] = [];
 	let lineStart = true;
 	for (const t of kids) {
 		if (lineStart && t.type === "text" && t.content) {
 			const m = LINE_MARKER.exec(t.content);
-			if (m) {
+			const box = m ? null : NUMBER_BOX.exec(t.content);
+			const found = m ?? box;
+			if (found) {
 				const marker = new state.Token("md_unspoken", "", 0);
-				marker.content = m[0];
-				t.content = t.content.slice(m[0].length);
+				marker.content = box ? box[2] : found[0];
+				if (box) out.push(textToken(state, box[1]));
+				t.content = t.content.slice(found[0].length);
 				out.push(marker);
 			}
 		}
