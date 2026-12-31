@@ -147,6 +147,12 @@ function createParser(ctx: RenderContext): MarkdownIt {
 	md.linkify.set({ fuzzyLink: false, fuzzyEmail: false });
 	// Every href is parsed as a link: only web links stay links, the others become their text.
 	md.validateLink = () => true;
+	// Only fences are code: indented text is read as Markdown (indentedText), and an indented
+	// list line ends the paragraph or setext heading text above it (untilListLine).
+	md.block.ruler.at("code", indentedText());
+	for (const rule of md.block.ruler.__rules__) {
+		if (rule.name === "paragraph" || rule.name === "lheading") md.block.ruler.at(rule.name, untilListLine(rule.fn), { alt: rule.alt });
+	}
 	md.block.ruler.before("fence", "md_comment", commentBlock);
 	md.block.ruler.before("fence", "md_math_block", mathBlock, { alt: ["paragraph", "reference", "blockquote", "list"] });
 	md.inline.ruler.before("link", "md_wikilink", wikilink);
@@ -210,6 +216,55 @@ function lineText(state: StateBlock, line: number): string {
 /** Whether `line` is outside the container being parsed (a list item that has ended). */
 function leftContainer(state: StateBlock, line: number): boolean {
 	return state.sCount[line] < state.blkIndent && !state.isEmpty(line);
+}
+
+type BlockRule = (state: StateBlock, startLine: number, endLine: number, silent: boolean) => boolean;
+
+/** Deeper than this, indented text is a plain paragraph: a bound for pathological indentation. */
+const INDENT_DEPTH = 40;
+
+/** In place of CommonMark's indented code: the lines it would take are parsed as Markdown
+ *  with their common indentation removed, inside the block they are in. */
+function indentedText(): BlockRule {
+	let depth = 0;
+	return (state, startLine, endLine, silent) => {
+		if (state.afterReference && !silent) return false;
+		if (state.sCount[startLine] - state.blkIndent < 4 || depth >= INDENT_DEPTH) return false;
+		let last = startLine + 1;
+		for (let line = last; line < endLine; line++) {
+			if (state.isEmpty(line)) continue;
+			if (state.sCount[line] - state.blkIndent < 4) break;
+			last = line + 1;
+		}
+		if (silent) return true;
+		let common = Infinity;
+		for (let line = startLine; line < last; line++) if (!state.isEmpty(line)) common = Math.min(common, state.sCount[line]);
+		const blkIndent = state.blkIndent;
+		state.blkIndent = common;
+		depth++;
+		try {
+			state.md.block.tokenize(state, startLine, last);
+		} finally {
+			depth--;
+			state.blkIndent = blkIndent;
+		}
+		state.line = last;
+		return true;
+	};
+}
+
+// A list marker and a space: `-`, `*`, `+`, or one to nine digits with `.` or `)`.
+const LIST_LINE = /^(?:[-*+]|\d{1,9}[.)])[ \t]/;
+
+/** `rule` (paragraph or setext heading) with its text ending before a line indented four or more
+ *  columns that starts with a list marker, where CommonMark would continue the text lazily. */
+function untilListLine(rule: BlockRule): BlockRule {
+	return (state, startLine, endLine, silent) => {
+		if (silent) return rule(state, startLine, endLine, silent);
+		let end = startLine + 1;
+		while (end < endLine && !state.isEmpty(end) && !(state.sCount[end] - state.blkIndent >= 4 && LIST_LINE.test(lineText(state, end)))) end++;
+		return rule(state, startLine, end < endLine && !state.isEmpty(end) ? end : endLine, silent);
+	};
 }
 
 /** `%%` at the start of a block opens a comment that ends at a line ending in `%%`,

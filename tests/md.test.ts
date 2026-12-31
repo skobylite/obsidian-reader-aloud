@@ -409,7 +409,8 @@ test("MD-12 code is never rewritten by any rule", async () => {
 	const forms: [string, string][] = [
 		["```\n" + block + "\n```", block + "\n"],
 		["~~~js\n" + block + "\n~~~", block + "\n"],
-		["Before.\n\n" + lines.map((l) => "    " + l).join("\n"), block + "\n"],
+		// A10: indented text is no longer code; an indented fence still is.
+		["Before.\n\n" + ["```", ...lines, "```"].map((l) => "    " + l).join("\n"), block + "\n"],
 		["- item\n\n  ```\n  " + lines.join("\n  ") + "\n  ```", block + "\n"],
 		["> ```\n> " + lines.join("\n> ") + "\n> ```", block + "\n"],
 	];
@@ -417,6 +418,8 @@ test("MD-12 code is never rewritten by any rule", async () => {
 		const { root } = await page(text);
 		assert.equal(root.querySelector("pre > code")?.textContent, expected, text.slice(0, 12));
 	}
+	assert.equal((await page("Before.\n\n" + lines.map((l) => "    " + l).join("\n"))).root.querySelector("pre"), null,
+		"text indented four spaces is not code (A10)");
 	const inline = await page("Text `" + line + "` and #real ^id");
 	assert.equal(inline.root.querySelector("p > code")?.textContent, line);
 	assert.deepEqual(spoken(inline.c), ["Text and real"], "long inline code is not spoken, as in books");
@@ -851,4 +854,74 @@ test("MD-22 the fixtures end to end: nothing of the syntax is spoken, and every 
 		assert.ok(leaf, `${block?.textContent ?? ""}: a p or a leaf li`);
 	}
 	assert.equal(highlights.filter((a) => a.closest("li > p")).length, 8, "the items with a nested Note or Tags keep a paragraph");
+});
+
+/** The element names under `el`, nested as [name, children] where it has element children. */
+const shape = (el: Element): unknown[] => Array.from(el.children, (k) => k.children.length ? [k.localName, shape(k)] : k.localName);
+
+test("A10 indented text is not code: only fences are code; the result stays in its item or quote", async () => {
+	const outline = await page("\t- top one\n\t\t- child\n\t- top two\n\n\tAn indented paragraph of plain words that is prose.\n");
+	assert.equal(outline.root.querySelector("pre, code"), null, "no code block");
+	assert.deepEqual(shape(outline.root), [["ul", [["li", ["p", ["ul", ["li"]]]], "li"]], "p"]);
+	assert.equal(outline.root.querySelector("ul > li > ul > li")?.textContent, "child");
+	assert.deepEqual(spoken(outline.c), ["top one", "child", "top two", "An indented paragraph of plain words that is prose."]);
+	const spaces = await page("    - top one\n        - child\n    - top two\n\n    An indented paragraph of plain words that is prose.\n");
+	assert.equal(spaces.html, outline.html, "a tab counts as four columns: tabs and spaces give the same page");
+	assert.equal((await page("\t- top one\n  \t  - child\n    - top two")).root.querySelector("ul > li > ul > li")?.textContent, "child",
+		"tabs and spaces mixed on one line");
+
+	const item = await page("- Speaker\n\n\t\t\"A long quote that is plain prose.\"\n");
+	assert.equal(item.root.querySelector("pre"), null);
+	assert.equal(item.root.querySelector("ul > li > p:last-child")?.textContent, "\"A long quote that is plain prose.\"", "inside the item");
+	assert.deepEqual(spoken(item.c), ["Speaker", "\"A long quote that is plain prose.\""]);
+
+	const quote = await page("> Intro.\n>\n>     Indented in a quote.\n>\n>     - a\n>         - b");
+	assert.equal(quote.root.querySelector("pre"), null);
+	assert.deepEqual(shape(quote.root), [["blockquote", ["p", "p", ["ul", [["li", ["p", ["ul", ["li"]]]]]]]]]);
+	assert.deepEqual(spoken(quote.c), ["Intro.", "Indented in a quote.", "a", "b"]);
+
+	const callout = await page("> [!note] Title\n>\n>     - [ ] first\n>     - second");
+	assert.equal(callout.root.querySelector("pre"), null);
+	assert.equal(callout.root.querySelectorAll("blockquote.md-callout > ul > li").length, 2);
+	assert.deepEqual(spoken(callout.c), ["Title", "first", "second"]);
+
+	const fence = await page("Text.\n\n    ```\n    code #x ==m==\n      more\n    ```\n\n- item\n\n      ~~~\n      in item\n      ~~~");
+	const codes = Array.from(fence.root.querySelectorAll("pre > code"), (c) => c.textContent);
+	assert.deepEqual(codes, ["code #x ==m==\n  more\n", "in item\n"], "an indented fence is a fenced code block");
+	assert.ok(fence.root.querySelector("li > pre"), "the fence in the item stays in the item");
+	assert.deepEqual(spoken(fence.c), ["Text.", "item"]);
+
+	const deep = await page("        deeper first\n    then less\n\n" + " ".repeat(400) + "very deep");
+	assert.equal(deep.root.querySelector("pre"), null);
+	assert.deepEqual(spoken(deep.c), ["deeper first", "then less", "very deep"]);
+});
+
+test("A11 an indented list line inside a paragraph or an item's text starts a list", async () => {
+	const tasks = await page("- [ ] Parent task\n\t\t- [ ] child one\n\t\t- [ ] child two\n\nPara line.\n    - item a\n    - [ ] item b\n");
+	assert.deepEqual(spoken(tasks.c), ["Parent task", "child one", "child two", "Para line.", "item a", "item b"]);
+	assert.deepEqual(Array.from(tasks.root.querySelectorAll("ul > li > ul > li"), (li) => li.getAttribute("data-task")), ["todo", "todo"],
+		"two nested tasks under the parent");
+	assert.deepEqual(shape(tasks.root), [["ul", [["li", ["p", ["ul", ["li", "li"]]]]]], "p", ["ul", ["li", "li"]]]);
+	assert.equal(tasks.root.querySelector(":scope > p")?.textContent, "Para line.");
+	assert.doesNotMatch(tasks.html, /\[ \]|- item/, "no marker left in the text");
+
+	const spaces = await page("- parent\n      - child\n      - child two");
+	assert.deepEqual(Array.from(spaces.root.querySelectorAll("ul > li > ul > li"), (li) => li.textContent), ["child", "child two"]);
+
+	const ordered = await page("Steps:\n    1. one\n    2. two\n    3) three");
+	assert.deepEqual(spoken(ordered.c), ["Steps:", "one", "two", "three"]);
+	assert.equal(ordered.root.querySelectorAll("ol > li").length, 3);
+
+	const quote = await page("> Para in a quote.\n>     - a\n>     - b");
+	assert.deepEqual(shape(quote.root), [["blockquote", ["p", ["ul", ["li", "li"]]]]]);
+	const callout = await page("> [!todo] Week\n> Para in a callout.\n>     - [ ] a\n>     * b");
+	assert.deepEqual(spoken(callout.c), ["Week", "Para in a callout.", "a", "b"]);
+	assert.equal(callout.root.querySelectorAll("blockquote.md-callout li").length, 2);
+
+	const lazy = await page("Para\n    continued words\n    -not a marker\n    2024 was a year");
+	assert.deepEqual(spoken(lazy.c), ["Para\ncontinued words\n-not a marker\n2024 was a year"], "other indented lines still continue the paragraph");
+	const heading = await page("Title words\n    - item\n===");
+	assert.equal(heading.root.querySelector("h1"), null, "the list line also ends a setext heading's text");
+	assert.deepEqual(spoken(heading.c), ["Title words", "item"], "a line of only signs is not spoken");
+	assert.equal(heading.root.querySelector(":scope > p:last-child")?.textContent, "===");
 });
