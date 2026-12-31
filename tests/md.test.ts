@@ -1216,3 +1216,39 @@ test("A12 to A15 stay linear: long paragraphs full of markers, references and ad
 	const ms = Date.now() - started;
 	assert.ok(ms < 1000, `${ms} ms for four notes`);
 });
+
+/** The XHTML of every spine document, read from the zip without a DOM: for notes too large for linkedom in a test. */
+async function rawDocs(text: string, files: Files, title = "T"): Promise<string> {
+	const { zip } = await markdownToEpubZip(text, title, fakeSource(files));
+	const names = Object.keys(zip.files).filter((n) => /^doc-\d+\.xhtml$/.test(n)).sort();
+	return (await Promise.all(names.map((n) => zip.file(n)?.async("string") ?? Promise.resolve("")))).join("\n");
+}
+
+test("R-SEC-01 inlined embeds share one budget: a note that embeds itself stays fast, and a hub note is still inlined whole", async () => {
+	const self = "![[Self]]\n\n".repeat(2000);
+	const started = Date.now();
+	const html = await rawDocs(self, new Map([["Self.md", self]]), "Self");
+	const ms = Date.now() - started;
+	assert.ok(ms < 2000, `${ms} ms`);
+	const inlined = (html.match(/class="md-embed"/g) ?? []).length;
+	assert.ok(inlined >= 1 && inlined < 200, `${inlined} copies inlined`);
+	assert.ok(html.length < 5_000_000, `${html.length} characters`);
+	assert.match(html, /<blockquote class="md-embed">/, "the first embeds are inlined");
+	const top = html.slice(html.lastIndexOf("</blockquote>"));
+	assert.equal((top.match(/<p>Self<\/p>/g) ?? []).length, 2000 - inlined, "the embeds past the budget show the name");
+
+	// Many embeds of one big note, and many notes each embedded once, count by what is inlined.
+	const big = "Long words here. ".repeat(1300);
+	const many = await rawDocs("![[Big]]\n\n".repeat(500), new Map([["Big.md", big]]));
+	assert.ok(many.length < 3_000_000, `${many.length} characters`);
+
+	const hubFiles: Files = new Map(Array.from({ length: 30 }, (_, i) => [`N${i}.md`, `Note ${i} starts. ${"Some text. ".repeat(900)}Note ${i} ends.`]));
+	const hub = await convert(Array.from({ length: 30 }, (_, i) => `![[N${i}]]`).join("\n\n"), hubFiles);
+	assert.equal(hub.chapters[0].root.querySelectorAll("blockquote.md-embed").length, 30, "a hub of 30 notes of 10 KB is inlined whole");
+	assert.ok(spoken(hub).some((s) => s.endsWith("Note 29 ends.")));
+
+	// Section and block embeds count by their part: 400 embeds of one short section of a big note are all inlined.
+	const sections = "## Part\n\nShort part.\n\n## Rest\n\n" + "Other words. ".repeat(20000);
+	const part = await rawDocs("![[S#Part]]\n\n".repeat(400), new Map([["S.md", sections]]));
+	assert.equal((part.match(/class="md-embed"/g) ?? []).length, 400);
+});

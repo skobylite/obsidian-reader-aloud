@@ -55,6 +55,8 @@ const SCHEME = /^\s*(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
 const DOC_MIN = 12000;
 /** ...and the piece that would start the next one holds at least this much. */
 const PIECE_MIN = 3000;
+/** The source characters embeds may inline in all, at least: twice the note's own length when that is more. */
+const EMBED_BUDGET = 500000;
 
 /** Raw HTML tags kept, without their attributes. */
 const HTML_KEPT = new Set(["p", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "blockquote", "strong", "b",
@@ -147,7 +149,7 @@ export async function markdownToEpubZip(text: string, title: string, source: Not
 	const src = preprocess(text);
 	const tokens = md.parse(src, env);
 	// The only reads: embedded notes. Then the pictures of the note and of what was inlined are listed.
-	await embedNotes(md, tokens, source);
+	await embedNotes(md, tokens, source, src.length);
 	const assets = listImages(tokens, source);
 	placeMedia(tokens, source, assets);
 	numberHeadings(tokens);
@@ -1107,20 +1109,36 @@ function splitEmbedLines(tokens: Token[], source: NoteSource): void {
 	}
 }
 
-/** Notes embedded alone in a paragraph are shown in place, one level deep; each note is read once.
+/** Notes embedded alone in a paragraph are shown in place, one level deep; each note is read and
+ *  parsed once. What is inlined shares one budget of source characters, in reading order: past it,
+ *  an embed shows the note's name, so a note that embeds itself many times cannot exhaust memory.
  *  Every other note embed is left to placeMedia, which shows its name. */
-async function embedNotes(md: MarkdownIt, tokens: Token[], source: NoteSource): Promise<void> {
+async function embedNotes(md: MarkdownIt, tokens: Token[], source: NoteSource, length: number): Promise<void> {
 	splitEmbedLines(tokens, source);
 	const embeds = tokens.map((_, i) => noteEmbedAt(tokens, i, source)).filter((e): e is NoteEmbed => e !== null);
 	if (!embeds.length) return;
 	const texts = new Map<string, string | null>();
 	for (const path of new Set(embeds.map((e) => e.path))) texts.set(path, null);
 	await Promise.all(Array.from(texts.keys(), async (path) => texts.set(path, await attempt(() => source.readText(path)))));
+	const parsed = new Map<string, Footnotes>();
+	const parse = (path: string, text: string): Footnotes => {
+		const known = parsed.get(path);
+		if (known) return known;
+		const notes = footnoteDefs(md.parse(preprocess(text), {}));
+		parsed.set(path, notes);
+		return notes;
+	};
+	let budget = Math.max(2 * length, EMBED_BUDGET);
 	// Footnote numbers of inlined notes follow the note's own, in reading order, so ids stay unique.
 	let footnotes = tokens.filter((t) => t.type === "footnote_open").length;
 	const shown = embeds.map((e) => {
 		const text = texts.get(e.path);
-		const part = text == null ? null : notePart(md, text, e.ref, footnotes);
+		const notes = text == null ? null : parse(e.path, text);
+		const tokens = notes && budget > 0 ? notePart(notes, e.ref) : null;
+		const size = tokens ? sourceSize(tokens) : 0;
+		// Over the budget, the embed is shown like a missing part: by its name.
+		const part = tokens && size <= budget ? { tokens: renumber(tokens, footnotes), footnotes: notes?.defs.size ?? 0 } : null;
+		if (part) budget -= size;
 		footnotes += part?.footnotes ?? 0;
 		return { e, text, part };
 	});
@@ -1144,6 +1162,31 @@ async function embedNotes(md: MarkdownIt, tokens: Token[], source: NoteSource): 
 	}
 }
 
+/** The source characters tokens hold: an inline token holds the text of its lines. */
+function sourceSize(tokens: Token[]): number {
+	return tokens.reduce((n, t) => n + t.content.length, 0);
+}
+
+/** A copy that later steps can change without changing the parse it came from. */
+function cloneToken(t: Token): Token {
+	const c = new markdownIt.Token(t.type, t.tag, t.nesting);
+	Object.assign(c, t);
+	c.attrs = t.attrs?.map((a): typeof a => [a[0], a[1]]) ?? null;
+	c.map = t.map ? [t.map[0], t.map[1]] : null;
+	c.children = t.children?.map(cloneToken) ?? null;
+	return c;
+}
+
+/** Copies of `tokens` with the footnote numbers moved past `offset`. */
+function renumber(tokens: Token[], offset: number): Token[] {
+	const copies = tokens.map(cloneToken);
+	for (const t of copies.flatMap((x) => [x, ...(x.children ?? [])])) {
+		const id = t.meta?.id;
+		if (typeof id === "number" && t.type.startsWith("footnote_")) t.meta = { ...t.meta, id: id + offset };
+	}
+	return copies;
+}
+
 /** `<p><strong>name</strong></p>`, the title Obsidian shows above an embedded note. */
 function boldLine(name: string, level: number): Token[] {
 	const inline = newToken("inline", "", 0, level + 1);
@@ -1155,19 +1198,11 @@ function boldLine(name: string, level: number): Token[] {
 }
 
 /** The tokens an embed shows: the whole note, a section or a block, with the footnotes they use.
- *  Null when the section or block is not there. */
-function notePart(md: MarkdownIt, text: string, ref: WikiRef, offset: number): { tokens: Token[]; footnotes: number } | null {
-	const all = md.parse(preprocess(text), {});
-	const notes = footnoteDefs(all);
+ *  Null when the section or block is not there. The tokens are the parse's own: copy before changing. */
+function notePart(notes: Footnotes, ref: WikiRef): Token[] | null {
 	const sub = ref.sub;
 	const part = !sub ? notes.body : sub.startsWith("^") ? blockPart(notes.body, sub.slice(1)) : sectionPart(notes.body, sub);
-	if (!part) return null;
-	const tokens = [...part, ...footnoteBlock(footnotesFor(part, notes.defs, new Set()), notes)];
-	for (const t of tokens.flatMap((x) => [x, ...(x.children ?? [])])) {
-		const id = t.meta?.id;
-		if (typeof id === "number" && t.type.startsWith("footnote_")) t.meta = { ...t.meta, id: id + offset };
-	}
-	return { tokens, footnotes: all.filter((t) => t.type === "footnote_open").length };
+	return part ? [...part, ...footnoteBlock(footnotesFor(part, notes.defs, new Set()), notes)] : null;
 }
 
 /** How headings are matched: by their words, ignoring case, spacing and the characters a link cannot hold. */
