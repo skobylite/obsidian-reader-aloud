@@ -1405,3 +1405,16 @@ test("R-SEC-02 characters XML forbids, in the title or a heading, are left out o
 	assert.deepEqual(labels(toc(c.nav)), ["Bell heading", "C &", "Lone  half", "Emoji 🎧 and 漢字 ok"], "the other text is kept");
 	assert.ok(spoken(c).includes("Text."));
 });
+
+test("R-SEC-06 a '<' followed by words and no '>' inside an HTML block stays linear", async () => {
+	const notes = ["<div>\n" + "<a ".repeat(117000), "<div>\n" + "if x <y and y ".repeat(20000)];
+	for (const text of notes) {
+		assert.ok(text.length >= 280000);
+		const started = Date.now();
+		const html = await rawDocs(text, new Map());
+		const ms = Date.now() - started;
+		assert.ok(ms < 2000, `${ms} ms`);
+		assert.match(html, /&lt;(a|y) /, "the < is shown as text");
+	}
+	assert.match((await page("<a title='a<b' href=\"https://x.org\">t</a>")).html, /<a href="https:\/\/x\.org">t<\/a>/, "a quoted value may hold <");
+});

@@ -75,7 +75,8 @@ const HTML_LINE = new Set(["p", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6", 
 const HTML_SEPARATING = new Set(["div", "section", "article", "aside", "header", "footer", "main", "nav", "details",
 	"summary", "center", "figure", "figcaption", "address", "fieldset", "legend", "form"]);
 const HTML_BLOCK_TAG = /<(?:p|hr|h[1-6]|ul|ol|li|blockquote|pre|table|thead|tbody|tfoot|tr|th|td|caption|dl|dt|dd)\b/;
-const HTML_TAG = /<(\/?)([A-Za-z][A-Za-z0-9-]*)((?:\s+[^\s"'>/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*)\s*(\/?)>/y;
+// An attribute name never holds "<": a "<" starts the next tag, so a run of "<word" without ">" fails at once.
+const HTML_TAG = /<(\/?)([A-Za-z][A-Za-z0-9-]*)((?:\s+[^\s"'>/=<]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*)\s*(\/?)>/y;
 const HTML_HREF = /(?:^|\s)href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i;
 
 interface NoteDoc {
