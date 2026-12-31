@@ -293,7 +293,7 @@ test("MD-4 addresses show their host and stay links; a label with only an addres
 	assert.equal(angle.root.querySelector('a[href="https://x.org/a"]')?.textContent, "x.org");
 	assert.deepEqual(spoken(angle.c), ["x.org"]);
 	assert.deepEqual(spoken(await convert("[https://Www.Example.com/p](https://Www.Example.com/p) and [text](https://x.org)")),
-		["www.example.com and text"]);
+		["example.com and text"], "A12: the host loses www.");
 
 	for (const text of ["- URL: https://x.org/p", "Source: <https://x.org>", "**Source link:** https://x.org", "- Full URL here: https://x.org"]) {
 		const { c, root } = await page(text);
@@ -1031,4 +1031,51 @@ test("A10 and A11 stay linear: 300,000-character notes of lists and outlines con
 	const ms = Date.now() - started;
 	assert.ok(ms < 1000, `${ms} ms for four notes`);
 	for (const text of notes.slice(0, 2)) assert.equal((await convert(text)).chapters.length, 1);
+});
+
+/** The same text in each place a rule must reach: `{}` stands for the text, and the note also embeds Inner.md, whose text it is. */
+async function everywhere(text: string): Promise<{ place: string; c: Converted; html: string }[]> {
+	const places: [string, string][] = [
+		["paragraph", "{}"], ["list item", "- {}"], ["quote", "> {}"], ["callout", "> [!note] T\n> {}"], ["embedded note", "![[Inner]]"],
+	];
+	return Promise.all(places.map(async ([place, form]) => {
+		const c = await convert(form.replace("{}", text), new Map([["Inner.md", text]]));
+		return { place, c, html: /<body>([\s\S]*)<\/body>/.exec(c.chapters[0].html)?.[1] ?? "" };
+	}));
+}
+
+/** What is spoken, without the bold title lines of callouts and embedded notes. */
+const said = (c: Converted): string[] => spoken(c).filter((s) => s !== "T" && s !== "Inner");
+
+test("A12 an address is never spoken in full; host names lose a leading www.", async () => {
+	const html = await page("<p>Source page: https://example.org/a/b/9</p>");
+	assert.deepEqual(spoken(html.c), ["Source page: example.org"], "V6: text of raw HTML");
+	assert.equal(html.root.querySelector('a[href="https://example.org/a/b/9"]')?.textContent, "example.org", "it becomes a link");
+
+	const inText = await page("**Label: [++https://example.org/a/b?x=1++](https://example.org/a/b?x=1)**");
+	assert.deepEqual(spoken(inText.c), ["Label: ++example.org++"], "V6: an address inside a link's text");
+	assert.equal(inText.root.querySelector('a[href="https://example.org/a/b?x=1"]')?.textContent, "++example.org++");
+	assert.deepEqual(spoken(await convert("See https://www.example.org/page now")), ["See example.org now"], "V6: www.");
+	assert.deepEqual(spoken(await convert("[Www.X.org](https://www.x.org) and <https://WWW.y.org/p>")), ["Www.X.org and y.org"],
+		"only a host the design shows loses www.; words stay as written");
+
+	for (const { place, c, html: out } of await everywhere("Go [see https://www.q.org/z here](https://q.org/z) or http://a_b.example/x now")) {
+		assert.deepEqual(said(c), ["Go see q.org here or a_b.example now"], place);
+		assert.equal((out.match(/<a /g) ?? []).length, 2, `${place}: one link each, none nested`);
+	}
+	const heading = await page("## Read [at https://www.x.org/a](https://x.org/a)\n\n| [go https://x.org/a](https://x.org/a) | http://a_b.example/x |\n|---|---|\n| c | d |");
+	assert.deepEqual(spoken(heading.c), ["Read at x.org", "go x.org", "a_b.example", "c", "d"], "a heading and table cells");
+	assert.deepEqual(labels(toc(heading.c.nav)), ["Read at x.org"]);
+
+	const raw = await page('<div><a href="https://x.org/p">see https://www.x.org/p</a> or https://www.y.org/q.</div>\n\n'
+		+ 'Inline <b>https://z.org/r</b> and <a href="https://x.org/p">https://x.org/p</a>.');
+	assert.deepEqual(spoken(raw.c), ["see x.org or y.org.", "Inline z.org and x.org."]);
+	assert.equal(raw.root.querySelectorAll("a a").length, 0, "an address inside a link of raw HTML is only its host");
+	assert.equal(raw.root.querySelector('a[href="https://www.y.org/q"]')?.textContent, "y.org", "the full stop is not part of the address");
+
+	const code = await page("<pre>https://x.org/code</pre>\n\n<div><code>https://x.org/c</code></div>\n\nText `https://x.org/i` and\n\n```\nhttps://x.org/f\n```");
+	for (const kept of ["https://x.org/code", "https://x.org/c", "https://x.org/i", "https://x.org/f"]) {
+		assert.ok(code.html.includes(kept), `${kept}: never inside code`);
+	}
+	assert.deepEqual(spoken(await convert("[https://x.org/a](Note.md)")), ["x.org"], "also the text of a link that is not a web link");
 });

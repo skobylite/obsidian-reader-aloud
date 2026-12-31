@@ -17,6 +17,8 @@ const UNSPOKEN = "tmr-unspoken";
 const FRONTMATTER = /^---[ \t]*\n(?:[\s\S]*?\n)?(?:---|\.\.\.)[ \t]*(?:\n|$)/;
 const WEB = /^\s*https?:\/\//i;
 const HOST = /^\s*https?:\/\/(?:[^@/?#\s]*@)?([^/?#:\s]+)/i;
+/** A web address in text; trailing punctuation is cut off by addressAt. */
+const ADDRESS = /https?:\/\/[^\s<>"'`]+/gi;
 const WIKILINK = /(!?)\[\[([^[\]\n]+)\]\]/y;
 // Obsidian's rule: no space after the opening `$`, none before the closing one, and no digit after it.
 const INLINE_MATH = /\$([^\s$`](?:[^$\n`]*[^\s$\\`])?)\$(?!\d)/y;
@@ -112,6 +114,8 @@ interface HtmlState {
 	depth: number;
 	/** For each open `<a>`: whether it was kept. */
 	anchors: boolean[];
+	/** How many `<pre>` and `<code>` are open: their text is never rewritten. */
+	code: number;
 }
 
 /** Translates a Markdown note into an in-memory EPUB archive, so the reader's EPUB
@@ -404,6 +408,7 @@ function obsidianRules(state: StateCore): void {
 function inlineRules(state: StateCore, kids: Token[], heading: boolean, item: boolean): string[] {
 	inlineHtml(state, kids);
 	links(state, kids);
+	addresses(state, kids);
 	const ids = lineIds(kids);
 	if (heading) return ids;
 	tags(state, kids);
@@ -508,7 +513,7 @@ function showItemParagraph(tokens: Token[], i: number): void {
 }
 
 function htmlBlock(html: string): string {
-	const state: HtmlState = { drop: "", depth: 0, anchors: [] };
+	const state: HtmlState = { drop: "", depth: 0, anchors: [], code: 0 };
 	const out = filterHtml(html, state) + closeAnchors(state);
 	if (!out.trim()) return "";
 	return HTML_BLOCK_TAG.test(out) ? out : `<p>${out.trim()}</p>\n`;
@@ -517,7 +522,7 @@ function htmlBlock(html: string): string {
 /** The HTML tokens of a paragraph share one state, so the text inside a removed element goes too. */
 function inlineHtml(state: StateCore, kids: Token[]): void {
 	if (!kids.some((k) => k.type === "html_inline")) return;
-	const html: HtmlState = { drop: "", depth: 0, anchors: [] };
+	const html: HtmlState = { drop: "", depth: 0, anchors: [], code: 0 };
 	for (let k = 0; k < kids.length; k++) {
 		if (kids[k].type === "html_inline") kids[k].content = filterHtml(kids[k].content, html);
 		else if (html.drop) kids.splice(k--, 1);
@@ -542,7 +547,7 @@ function filterHtml(html: string, state: HtmlState): string {
 	let pos = 0;
 	while (pos < html.length) {
 		const lt = html.indexOf("<", pos);
-		if (!state.drop) out += html.slice(pos, lt < 0 ? html.length : lt);
+		if (!state.drop) out += htmlText(html.slice(pos, lt < 0 ? html.length : lt), state);
 		if (lt < 0) break;
 		const skipped = skipMarkup(html, lt);
 		if (skipped >= 0) {
@@ -597,7 +602,39 @@ function htmlTag(name: string, closing: boolean, selfClosing: boolean, attrs: st
 	}
 	if (!HTML_KEPT.has(name)) return HTML_SEPARATING.has(name) ? "\n" : "";
 	if (HTML_VOID.has(name)) return closing ? "" : `<${name} />`;
+	if (name === "pre" || name === "code") state.code = Math.max(0, state.code + (closing ? -1 : 1));
 	return closing ? `</${name}>` : `<${name}>`;
+}
+
+/** Text of raw HTML outside code: an address shows its host, as a link unless it is inside one. */
+function htmlText(text: string, state: HtmlState): string {
+	if (state.code) return text;
+	const inLink = state.anchors.some(Boolean);
+	return text.replace(ADDRESS, (found) => {
+		const { address, rest } = addressAt(found);
+		const host = hostOf(address);
+		if (!host) return found;
+		return (inLink ? host : `<a href="${address}">${host}</a>`) + rest;
+	});
+}
+
+/** The address in a match, without the punctuation that ends a sentence or an unopened bracket. */
+function addressAt(found: string): { address: string; rest: string } {
+	let address = found;
+	for (;;) {
+		const last = address[address.length - 1];
+		const opening = { ")": "(", "]": "[", "}": "{" }[last] ?? "";
+		const unopened = opening !== "" && address.split(last).length > address.split(opening).length;
+		if (!unopened && !".,;:!?'*_~+".includes(last)) break;
+		address = address.slice(0, -1);
+	}
+	return { address, rest: found.slice(address.length) };
+}
+
+/** The host a reader is shown for an address: lower case, without a leading "www.". */
+function hostOf(address: string): string | null {
+	const host = HOST.exec(address)?.[1].toLowerCase();
+	return host ? host.replace(/^www\./, "") || host : null;
 }
 
 function closeOf(kids: Token[], open: number): number {
@@ -623,7 +660,7 @@ function links(state: StateCore, kids: Token[]): void {
 			|| state.md.normalizeLink(text) === href;
 		if (WEB.test(href)) {
 			if (address) {
-				const host = (HOST.exec(text) ?? HOST.exec(href))?.[1].toLowerCase() ?? text;
+				const host = hostOf(text) ?? hostOf(href) ?? text;
 				kids.splice(k + 1, close - k - 1, textToken(state, host));
 				open.meta = { ...open.meta, address: true };
 				k += 2;
@@ -636,6 +673,42 @@ function links(state: StateCore, kids: Token[]): void {
 		if (last) last.content = address ? last.content.replace(/^mailto:/i, "") : last.content.replace(/\.md$/i, "");
 		kids.splice(close, 1);
 		kids.splice(k--, 1);
+	}
+}
+
+/** An address still in text is shown and spoken as its host: inside a link as text, elsewhere
+ *  as a link to the address. Code is never text, so never rewritten. */
+function addresses(state: StateCore, kids: Token[]): void {
+	let inLink = 0;
+	for (let k = 0; k < kids.length; k++) {
+		const t = kids[k];
+		if (t.type === "link_open" || t.type === "link_close") inLink += t.nesting;
+		else if (t.type === "html_inline") inLink += (t.content.match(/<a\s/g) ?? []).length - (t.content.match(/<\/a>/g) ?? []).length;
+		if ((t.type !== "text" && t.type !== "md_wikilink") || !/https?:\/\//i.test(t.content)) continue;
+		if (inLink > 0 || t.type === "md_wikilink") {
+			t.content = t.content.replace(ADDRESS, (found) => {
+				const { address, rest } = addressAt(found);
+				return (hostOf(address) ?? address) + rest;
+			});
+			continue;
+		}
+		const parts: Token[] = [];
+		let last = 0;
+		for (const m of t.content.matchAll(ADDRESS)) {
+			const { address } = addressAt(m[0]);
+			const host = hostOf(address);
+			const at = m.index ?? 0;
+			if (!host) continue;
+			const open = new state.Token("link_open", "a", 1);
+			open.attrSet("href", state.md.normalizeLink(address));
+			open.meta = { address: true };
+			parts.push(textToken(state, t.content.slice(last, at)), open, textToken(state, host), new state.Token("link_close", "a", -1));
+			last = at + address.length;
+		}
+		if (!parts.length) continue;
+		parts.push(textToken(state, t.content.slice(last)));
+		kids.splice(k, 1, ...parts);
+		k += parts.length - 1;
 	}
 }
 
