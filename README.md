@@ -287,7 +287,7 @@ Building this has given me a new appreciation for how professionals write softwa
 - Reader Aloud is a modified version of [Third Mind Reader](https://github.com/Hipst3rMusic/obsidian-third-mind-reader) by Rohan Bell. The read-aloud changes were made from December 2026 and are licensed under the same AGPL-3.0-or-later.
 - Licensed under **AGPL-3.0-or-later** — see [LICENSE](LICENSE).
 - Built on [jszip](https://stuk.github.io/jszip/) (MIT), [@chenglou/pretext](https://github.com/chenglou/pretext) (MIT), and [DOMPurify](https://github.com/cure53/DOMPurify) (MPL-2.0 / Apache-2.0).
-- Markdown notes are converted with markdown-it, markdown-it-footnote and markdown-it-mark (MIT licence) and entities (BSD-2-Clause licence).
+- Markdown notes are converted with markdown-it, markdown-it-footnote, markdown-it-mark, linkify-it, mdurl, punycode.js and uc.micro (MIT licence) and entities (BSD-2-Clause licence).
 - Chapter initials are drawn by [Initialis](https://github.com/azlen/initialis) by Azlen Elza (MIT), vendored in `initials/vendor` with its licence.
 - Bundled fonts: Rosarivo, Labrada, Kode Mono, and Cyrillic subsets of Alegreya and Kurale (SIL Open Font License; see [OFL.txt](OFL.txt)).
 - Several of the speed and memory fixes, and per-chapter language, follow work in Stephen Jayakar's fork [sj-obsidian-epub](https://github.com/stephenjayakar/sj-obsidian-epub). Thank you, Stephen.

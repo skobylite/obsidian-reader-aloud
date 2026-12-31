@@ -57,6 +57,8 @@ const HTML_KEPT = new Set(["p", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6", 
 const HTML_DROPPED = new Set(["script", "style", "iframe", "template", "textarea", "noscript", "object", "embed", "svg",
 	"math", "select", "head", "title"]);
 const HTML_VOID = new Set(["br", "hr"]);
+/** Removed elements that have no content and no closing tag: only the tag goes. */
+const HTML_DROPPED_VOID = new Set(["embed"]);
 /** Kept tags after which raw HTML text starts a new line. */
 const HTML_LINE = new Set(["p", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "blockquote", "pre", "table", "thead",
 	"tbody", "tfoot", "tr", "th", "td", "caption", "dl", "dt", "dd"]);
@@ -402,6 +404,9 @@ function obsidianRules(state: StateCore): void {
 			showItemParagraph(tokens, i);
 		} else if (t.type === "html_block") {
 			t.content = htmlBlock(t.content);
+		} else if (t.type === "th_open" || t.type === "td_open") {
+			// The alignment markdown-it writes as a style: no attribute comes from the note.
+			t.attrs = t.attrs?.filter(([name]) => name !== "style") ?? null;
 		} else if (t.type === "inline" && t.children) {
 			const opener = tokens[i - 1]?.type ?? "";
 			const ids = inlineRules(state, t.children, opener);
@@ -603,7 +608,7 @@ function htmlTag(name: string, closing: boolean, selfClosing: boolean, attrs: st
 		return "";
 	}
 	if (HTML_DROPPED.has(name)) {
-		if (!closing && !selfClosing) {
+		if (!closing && !selfClosing && !HTML_DROPPED_VOID.has(name)) {
 			state.drop = name;
 			state.depth = 1;
 		}

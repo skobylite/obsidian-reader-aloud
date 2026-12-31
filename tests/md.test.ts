@@ -1164,3 +1164,18 @@ test("A15 a block marker at the start of a line that did not become a block is s
 	for (const [text, expected] of kept) assert.deepEqual(spoken(await convert(text)), [expected], text);
 	assert.ok(!(await page("<pre>\n## x\n- y\n</pre>")).html.includes("tmr-unspoken"), "never inside code in raw HTML");
 });
+
+test("A17 README credits, no style on table cells, a removed void tag removes only itself", async () => {
+	const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+	const credits = readme.slice(readme.indexOf("## Credits"));
+	for (const name of ["markdown-it", "markdown-it-footnote", "markdown-it-mark", "entities", "linkify-it", "mdurl", "punycode.js", "uc.micro"]) {
+		assert.ok(credits.includes(name), `${name} is credited`);
+	}
+	const table = await page("| a | b | c |\n|:-|:-:|-:|\n| 1 | 2 | 3 |");
+	assert.equal(table.root.querySelectorAll("td").length, 3);
+	assert.doesNotMatch(table.html, /style=/);
+
+	assert.deepEqual(spoken(await convert('A <embed src="x.swf"> B and more.')), ["A B and more."]);
+	assert.deepEqual(spoken(await convert('<embed src="x.swf">\nText after it.\n\nNext.')), ["Text after it.", "Next."]);
+	assert.deepEqual(spoken(await convert('<div><embed src="x"><p>Kept</p></div>')), ["Kept"]);
+});
