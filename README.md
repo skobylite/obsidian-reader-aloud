@@ -96,7 +96,9 @@ In the voice picker, each voice has a **Play sample** button, so you can hear it
 - PDFs are not read aloud. Only EPUB and FB2 books are.
 - Android has no system voices in Obsidian, so on Android choose a local server or OpenRouter.
 - On Linux, system voices need speech-dispatcher. Without it, choose a local server or OpenRouter.
-- On a phone, for a few pages after a jump (for example from Contents), the player sits a little higher and covers the last lines. Those pages turn a line or two before the voice gets there.
+- On a phone or in a narrow pane, for a few pages after a jump (for example from Contents), the player sits a little higher and covers the last lines. Those pages turn a line or two before the voice gets there.
+- For about a second after you tap or scroll the page, the page does not turn by itself. A few words can be read under the player before the next page shows.
+- After you rotate a phone while it reads, the page can jump back to the line being read and then move on again.
 - With one book open in two tabs, the book reopens at the place of the tab that saved last. That may not be where the voice stopped.
 
 ## Gloss — The Annotation Layer

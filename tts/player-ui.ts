@@ -177,8 +177,7 @@ export class PlayerUi {
 			if (!away && focused === els.ret) els.back.focus();
 			if (!away && focused === els.here) els.forward.focus();
 			// A narrow pane or a phone hides Stop while away (styles.css).
-			const narrow = els.root.hasClass("tmr-tts-narrow") || !!els.root.win.matchMedia?.("(max-width: 550px)").matches;
-			if (away && focused === els.close && narrow) els.here.focus();
+			if (away && focused === els.close && bottomPlaced(els.root)) els.here.focus();
 		});
 
 		const rate = formatRate(state.rate);
@@ -206,8 +205,9 @@ export class PlayerUi {
 		const style = els.pill.win.getComputedStyle(els.pill);
 		if (style.visibility === "hidden" || style.display === "none") return null;
 		// The bottom placements (B1 and B2 over the phone navbar, C in a narrow pane) are a little narrower than the
-		// text: the whole line is covered. Placement A hangs in the top band and keeps its own box.
-		if (!els.root.hasClass("tmr-navbar-tracked") && !els.root.hasClass("tmr-tts-narrow")) return r;
+		// text: the whole line is covered. Placement A hangs in the top band (a phone turned sideways too) and keeps
+		// its own box.
+		if (!bottomPlaced(els.root)) return r;
 		const root = els.root.getBoundingClientRect();
 		return new DOMRect(root.left, r.top, root.width, r.height);
 	}
@@ -367,6 +367,11 @@ class SpeedModal extends Modal {
 }
 
 /* ── Helpers ─────────────────────────────────────────────────────────────── */
+
+/** As styles.css places the pill: at the bottom in a window of 550px or less (B1, B2, C) and in a narrow pane (C). */
+function bottomPlaced(root: HTMLElement): boolean {
+	return root.hasClass("tmr-tts-narrow") || !!root.win.matchMedia?.(`(max-width: ${NARROW_PX}px)`).matches;
+}
 
 /** Window media queries cannot see a narrow reader pane in a wide window, so mark it on the root. */
 function watchWidth(root: HTMLElement, shell: Component): void {

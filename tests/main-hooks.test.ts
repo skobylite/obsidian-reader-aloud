@@ -96,6 +96,37 @@ test("C1-TESTS-2: a page save clears the voice mark (the real writeBookPosition 
 	assert.equal(saved.spread, 3);
 });
 
+test("L3-PHONE-3: the page is at rest on its page start only, and not while a stacked spread still slides", () => {
+	const src = body("\tprivate readAloudAtRest(");
+	const atRest = compileFunction(src.slice(src.indexOf("{") + 1), ["content"]) as (content: unknown) => boolean;
+	let position = 740;
+	let translate = "none";
+	const view = {
+		currentSpread: 2,
+		getNavigationStride: () => 370,
+		pageFlow: { position: () => position, pageStart: (_content: unknown, stride: number, n: number) => n * stride },
+	};
+	const g = globalThis as unknown as { getComputedStyle?: unknown };
+	const before = g.getComputedStyle;
+	g.getComputedStyle = () => ({ translate });
+	try {
+		assert.equal(atRest.call(view, {}), true, "on the page start");
+		position = 741.5;
+		assert.equal(atRest.call(view, {}), true, "rounding");
+		position = 600;
+		assert.equal(atRest.call(view, {}), false, "mid-slide or mid-glide");
+		position = 740;
+		translate = "0px 120px";
+		assert.equal(atRest.call(view, {}), false, "a stacked spread slides by translate");
+		translate = "0px";
+		assert.equal(atRest.call(view, {}), true);
+	} finally {
+		g.getComputedStyle = before;
+	}
+	// place() reports it, and the controller's pill turn waits for it.
+	assert.match(body("\t\t\tplace: () => {"), /settled: !this\.contentNode \|\| this\.readAloudAtRest\(this\.contentNode\)/);
+});
+
 test("F2-LIVE-T-1: a tablet's help sheet lists every read-aloud key, the same set as a computer", () => {
 	const groups = body("function helpGroups(");
 	const listening = groups.slice(groups.indexOf('heading: "Listening"'), groups.indexOf('heading: "Annotating'));

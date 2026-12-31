@@ -502,10 +502,12 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			this.relockTimer = null;
 			if (!this.alive(s)) return;
 			// A relock while the page slid held the page provisionally: decide it again from the settled page, by the
-			// word spoken at the turn.
+			// word spoken at the turn. A word left on another page is not under the pill, wherever its rect sits.
 			const spread = this.host.place()?.spread;
 			if (s.following && spread !== undefined && s.noPushOn === spread && this.voiceVisible(s)) {
-				s.noPushOn = this.underPill(s, 0, 0, turnPos) ? spread : null;
+				const at = this.rangeAt(turnPos);
+				const here = !!at && this.host.pageOfRange(at) === spread;
+				s.noPushOn = here && this.underPill(s, 0, 0, turnPos) ? spread : null;
 				if (s.noPushOn === null) this.scheduleFollow();
 			}
 			this.relock(s);

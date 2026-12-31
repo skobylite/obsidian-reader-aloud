@@ -3052,6 +3052,38 @@ describe("review round 3: the pill turn on moving pages", () => {
 		assert.equal(c.snapshot().following, true);
 	});
 
+	t("a turn forward just before the voice gets there does not hold the new page for a word left on the page before", async () => {
+		const r = makeRig();
+		// Block 0: one word on a covered line, at the right edge of its page and a hair over it. With page 1 shown it
+		// sits a hair inside the left edge of the screen, in the pill's band. Block 1: sentence a at the top of its
+		// page, sentence b under the pill.
+		lay(r, "paged", (key, char) => (key === "b0" ? box(677, 696, 399.95, 400.05) : char >= 21 ? box(677, 696, 50, 60) : box(100, 120)));
+		r.ui.pill = FULL;
+		const c = controller(r);
+		c.userToggle();
+		r.engine.start();
+		r.engine.word(0, 4);
+		tick(10);
+		assert.deepEqual(r.host.turns.map((x) => x[0]), [], "beside the pill on its own page");
+		// The user turns forward. The slide reports the new page 250 ms later, after the voice got there.
+		c.onUserNavigate();
+		tick(100);
+		await next(r, 2);
+		r.engine.word(0, 4);
+		tick(150);
+		r.host.page = 1;
+		c.onPageChanged(true);
+		tick(400);
+		assert.equal(c.snapshot().following, true);
+		assert.deepEqual(r.host.turns.map((x) => x[0]), []);
+		// Sentence b of block 1 is under the pill on the page the voice reached by itself: the pill turn happens.
+		await next(r);
+		speak(r, c, [[0, 4]]);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 1, "b"));
+		assert.deepEqual(r.host.turns.map((x) => x[0]), [2]);
+		assert.equal(r.host.page, 2);
+	});
+
 	/* L3-PHONE-3: turnTo() reports the new page at once (onPageChanged runs inside it), the content moves there over
 	 * 250 ms. Block 1 starts on page 1 in the overlap line: with page 0 shown it sits under the raised pill (y 703). */
 	function moving(r: Rig, flow: "paged" | "vertical", c: () => ReadAloudController): void {

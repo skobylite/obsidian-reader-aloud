@@ -1254,9 +1254,7 @@ export class ReaderView extends ItemView {
 				return unit && this.hasSize()
 					? {
 						token: this.renderToken, unitKey: this.unitDomKey(unit), spread: this.currentSpread, pages: unit.spreadCount,
-						// The same target goToSpread() moves to; position() is read live, so mid-slide or mid-glide counts.
-						settled: !this.contentNode || Math.abs(this.pageFlow.position(this.contentNode)
-							- this.pageFlow.pageStart(this.contentNode, this.getNavigationStride(), this.currentSpread)) <= 1.5,
+						settled: !this.contentNode || this.readAloudAtRest(this.contentNode),
 					}
 					: null;
 			},
@@ -1406,6 +1404,15 @@ export class ReaderView extends ItemView {
 	/** reader-aloud: the open book's language tag, for voice lists and samples in settings. */
 	bookLanguage(): string | null {
 		return this.book?.language ?? null;
+	}
+
+	/** reader-aloud: the page rests where goToSpread() put it, so its text is where it will stay. */
+	private readAloudAtRest(content: HTMLElement): boolean {
+		// The same target goToSpread() moves to; position() is read live, so mid-slide or mid-glide counts.
+		const target = this.pageFlow.pageStart(content, this.getNavigationStride(), this.currentSpread);
+		// A stacked spread slides in by `translate`, which position() does not read.
+		const lifted = parseFloat((getComputedStyle(content).translate || "").split(" ")[1]) || 0;
+		return Math.abs(this.pageFlow.position(content) - target) <= 1.5 && lifted === 0;
 	}
 
 	/** reader-aloud: automatic page turns only while the user is not using the page and it has a size. */
