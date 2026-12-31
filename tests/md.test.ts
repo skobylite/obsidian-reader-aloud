@@ -977,3 +977,41 @@ test("A9 a section embed matches its heading loosely when no heading matches as 
 	];
 	for (const [text, expected] of cases) assert.deepEqual(spoken(await convert(text, files)), expected, text);
 });
+
+test("A7 an embedded note alone on its line is inlined, also inside a longer paragraph", async () => {
+	const files: Files = new Map<string, string | Uint8Array>([["Target.md", "First para of target. ^b1\n\n- Item two ^b2\n\nNested line\n![[Inner]]"],
+		["Inner.md", "Never read."], ["Bad.md", PNG], ["pic.png", PNG]]);
+	const run = async (text: string): Promise<{ c: Converted; reads: string[]; root: HTMLElement }> => {
+		const { source, reads } = tracked(fakeSource(files));
+		const c = await convertWith(text, source);
+		return { c, reads, root: c.chapters[0].root };
+	};
+	const v1 = await run("Intro line\n![[Target#^b1]]\n![[Target#^b2]]\nOutro line");
+	assert.deepEqual(spoken(v1.c), ["Intro line", "First para of target.", "Item two", "Outro line"]);
+	assert.deepEqual(shape(v1.root), ["p", ["blockquote", ["p"]], ["blockquote", [["ul", ["li"]]]], "p"]);
+	assert.equal(v1.root.querySelectorAll("blockquote.md-embed").length, 2);
+	assert.deepEqual(v1.reads, ["Target.md"], "read once for both");
+
+	const cases: [string, string[], string][] = [
+		["![[Target#^b1]]\nAfter line", ["First para of target.", "After line"], ":scope > blockquote.md-embed + p"],
+		["Before line\n  ![[Target#^b1]]  ", ["Before line", "First para of target."], ":scope > p + blockquote.md-embed"],
+		["- Item text\n  ![[Target#^b1]]\n- next", ["Item text", "First para of target.", "next"], "ul > li > p + blockquote.md-embed"],
+		["- ![[Target#^b1]]\n  ![[Target#^b2]]", ["First para of target.", "Item two"], "ul > li > blockquote.md-embed + blockquote.md-embed"],
+		["> Quoted line\n> ![[Target#^b1]]\n> after", ["Quoted line", "First para of target.", "after"], "blockquote > p + blockquote.md-embed + p"],
+		["> [!note] Title\n> Text line\n> ![[Target#^b1]]", ["Title", "Text line", "First para of target."], "blockquote.md-callout > blockquote.md-embed"],
+		["Intro ![[Target#^b1]]\n![[Target#^b2]]", ["Intro Target", "Item two"], ":scope > p + blockquote.md-embed"],
+		["Intro\n**![[Target#^b1]]**", ["Intro\nTarget"], ":scope > p"],
+		["Intro\n![[Target]]\nOutro", ["Intro", "Target", "First para of target.", "Item two", "Nested line\nInner", "Outro"], ":scope > p + blockquote.md-embed + p"],
+		["Intro\n![[Target#No such part]]\nOutro", ["Intro", "Target", "Outro"], ":scope > p + p + p"],
+		["Intro\n![[Bad]]\nOutro", ["Intro", "Outro"], ":scope > p + p"],
+	];
+	for (const [text, expected, selector] of cases) {
+		const { c, root, reads } = await run(text);
+		assert.deepEqual(spoken(c), expected, text);
+		assert.ok(root.querySelector(selector), `${text}: ${selector}`);
+		assert.ok(!reads.includes("Inner.md"), `${text}: one level deep`);
+	}
+	const pic = await run("Text\n![[pic.png]]\nmore");
+	assert.deepEqual(shape(pic.root), [["p", ["br", "img", "br"]]], "a picture alone on its line stays in its paragraph");
+	assert.doesNotMatch((await run("Intro\n![[Bad]]\nOutro")).c.chapters[0].html, /<p>\s*<\/p>/);
+});

@@ -895,9 +895,42 @@ function noteEmbedAt(tokens: Token[], at: number, source: NoteSource): NoteEmbed
 	return path && extension(path) === "md" ? { at, token, path, ref } : null;
 }
 
+/** A note embed alone on its line of a longer paragraph gets a paragraph of its own: the lines
+ *  before it stay a paragraph and the lines after it start one, so embedNotes can inline it. */
+function splitEmbedLines(tokens: Token[], source: NoteSource): void {
+	const isNote = (t: Token): boolean => t.type === "md_embed" && extension(source.resolve(parseWikilink(t.content).link) ?? "") === "md";
+	// From the end, so a split never moves a paragraph still to be looked at.
+	for (let at = tokens.length - 3; at >= 0; at--) {
+		const open = tokens[at];
+		const kids = tokens[at + 1].children;
+		if (open.type !== "paragraph_open" || !kids?.some(isNote)) continue;
+		const groups: Token[][] = [];
+		let from = 0;
+		let start = 0;
+		for (let k = 0; k <= kids.length; k++) {
+			if (k < kids.length && !isBreak(kids[k])) continue;
+			const real = kids.slice(start, k).filter((t) => !isBlank(t));
+			if (real.length === 1 && isNote(real[0])) {
+				groups.push(kids.slice(from, Math.max(from, start - 1)), real);
+				from = k + 1;
+			}
+			start = k + 1;
+		}
+		groups.push(kids.slice(from));
+		const kept = groups.filter((g) => !g.every(isBlank));
+		if (kept.length < 2) continue;
+		tokens.splice(at, 3, ...kept.flatMap((g) => {
+			const inline = newToken("inline", "", 0, open.level + 1);
+			inline.children = g;
+			return [newToken("paragraph_open", "p", 1, open.level), inline, newToken("paragraph_close", "p", -1, open.level)];
+		}));
+	}
+}
+
 /** Notes embedded alone in a paragraph are shown in place, one level deep; each note is read once.
  *  Every other note embed is left to placeMedia, which shows its name. */
 async function embedNotes(md: MarkdownIt, tokens: Token[], source: NoteSource): Promise<void> {
+	splitEmbedLines(tokens, source);
 	const embeds = tokens.map((_, i) => noteEmbedAt(tokens, i, source)).filter((e): e is NoteEmbed => e !== null);
 	if (!embeds.length) return;
 	const texts = new Map<string, string | null>();
