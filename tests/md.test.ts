@@ -1765,3 +1765,18 @@ test("LAST-2 one paragraph of 70,000 note embed lines opens, each embed shown in
 	const c = await convert(lines(70000, () => "![[Small]]"), new Map([["Small.md", "Hi."]]));
 	assert.equal(c.chapters.reduce((n, ch) => n + ch.root.querySelectorAll("blockquote.md-embed").length, 0), 70000);
 });
+
+test("LAST-2 a source reference whose link text holds 70,000 code spans opens, still one unspoken span", async () => {
+	const c = await convert(`Text ([${lines(70000, (i) => `\`c${i}\``, " ")}](https://example.org/x)) end.`);
+	assert.equal(blockCount(c), 1);
+	const spans = c.chapters[0].root.querySelectorAll(".tmr-unspoken");
+	assert.equal(spans.length, 1);
+	assert.equal(spans[0].querySelector("a")?.getAttribute("href"), "https://example.org/x");
+	assert.deepEqual(spoken(c), ["Text end."]);
+});
+
+test("LAST-2 embed lines split out of two paragraphs keep their places, as one pass applies the splits", async () => {
+	const files: Files = new Map([["A.md", "From a."], ["B.md", "From b."]]);
+	const c = await convert("Alpha\n![[A]]\nafter a\n\nBeta\n![[B]]\nGamma", files);
+	assert.deepEqual(spoken(c), ["Alpha", "A", "From a.", "after a", "Beta", "B", "From b.", "Gamma"]);
+});
