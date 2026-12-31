@@ -205,7 +205,11 @@ export class PlayerUi {
 		// Hidden by CSS (search, a pane, the GlossBar): it covers nothing.
 		const style = els.pill.win.getComputedStyle(els.pill);
 		if (style.visibility === "hidden" || style.display === "none") return null;
-		return r;
+		// The bottom placements (B1 and B2 over the phone navbar, C in a narrow pane) are a little narrower than the
+		// text: the whole line is covered. Placement A hangs in the top band and keeps its own box.
+		if (!els.root.hasClass("tmr-navbar-tracked") && !els.root.hasClass("tmr-tts-narrow")) return r;
+		const root = els.root.getBoundingClientRect();
+		return new DOMRect(root.left, r.top, root.width, r.height);
 	}
 
 	private set(key: string, value: string, apply: (value: string) => void): void {

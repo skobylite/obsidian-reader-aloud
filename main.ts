@@ -1252,7 +1252,12 @@ export class ReaderView extends ItemView {
 			place: () => {
 				const unit = this.getCurrentUnit();
 				return unit && this.hasSize()
-					? { token: this.renderToken, unitKey: this.unitDomKey(unit), spread: this.currentSpread, pages: unit.spreadCount }
+					? {
+						token: this.renderToken, unitKey: this.unitDomKey(unit), spread: this.currentSpread, pages: unit.spreadCount,
+						// The same target goToSpread() moves to; position() is read live, so mid-slide or mid-glide counts.
+						settled: !this.contentNode || Math.abs(this.pageFlow.position(this.contentNode)
+							- this.pageFlow.pageStart(this.contentNode, this.getNavigationStride(), this.currentSpread)) <= 1.5,
+					}
 					: null;
 			},
 			pageOfRange: (range) => {

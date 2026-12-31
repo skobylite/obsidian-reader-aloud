@@ -2763,6 +2763,76 @@ describe("review round 3: the pill turn on moving pages", () => {
 			assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "a"));
 			assert.deepEqual(r.host.turns.map((x) => x[0]), [1, 0]);
 		});
+
+		/* L1-PHONE-1: the phone pill spans the navbar (x 17-383 here), the text runs wider (x 0-400). pillRect()
+		 * then gives the root's width (WIDE), so a sentence starting at the left edge of a covered line counts. */
+		const WIDE = box(669, 718, 0, 400);
+		const STRICT = box(669, 718, 17, 383);
+		/** Block 0 on the pill's lines; each sentence (chars 0 and 21) starts at the left edge, its later words further in. */
+		const leftEdge = (key: string, char: number): Box =>
+			key !== "b0" ? box(100, 120) : char === 0 || char === 21 ? box(677, 696, 0, 10) : box(677, 696, 40, 60);
+
+		for (const paused of [false, true]) {
+			t(`L1-PHONE-1 (${flow}${paused ? ", paused" : ""}): a skip back to a sentence starting at the left edge of a covered line turns no page`, async () => {
+				const r = makeRig();
+				lay(r, flow, leftEdge);
+				const c = controller(r);
+				await readToPush(r, c, () => { r.ui.pill = WIDE; });
+				const before = r.host.turns.length;
+				if (paused) c.userToggle();
+				await skipBack(c);
+				if (paused) c.userToggle();
+				r.engine.start();
+				speak(r, c, [[0, 4], [5, 9]]);
+				assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "a"));
+				assert.deepEqual(r.host.turns.slice(before).map((x) => x[0]), []);
+				assert.equal(r.host.page, 1);
+			});
+		}
+
+		t(`L1-PHONE-1 (${flow}): with the pill's own narrower box the same skip back flips the page back and forth`, async () => {
+			const r = makeRig();
+			lay(r, flow, leftEdge);
+			const c = controller(r);
+			c.userToggle();
+			r.engine.start();
+			speak(r, c, [[0, 4]]);
+			r.engine.end();
+			await flush();
+			r.ui.pill = STRICT;
+			r.engine.start();
+			// The strict box also delays the first push to the second word of sentence b.
+			speak(r, c, [[0, 4]]);
+			assert.deepEqual(r.host.turns.map((x) => x[0]), []);
+			speak(r, c, [[5, 9]]);
+			assert.deepEqual(r.host.turns.map((x) => x[0]), [1]);
+			await skipBack(c);
+			r.engine.start();
+			speak(r, c, [[0, 4], [5, 9]]);
+			assert.deepEqual(r.host.turns.map((x) => x[0]), [1, 0, 1]);
+		});
+
+		t(`L1-PHONE-1 (${flow}): after the voice reached the next page, a skip back to a left-edge sentence under the pill turns no page`, async () => {
+			const r = makeRig();
+			r.host.settingsValue.skipSeconds = 1;
+			lay(r, flow, (key, char) => (key === "b0" && char < 21 ? box(100, 120) : leftEdge(key, char)));
+			r.ui.pill = WIDE;
+			const c = controller(r);
+			// The first push comes at the first word of sentence b, which starts at the left edge.
+			await readToPush(r, c);
+			r.engine.end();
+			await flush();
+			r.engine.start();
+			speak(r, c, [[0, 4]]);
+			assert.equal(r.engine.last.req.chunk.id, chunkId(0, 1, "a"));
+			assert.equal(r.host.page, 1);
+			await skipBack(c);
+			r.engine.start();
+			speak(r, c, [[0, 4], [5, 9]]);
+			assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "b"));
+			assert.deepEqual(r.host.turns.map((x) => x[0]), [1]);
+			assert.equal(r.host.page, 1);
+		});
 	}
 
 	for (const paused of [false, true]) {
@@ -2981,6 +3051,75 @@ describe("review round 3: the pill turn on moving pages", () => {
 		assert.equal(r.host.page, 0);
 		assert.equal(c.snapshot().following, true);
 	});
+
+	/* L3-PHONE-3: turnTo() reports the new page at once (onPageChanged runs inside it), the content moves there over
+	 * 250 ms. Block 1 starts on page 1 in the overlap line: with page 0 shown it sits under the raised pill (y 703). */
+	function moving(r: Rig, flow: "paged" | "vertical", c: () => ReadAloudController): void {
+		let shown = 0;
+		let settled = true;
+		const own = (key: string, char: number): Box => (key !== "b1" ? box(100, 120) : char >= 21 ? box(677, 696) : box(-15, 4));
+		r.deps.firstRect = (range) => {
+			const f = asFake(range);
+			if (!f) return null;
+			const d = shown - r.host.pageOfRange(range);
+			const b = own(f.key, f.start);
+			const dx = flow === "paged" ? d * 400 : 0;
+			const dy = flow === "vertical" ? d * 718 : 0;
+			return box(b.top - dy, b.bottom - dy, b.left - dx, b.right - dx);
+		};
+		const place = r.host.place.bind(r.host);
+		r.host.place = () => {
+			const p = place();
+			return p && { ...p, settled };
+		};
+		const turnTo = r.host.turnTo.bind(r.host);
+		r.host.turnTo = (spread, token) => {
+			const done = turnTo(spread, token);
+			settled = false;
+			c().onPageChanged(true);
+			window.setTimeout(() => {
+				shown = r.host.page;
+				settled = true;
+			}, 250);
+			return done;
+		};
+	}
+
+	for (const flow of FLOWS) {
+		for (const paused of [false, true]) {
+			t(`L3-PHONE-3 (${flow}${paused ? ", paused" : ""}): the voice's turn onto the next page decides the pill turn on the settled page`, async () => {
+				const r = makeRig();
+				r.ui.pill = FULL;
+				let c: ReadAloudController | null = null;
+				moving(r, flow, () => c!);
+				c = controller(r);
+				c.userToggle();
+				r.engine.start();
+				speak(r, c, [[0, 4]]);
+				await next(r, 2);
+				// Block 1, sentence a: the voice reaches page 1 while page 0 shows.
+				r.engine.word(0, 4);
+				if (paused) c.userToggle();
+				tick(10);
+				assert.deepEqual(r.host.turns.map((x) => x[0]), [1], "one turn, no push past the pill mid-move");
+				tick(300);
+				if (paused) {
+					c.userToggle();
+					r.engine.start();
+					speak(r, c, [[0, 4]]);
+				}
+				speak(r, c, [[5, 9]]);
+				assert.deepEqual(r.host.turns.map((x) => x[0]), [1]);
+				assert.equal(r.host.page, 1);
+				// Sentence b, really under the pill on the settled page 1: the pill turn still happens.
+				await next(r);
+				speak(r, c, [[0, 4]]);
+				assert.equal(r.engine.last.req.chunk.id, chunkId(0, 1, "b"));
+				assert.deepEqual(r.host.turns.map((x) => x[0]), [1, 2]);
+				assert.equal(r.host.page, 2);
+			});
+		}
+	}
 
 	type Recorded ={ path: string; spine: number; range: unknown };
 	for (const [name, hidden, autoTurn, recorded] of [

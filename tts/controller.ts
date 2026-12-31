@@ -1645,8 +1645,10 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			// Already turned past the pill: stay until the voice reaches this page.
 			target = page + 1;
 		} else if (page === place.spread && page + 1 < place.pages && page !== s.noPushOn) {
-			// The spoken word is on the shown page but under the player pill (phones): show the next page.
-			const word = this.underPill(s);
+			// The spoken word is on the shown page but under the player pill (phones): show the next page. While the
+			// page still moves there, the word's rect is where it was: the next word decides.
+			if (place.settled === false) s.resyncDue = true;
+			const word = place.settled === false ? null : this.underPill(s);
 			if (word) {
 				target = page + 1;
 				s.pushedFrom = page;

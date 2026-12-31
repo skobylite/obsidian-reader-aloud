@@ -290,6 +290,41 @@ test("pillRect: null while idle, a rectangle while the pill shows", () => {
 	assert.deepEqual(ui.pillRect() && { top: ui.pillRect()?.top, bottom: ui.pillRect()?.bottom }, { top: 669, bottom: 718 });
 });
 
+test("L1-PHONE-1, L2-DESKTOP-1: pillRect spans the whole line in every bottom placement", () => {
+	// Node has no DOMRect; Obsidian (Electron and the mobile web views) does.
+	const g = globalThis as unknown as { DOMRect?: unknown };
+	g.DOMRect ??= class {
+		constructor(public x = 0, public y = 0, public width = 0, public height = 0) {}
+		get left(): number { return this.x; }
+		get top(): number { return this.y; }
+		get right(): number { return this.x + this.width; }
+		get bottom(): number { return this.y + this.height; }
+	};
+	const { ui, root, q } = mountPill();
+	ui.update(state({ status: "playing" }));
+	const pill = q("tmr-tts-player");
+	(pill as unknown as { getBoundingClientRect: () => DOMRect }).getBoundingClientRect = () =>
+		({ top: 669, bottom: 718, left: 37, right: 353, width: 316, height: 49 }) as DOMRect;
+	(root as unknown as { getBoundingClientRect: () => DOMRect }).getBoundingClientRect = () =>
+		({ top: 0, bottom: 844, left: 0, right: 390, width: 390, height: 844 }) as DOMRect;
+	const edges = (): unknown => {
+		const r = ui.pillRect();
+		return r && { top: r.top, bottom: r.bottom, left: r.left, right: r.right };
+	};
+	// Placement A (neither class): the pill hangs in the top band and keeps its own box.
+	assert.deepEqual(edges(), { top: 669, bottom: 718, left: 37, right: 353 });
+	// Placements B1 and B2: the root's width, the pill's own top and bottom.
+	root.addClass("tmr-navbar-tracked");
+	assert.deepEqual(edges(), { top: 669, bottom: 718, left: 0, right: 390 });
+	// L2-DESKTOP-1, placement C (a narrow pane, iPad Split View, a phone with no navbar): the root's width too.
+	root.removeClass("tmr-navbar-tracked");
+	root.addClass("tmr-tts-narrow");
+	assert.deepEqual(edges(), { top: 669, bottom: 718, left: 0, right: 390 });
+	// Back to a wide pane: read fresh, the pill's own box again.
+	root.removeClass("tmr-tts-narrow");
+	assert.deepEqual(edges(), { top: 669, bottom: 718, left: 37, right: 353 });
+});
+
 test("narrow pane: the root is marked at 550px or less, whatever the window width", () => {
 	const dom = obsidianDom();
 	const root = dom.root();

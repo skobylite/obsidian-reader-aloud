@@ -432,6 +432,8 @@ export interface ReaderPlace {
 	unitKey: string;
 	spread: number;
 	pages: number;
+	/** False while the page still moves to `spread` (a slide or glide), so rects are not where they will be. */
+	settled?: boolean;
 }
 
 /** What the controller may ask of the reader view. Every getter tolerates a view with no book. */
