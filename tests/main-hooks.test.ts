@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { setImmediate } from "node:timers";
 import { compileFunction } from "node:vm";
+import { READER_EXTENSIONS } from "../epub";
 
 const main = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
 
@@ -236,4 +237,12 @@ test("RC2-LOGIC-3: the keyboard coming up while a pass runs keeps automatic turn
 	passes.shift()?.();
 	await settle();
 	assert.equal(view.readAloudRelayout, false, "clear once the pass ends");
+});
+
+test("MD-H1: Markdown notes never join the reader's file types or the importer", () => {
+	assert.deepEqual(READER_EXTENSIONS, ["epub", "fb2", "fbz"]);
+	// book-import.ts needs more of Obsidian than the test stub has, so its list is read as text.
+	const importer = readFileSync(new URL("../book-import.ts", import.meta.url), "utf8");
+	const list = /^export const IMPORT_EXTENSIONS = (.*);$/m.exec(importer)?.[1];
+	assert.equal(list, '[...READER_EXTENSIONS, "pdf"]');
 });
