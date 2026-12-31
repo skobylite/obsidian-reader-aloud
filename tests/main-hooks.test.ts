@@ -510,7 +510,9 @@ test("MD-H7: opening a note already in a tab reloads it only when it changed, an
 	}
 	const note = new FakeReader("n.md", true);
 	const book = new FakeReader("b.epub", false);
-	const leaves = [{ view: note }, { view: book }];
+	// R-READ-1: every leaf has the view state and loadIfDeferred of an Obsidian 1.7.2 leaf.
+	const leaf = (view: FakeReader) => ({ view, getViewState: () => ({ type: "reader", state: { file: view.file } }), loadIfDeferred: () => Promise.resolve() });
+	const leaves = [leaf(note), leaf(book)];
 	const plugin = {
 		_openingEpub: false,
 		app: {
@@ -549,4 +551,46 @@ test("MD-H8: the manifest description names Markdown notes", () => {
 	const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8")) as { description: string };
 	assert.equal(manifest.description, "An EPUB and Markdown note reader that reads aloud: system, OpenRouter or local voices, "
 		+ "highlights, linked notes and an inline AI librarian. A fork of Third Mind Reader.");
+});
+
+test("R-READ-1: a note whose reader tab was restored in the background (deferred) is found by its view state, loaded, checked, then shown", async () => {
+	const open = asyncMethod("\tasync openEpubInNewTab(filePath: string): Promise<void> {", ["filePath", "READER_VIEW_TYPE", "ReaderView"]);
+	const calls: string[] = [];
+	class FakeReader {
+		constructor(readonly file: string, readonly isNote: boolean) {}
+		getState() { return { file: this.file }; }
+		reloadIfChanged() { calls.push(`reload ${this.file}`); }
+	}
+	/** A leaf as Obsidian restores a background tab: a DeferredView until loadIfDeferred. */
+	const deferred = (file: string, isNote: boolean) => {
+		const l: { view: unknown; getViewState: () => unknown; loadIfDeferred: () => Promise<void> } = {
+			view: { getState: () => ({}) },
+			getViewState: () => ({ type: "reader", state: { file } }),
+			loadIfDeferred: async () => {
+				calls.push(`loadIfDeferred ${file}`);
+				await Promise.resolve();
+				l.view = new FakeReader(file, isNote);
+			},
+		};
+		return l;
+	};
+	const leaves = [deferred("n.md", true), deferred("b.epub", false)];
+	const plugin = {
+		_openingEpub: false,
+		app: {
+			workspace: {
+				getLeavesOfType: () => leaves,
+				revealLeaf: (l: { getViewState: () => { state: { file: string } } }) => { calls.push(`reveal ${l.getViewState().state.file}`); return Promise.resolve(); },
+				getLeaf: () => {
+					calls.push("new tab");
+					return { setViewState: () => Promise.resolve(), getViewState: () => ({ state: { file: "new" } }) };
+				},
+			},
+		},
+	};
+	await open.call(plugin, "n.md", "reader", FakeReader);
+	assert.deepEqual(calls, ["loadIfDeferred n.md", "reload n.md", "reveal n.md"], "no second tab; loaded before the check");
+	calls.length = 0;
+	await open.call(plugin, "b.epub", "reader", FakeReader);
+	assert.deepEqual(calls, ["new tab", "reveal new"], "a book behaves as before: only a loaded reader tab is found");
 });

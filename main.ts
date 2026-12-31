@@ -7687,11 +7687,16 @@ export default class ThirdMindReader extends Plugin {
 		// Dedup: if this book is already open in a reader tab, reveal it rather than
 		// spawning a duplicate (mirrors the companion-doc dedup, and makes Library
 		// card clicks idempotent). `getState().file` is the live path.
+		// reader-aloud: a note's tab restored in the background at startup holds a DeferredView until it
+		// is shown, so a note is also found by the path in its view state, and loaded before the check.
+		const note = filePath.endsWith(".md");
 		const existing = this.app.workspace.getLeavesOfType(READER_VIEW_TYPE).find((leaf) => {
 			const view = leaf.view;
-			return view instanceof ReaderView && view.getState()?.file === filePath;
+			return (view instanceof ReaderView && view.getState()?.file === filePath)
+				|| (note && leaf.getViewState().state?.file === filePath);
 		});
 		if (existing) {
+			if (note) await existing.loadIfDeferred();
 			const view = existing.view;
 			if (view instanceof ReaderView && view.isNote) view.reloadIfChanged();
 			await this.app.workspace.revealLeaf(existing);
