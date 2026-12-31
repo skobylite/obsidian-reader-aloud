@@ -1,17 +1,17 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { test } from "node:test";
 import { parseHTML } from "linkedom";
 import { markdownToEpubZip, type NoteSource } from "../md";
 import { extractBlocks } from "../tts/extract";
 import type { BlockDom } from "../tts/types";
 
-/** Vault files by path: text for notes, bytes for images. A path resolves only to itself. */
+/** Vault files by path: text for notes, bytes for images. A link resolves to itself, or to itself with ".md". */
 type Files = Map<string, string | Uint8Array>;
 
 function fakeSource(files: Files): NoteSource {
 	return {
-		resolve: (link) => files.has(link) ? link : null,
+		resolve: (link) => files.has(link) ? link : files.has(`${link}.md`) ? `${link}.md` : null,
 		readBinary: (path) => {
 			const f = files.get(path);
 			return f instanceof Uint8Array ? Promise.resolve(new Uint8Array(f).buffer) : Promise.reject(new Error(`no image ${path}`));
@@ -30,9 +30,30 @@ interface Chapter {
 	blocks: BlockDom[];
 }
 
+/** A source that records every read. */
+function tracked(source: NoteSource): { source: NoteSource; reads: string[] } {
+	const reads: string[] = [];
+	return {
+		reads,
+		source: {
+			resolve: (link) => source.resolve(link),
+			readBinary: (path) => {
+				reads.push(path);
+				return source.readBinary(path);
+			},
+			readText: (path) => {
+				reads.push(path);
+				return source.readText(path);
+			},
+		},
+	};
+}
+
 interface Converted {
 	/** Zip entry names, folders left out, in the order they were written. */
 	entries: string[];
+	/** The bytes of a zip entry. */
+	bytes: (name: string) => Promise<Uint8Array>;
 	opf: string;
 	nav: string;
 	container: string;
@@ -41,7 +62,11 @@ interface Converted {
 }
 
 async function convert(text: string, files: Files = new Map(), title = "T"): Promise<Converted> {
-	const zip = await markdownToEpubZip(text, title, fakeSource(files));
+	return convertWith(text, fakeSource(files), title);
+}
+
+async function convertWith(text: string, source: NoteSource, title = "T"): Promise<Converted> {
+	const zip = await markdownToEpubZip(text, title, source);
 	const read = async (name: string): Promise<string> => {
 		const f = zip.file(name);
 		assert.ok(f, `${name} is in the zip`);
@@ -60,6 +85,11 @@ async function convert(text: string, files: Files = new Map(), title = "T"): Pro
 	}
 	return {
 		entries: Object.values(zip.files).filter((f) => !f.dir).map((f) => f.name),
+		bytes: async (name) => {
+			const f = zip.file(name);
+			assert.ok(f, `${name} is in the zip`);
+			return f.async("uint8array");
+		},
 		opf,
 		nav: await read("nav.xhtml"),
 		container: await read("META-INF/container.xml"),
@@ -532,4 +562,293 @@ test("the shapes the owner's notes use most", async () => {
 	assert.deepEqual(spoken(refs.c), ["One.", "Two.", "Note: My note on two.", "Tags: habits small steps", "Three marked.", "Note: Three's note."]);
 	assert.equal(refs.root.querySelectorAll("span.tmr-unspoken > a").length, 3, "each reference is still a link");
 	assert.equal(refs.root.querySelectorAll("li > p").length, 2, "the items with notes keep a paragraph");
+});
+
+const PNG = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1]);
+const GIF = new Uint8Array([71, 73, 70, 56, 57, 97, 2]);
+
+/** The pictures of every chapter: [src, alt]. */
+const pictures = (c: Converted): string[][] =>
+	c.chapters.flatMap((ch) => Array.from(ch.root.querySelectorAll("img"), (img) => [img.getAttribute("src") ?? "", img.getAttribute("alt") ?? ""]));
+
+test("MD-7 pictures: packed once each from the vault, remote ones and missing ones left out", async () => {
+	const files: Files = new Map<string, string | Uint8Array>([["sub dir/p.png", PNG], ["Growth 50% plan.png", GIF], ["Raw%E9.png", PNG],
+		["Upper.PNG", PNG], ["broken.png", "not bytes"]]);
+	const { source, reads } = tracked(fakeSource(files));
+	const c = await convertWith(["![[sub dir/p.png|200]]", "![first](sub%20dir/p.png)", "![second|100x60](<sub dir/p.png>)",
+		"![[sub dir/p.png|A caption]]", "![](<Growth 50% plan.png>)", "![raw](Raw%E9.png)", "![[Upper.PNG]]"].join("\n\n"), source);
+	assert.deepEqual(c.entries.filter((e) => e.startsWith("images/")), ["images/img-0.png", "images/img-1.png", "images/img-2.png", "images/img-3.png"]);
+	assert.deepEqual(pictures(c), [["images/img-0.png", ""], ["images/img-0.png", "first"], ["images/img-0.png", "second"], ["images/img-0.png", "A caption"],
+		["images/img-1.png", ""], ["images/img-2.png", "raw"], ["images/img-3.png", ""]], "the size suffix is dropped, the alt kept");
+	assert.deepEqual(await c.bytes("images/img-0.png"), PNG);
+	assert.deepEqual(await c.bytes("images/img-1.png"), GIF, "a % in the name: the decode does not throw");
+	for (const [n, type] of [[0, "png"], [1, "png"], [2, "png"], [3, "png"]] as const) {
+		assert.ok(c.opf.includes(`<item id="img${n}" href="images/img-${n}.${type}" media-type="image/png"/>`), `manifest item ${n}`);
+	}
+	assert.deepEqual(reads, ["sub dir/p.png", "Growth 50% plan.png", "Raw%E9.png", "Upper.PNG"], "each picture is read once");
+	assert.deepEqual(spoken(c), [], "pictures are not spoken");
+	// The book rule for a drop-cap picture: an alt of one or two letters opening a paragraph is read.
+	assert.deepEqual(spoken(await convert("![A](p.png)nd so on.", new Map([["p.png", PNG]]))), ["And so on."]);
+
+	// Even a lookup that would find something for a web address never gets one.
+	const remote: Files = new Map<string, string | Uint8Array>([...files, ["https://r.org/x.png", PNG], ["//r.org/y.png", PNG],
+		["data:image/png;base64,AAAA", PNG], ["sub dir/p.md", "A note."]]);
+	const goneConverted = await convert(["Before.", "![x](https://r.org/x.png)", "![y](//r.org/y.png)", "![z](data:image/png;base64,AAAA)",
+		"![[missing.png]]", "![m](missing.png)", "![[broken.png]]", "![md](sub%20dir/p.md)", "After ![x](https://r.org/x.png) the text."].join("\n\n"), remote);
+	const gone = { c: goneConverted, root: goneConverted.chapters[0].root, html: goneConverted.chapters[0].html };
+	assert.equal(gone.root.querySelectorAll("img").length, 0);
+	assert.doesNotMatch(gone.html, /<p>\s*<\/p>/, "a paragraph left empty is removed");
+	assert.doesNotMatch(gone.html, /r\.org|data:/);
+	assert.deepEqual(spoken(gone.c), ["Before.", "After the text."]);
+	assert.ok(!gone.c.entries.some((e) => e.startsWith("images/")), "a picture that cannot be read is not packed");
+
+	const throwing: NoteSource = { ...fakeSource(files), readBinary: () => { throw new Error("gone"); } };
+	const still = await convertWith("Text.\n\n![[sub dir/p.png]]\n\nMore.", throwing);
+	assert.deepEqual(spoken(still), ["Text.", "More."], "a read that throws leaves the picture out and the note converts");
+
+	const inline = await convert('See ![a "q" <b>](sub%20dir/p.png) here.', files);
+	assert.equal(inline.chapters[0].root.querySelector("p > img")?.getAttribute("alt"), 'a "q" <b>');
+	assert.match(inline.chapters[0].html, /alt="a &quot;q&quot; &lt;b&gt;"/);
+	assert.deepEqual(spoken(inline), ["See here."]);
+});
+
+test("MD-8 embedded notes are shown and read in place, one level deep; other files show their name", async () => {
+	const other = ["---", "tags: [secret-property]", "---", "Other text. ([View Highlight](https://a.org/1))", "", "## Part", "", "Part text.",
+		"", "### Sub", "", "Sub text.", "", "## Next", "", "Next text. ^n1", "", "Para one. ^p1", "", "- Item b2 ^b2", "    - Nested of b2",
+		"        - Deeper of b2", "- After b2", "", "> Quoted b3.", "> Second line.", "", "^q1", "", "![[Inner]]", "", "![[pic.png]]"].join("\n");
+	const files: Files = new Map<string, string | Uint8Array>([["Other.md", other], ["Inner.md", "Inner text must never be read."],
+		["pic.png", PNG], ["Bad.md", PNG], ["doc.pdf", PNG]]);
+	const run = async (text: string): Promise<{ c: Converted; reads: string[]; root: HTMLElement }> => {
+		const { source, reads } = tracked(fakeSource(files));
+		const c = await convertWith(text, source);
+		return { c, reads, root: c.chapters[0].root };
+	};
+	const embeds = (root: HTMLElement): Element[] => Array.from(root.querySelectorAll("blockquote.md-embed"));
+
+	const whole = await run("Before.\n\n![[Other]]\n\nAfter.");
+	assert.equal(embeds(whole.root).length, 1);
+	assert.equal(embeds(whole.root)[0].querySelector(":scope > p > strong")?.textContent, "Other", "the name in bold first");
+	assert.deepEqual(spoken(whole.c), ["Before.", "Other", "Other text.", "Part", "Part text.", "Sub", "Sub text.", "Next", "Next text.",
+		"Para one.", "Item b2", "Nested of b2", "Deeper of b2", "After b2", "Quoted b3.\nSecond line.", "Inner", "After."]);
+	assert.doesNotMatch(whole.c.chapters[0].html, /secret-property|\^p1|\^b2|\^q1/, "no frontmatter and no block id");
+	assert.equal(whole.root.querySelector('blockquote.md-embed span.tmr-unspoken > a[href="https://a.org/1"]')?.textContent, "View Highlight",
+		"a reference link inside the embed is shown, linked and not spoken");
+	assert.deepEqual(pictures(whole.c), [["images/img-0.png", ""]], "a picture inside the embed is shown");
+	assert.deepEqual(whole.reads, ["Other.md", "pic.png"], "the inner note embed shows its name and is never read");
+	assert.deepEqual(labels(toc(whole.c.nav)), ["T"], "headings inside an embed are not in the Contents");
+
+	assert.equal(embeds((await run("![[Other|An alias]]")).root)[0].querySelector("p > strong")?.textContent, "An alias");
+
+	const cases: [string, string[]][] = [
+		["![[Other#Part]]", ["Part", "Part text.", "Sub", "Sub text."]],
+		["![[Other#  part ]]", ["Part", "Part text.", "Sub", "Sub text."]],
+		["![[Other#Part#Sub]]", ["Sub", "Sub text."]],
+		["![[Other#^p1]]", ["Para one."]],
+		["![[Other#^n1]]", ["Next text."]],
+		["![[Other#^b2]]", ["Item b2", "Nested of b2", "Deeper of b2"]],
+		["![[Other#^q1]]", ["Quoted b3.\nSecond line."]],
+		["- ![[Other#^p1]]\n- ![[Other#^n1]]", ["Para one.", "Next text."]],
+		["> ![[Other#^p1]]", ["Para one."]],
+		["> [!note] A callout\n>\n> ![[Other#^p1]]", ["A callout", "Para one."]],
+	];
+	for (const [text, expected] of cases) {
+		const { c, root } = await run(text);
+		assert.deepEqual(spoken(c), expected, text);
+		assert.ok(embeds(root).length >= 1, `${text}: in an md-embed quote`);
+		assert.equal(root.querySelector("blockquote.md-embed > p > strong"), null, `${text}: no name line for a section or block`);
+	}
+	const item = await run("![[Other#^b2]]");
+	assert.equal(item.root.querySelector("blockquote.md-embed > ul > li > ul > li > ul > li")?.textContent, "Deeper of b2", "the item keeps its nesting");
+	assert.equal(item.root.querySelector("blockquote.md-embed > blockquote"), null);
+	assert.ok((await run("![[Other#^q1]]")).root.querySelector("blockquote.md-embed > blockquote"), "the block before a lone id is the quote");
+
+	const missing = await run("Before.\n\n![[Gone]]\n\n![[Other#No such part]]\n\n![[Other#^nope]]\n\n![[Bad]]\n\nAfter.");
+	assert.deepEqual(spoken(missing.c), ["Before.", "Other", "Other", "After."], "a missing note or a failed read gives nothing; a missing part the name");
+	assert.equal(embeds(missing.root).length, 0);
+	assert.doesNotMatch(missing.c.chapters[0].html, /<p>\s*<\/p>/);
+	assert.deepEqual(missing.reads, ["Other.md", "Bad.md"], "the note is read once for all its embeds; a missing one never");
+
+	const sentence = await run("See ![[Other]] and ![[Other#Part]] and ![[Other#^p1]] now.\n\n![[Other#^p1]] opens this one.");
+	assert.deepEqual(spoken(sentence.c), ["See Other and Other: Part and Other now.", "Other opens this one."],
+		"an embed that shares its paragraph with text shows its name");
+	assert.deepEqual(sentence.reads, []);
+
+	const twice = await run("![[Other#Part]]\n\n![[Other#^p1]]\n\n![[Other]]");
+	assert.equal(embeds(twice.root).length, 3);
+	assert.deepEqual(twice.reads.filter((r) => r === "Other.md"), ["Other.md"], "read once, shown three times");
+	const ids = Array.from(twice.root.querySelectorAll("[id]"), (e) => e.id);
+	assert.equal(new Set(ids).size, ids.length, "heading ids stay unique");
+
+	const notes: Files = new Map([["N.md", "Embedded.[^1]\n\n[^1]: The embedded note's footnote."]]);
+	const fn = await convert("Main.[^1]\n\n![[N]]\n\n![[N]]\n\n[^1]: The main footnote.", notes);
+	const root = fn.chapters[0].root;
+	const refs = Array.from(root.querySelectorAll('a[role="doc-noteref"]'), (a) => a.getAttribute("href") ?? "");
+	assert.deepEqual(refs, ["doc-0.xhtml#md-fn1", "doc-0.xhtml#md-fn2", "doc-0.xhtml#md-fn3"], "footnote ids stay unique");
+	for (const href of refs) assert.ok(root.querySelector(`#${href.split("#")[1]}`), href);
+	assert.equal(root.querySelector("#md-fn2")?.closest("blockquote.md-embed")?.localName, "blockquote", "an embed's footnotes stay in it");
+	assert.equal(root.querySelector("#md-fn1")?.closest("blockquote"), null);
+
+	const big = await convert(`# Top\n\n${"Main words here. ".repeat(900)}\n\n![[Long]]\n\n${"Tail words here. ".repeat(300)}`,
+		new Map([["Long.md", `# Inside\n\n## Big one\n\n${"Embedded words. ".repeat(400)}\n\n## Big two\n\nShort.`]]));
+	assert.equal(big.chapters.length, 1, "a heading inside an embed is never a cut point");
+	assert.deepEqual(labels(toc(big.nav)), ["Top"]);
+
+	const pdf = await run("![[doc.pdf]]\n\n![[doc.pdf|The report]]\n\n![[gone.pdf]]\n\nText ![[doc.pdf]] here.");
+	assert.deepEqual(spoken(pdf.c), ["doc", "The report", "Text doc here."], "another file shows its name; a missing one nothing");
+	assert.deepEqual(pdf.reads, [], "other files are never read");
+});
+
+/** Fixed prose, the same on every run: `count` sentences numbered from `from`. */
+const prose = (from: number, count: number): string =>
+	Array.from({ length: count }, (_, i) => `Sentence ${from + i} tells of the harbour, the market and the long road home.`).join(" ");
+
+/** A piece of exactly `size` characters of source: a heading line, then filler. */
+function piece(heading: string, size: number): string {
+	const head = heading ? `${heading}\n\n` : "";
+	return head + "w".repeat(size - head.length - 2) + "\n\n";
+}
+
+/** Like the long Readwise notes: one H1, then `sections` H2 sections of about 8,700 characters. */
+function longNote(sections: number, extra: (s: number) => string = () => ""): string {
+	const parts = [`# Long note\n\n${prose(0, 20)}\n`];
+	for (let s = 1; s <= sections; s++) parts.push(`## Section ${s}\n\n${prose(s * 1000, 40)}${extra(s)}\n\n${prose(s * 1000 + 40, 40)}\n\n${prose(s * 1000 + 80, 40)}\n`);
+	return parts.join("\n");
+}
+
+/** The text of the heading that opens each chapter. */
+const openers = (c: Converted): string[] => c.chapters.map((ch) => {
+	const first = ch.root.firstElementChild;
+	return `${first?.localName ?? ""} ${first?.textContent ?? ""}`;
+});
+
+test("MD-18 long notes split before top-level H1 and H2, joining short pieces, stable when text is added", async () => {
+	const twoDocs = async (text: string): Promise<number> => (await convert(text)).chapters.length;
+	assert.equal(await twoDocs(piece("## A", 12000) + piece("## B", 3000)), 2, "12,000 then 3,000: a new document");
+	assert.equal(await twoDocs(piece("## A", 12000) + piece("## B", 2999)), 1, "the next piece is too short");
+	assert.equal(await twoDocs(piece("## A", 11999) + piece("## B", 3000)), 1, "the current document is too short");
+	assert.equal(await twoDocs(piece("# A", 12000) + piece("# B", 3000)), 2, "level 1 cuts too");
+	assert.equal(await twoDocs(piece("", 12000) + piece("## B", 3000)), 2, "text before the first heading counts");
+	assert.equal(await twoDocs(piece("## A", 12000) + piece("### B", 3000)), 1, "level 3 never cuts");
+	assert.equal(await twoDocs(piece("## A", 12000) + piece("##", 3000)), 1, "an empty heading never cuts");
+	assert.equal(await twoDocs(piece("## A", 12000) + piece("## B", 3000) + piece("## C", 12000)), 2, "a piece joins until 12,000 are held");
+	const three = await convert(piece("## A", 12000) + piece("## B", 9000) + piece("## C", 3000) + piece("## D", 3000));
+	assert.deepEqual(openers(three), ["h2 A", "h2 B", "h2 D"]);
+
+	const long = await convert(longNote(40));
+	assert.equal(long.chapters.length, 20);
+	assert.deepEqual(long.chapters.map((ch) => ch.href), Array.from({ length: 20 }, (_, k) => `doc-${k}.xhtml`));
+	assert.ok(openers(long).every((o, k) => k === 0 ? o === "h1 Long note" : /^h2 Section \d+$/.test(o)), "each document opens at a heading");
+	const reached = (c: Converted): Set<string> => {
+		const hrefs = new Set<string>();
+		const walk = (es: Entry[]): void => es.forEach((e) => { hrefs.add(e.href.split("#")[0]); walk(e.children); });
+		walk(toc(c.nav));
+		return hrefs;
+	};
+	assert.deepEqual([...reached(long)].sort(), long.chapters.map((ch) => ch.href).sort(), "a Contents entry reaches every document");
+	const contentsOf = (text: string): Promise<string[]> => convert(text).then((c) => c.chapters.map((ch) => ch.html));
+	const before = long.chapters.map((ch) => ch.html);
+
+	for (const added of [`\n${prose(99000, 70)}\n`, `\n## Added later\n\n${prose(99000, 70)}\n`]) {
+		const after = await contentsOf(longNote(40) + added);
+		assert.deepEqual(after.slice(0, before.length - 1), before.slice(0, -1), "text added at the end keeps every earlier document byte for byte");
+	}
+	const sections = longNote(40).split("\n## Section 40");
+	const withH1 = await contentsOf(`${sections[0]}\n# Appendix\n\n${prose(98000, 10)}\n\n## Section 40${sections[1]}`);
+	assert.deepEqual(withH1.slice(0, before.length - 1), before.slice(0, -1), "a second H1 near the end moves no earlier boundary");
+
+	const trailing = Array.from({ length: 6 }, (_, k) => `## New highlights added December ${k + 1}\n\n- A short one. ([View Highlight](https://r.org/${k}))\n`);
+	const joined = await convert(`${longNote(40)}\n${trailing.join("\n")}`);
+	assert.equal(joined.chapters.length, 20, "short sections at the end join the document before them");
+	assert.equal(joined.chapters[19].root.querySelectorAll("h2").length, 8);
+
+	const h3s = Array.from({ length: 30 }, (_, k) => `### Part ${k}\n\n${prose(k * 100, 70)}\n`).join("\n");
+	assert.ok(h3s.length > 140000);
+	assert.equal(await twoDocs(h3s), 1, "a long note with no H1 or H2 stays one document");
+	const paragraphs = Array.from({ length: 700 }, (_, k) => prose(k * 10, 7).slice(0, 428)).join("\n\n");
+	assert.equal(paragraphs.length, 300998);
+	assert.equal(await twoDocs(paragraphs), 1, "300,000 characters in 700 paragraphs");
+	const giant = prose(0, 2600).slice(0, 180000);
+	assert.equal(giant.length, 180000);
+	assert.equal(await twoDocs(giant), 1, "one paragraph of 180,000 characters");
+
+	const nested = (wrap: (s: string) => string): string => Array.from({ length: 6 }, (_, k) => wrap(`## Inner ${k}`) + `\n\n${prose(k * 100, 60)}\n`).join("\n");
+	for (const [name, wrap] of [["quote", (s: string) => `> ${s}`], ["list", (s: string) => `- ${s}`], ["callout", (s: string) => `> [!note]\n> ${s}`]] as const) {
+		const c = await convert(nested(wrap));
+		assert.equal(c.chapters.length, 1, `a heading inside a ${name} never cuts`);
+	}
+
+	const notes = await convert(longNote(40, (s) => s === 3 ? " First a.[^a]" : s === 30 ? " First b.[^b] Again a.[^a]" : "")
+		+ "\n[^a]: The note on a, which has its own.[^c]\n[^b]: The note on b.\n[^c]: Only a footnote refers to this one.\n");
+	const where = (id: string): number => notes.chapters.findIndex((ch) => ch.root.querySelector(`#${id}`) !== null);
+	assert.ok(notes.chapters.length > 10);
+	assert.equal(where("md-fn1"), where("md-fnref1"), "a definition sits in the document of its first reference");
+	assert.equal(where("md-fn2"), where("md-fnref2"));
+	assert.notEqual(where("md-fn1"), where("md-fn2"));
+	assert.equal(where("md-fn3"), where("md-fn1"), "a footnote referred to only from a definition goes with that definition");
+	assert.ok(where("md-fnref1-1") > where("md-fnref1"));
+	for (const ch of notes.chapters) {
+		for (const a of Array.from(ch.root.querySelectorAll('a[role="doc-noteref"], a[role="doc-backlink"]'))) {
+			const [doc, id] = (a.getAttribute("href") ?? "").split("#");
+			assert.ok(notes.chapters.find((c) => c.href === doc)?.root.querySelector(`#${id}`), `${a.getAttribute("href") ?? ""} resolves`);
+		}
+	}
+});
+
+/** The fixture folder as a vault: a link is found from the vault root or by its name, as Obsidian finds it. */
+function fixtureSource(): NoteSource {
+	const all: string[] = [];
+	const walk = (dir: string): void => {
+		for (const f of readdirSync(new URL(dir, FIXTURES))) {
+			const rel = `${dir}${f}`;
+			if (statSync(new URL(rel, FIXTURES)).isDirectory()) walk(`${rel}/`);
+			else all.push(rel);
+		}
+	};
+	walk("");
+	const resolve = (link: string): string | null => {
+		const clean = link.replace(/^\.\//, "");
+		for (const l of [clean, `${clean}.md`]) {
+			const hit = all.find((p) => p === l) ?? (l.includes("/") ? undefined : all.find((p) => p.split("/").pop() === l));
+			if (hit) return hit;
+		}
+		return null;
+	};
+	return {
+		resolve,
+		readBinary: (path) => Promise.resolve(new Uint8Array(readFileSync(new URL(path, FIXTURES))).buffer),
+		readText: (path) => Promise.resolve(readFileSync(new URL(path, FIXTURES), "utf8")),
+	};
+}
+
+test("MD-22 the fixtures end to end: nothing of the syntax is spoken, and every highlight can hold the reading place", async () => {
+	const run = (name: string): Promise<Converted> => convertWith(fixture(name), fixtureSource(), name.replace(/\.md$/, ""));
+	for (const name of fixtureNames) assert.equal((await run(name)).chapters.length, 1, `${name} is one document`);
+
+	const words = (c: Converted): string => spoken(c).join("\n");
+	const article = await run("Readwise article.md");
+	for (const bad of ["View Highlight", "https", "readwise.io", "URL:", "rw-book-cover"]) assert.ok(!words(article).includes(bad), bad);
+	assert.ok(words(article).includes("Most good habits begin as a very small promise"));
+	assert.ok(!words(await run("Readwise book.md")).includes("Location"));
+	assert.ok(!words(await run("Readwise tweet.md")).includes("View Tweet"));
+
+	const syntax = await run("Obsidian syntax.md");
+	for (const bad of ["[[", "[!", "%%", "$$", "^abc123", "SCRIPT RAN", "Click to create", "Missing", "http"]) {
+		assert.ok(!words(syntax).includes(bad), bad);
+	}
+	assert.deepEqual(syntax.entries.filter((e) => e.startsWith("images/")), ["images/img-0.png", "images/img-1.png"], "two pictures, each packed once");
+	assert.deepEqual(pictures(syntax).map(([src]) => src), ["images/img-0.png", "images/img-0.png", "images/img-1.png", "images/img-1.png"]);
+	assert.deepEqual(await syntax.bytes("images/img-0.png"), new Uint8Array(readFileSync(new URL("Obsidian syntax-assets/diagram.png", FIXTURES))));
+	const shown = Array.from(syntax.chapters[0].root.querySelectorAll("blockquote.md-embed"), (b) => b.firstElementChild?.textContent);
+	assert.deepEqual(shown, ["Plain note", "Second section"], "the whole note under its name, and the section");
+	assert.ok(words(syntax).includes("By June the plot is loud with bees."));
+
+	const highlights = Array.from(article.chapters[0].root.querySelectorAll("a"), (a) => a).filter((a) => a.textContent === "View Highlight");
+	assert.equal(highlights.length, 29);
+	// The reader gives a paragraph id only to a p or to an li with no block inside (pretext-layer.ts isRegisterableBlock).
+	for (const a of highlights) {
+		const block = a.closest("p, li");
+		const leaf = block?.localName === "p" || (block?.localName === "li" && !block.querySelector("p, ul, ol, li, div"));
+		assert.ok(leaf, `${block?.textContent ?? ""}: a p or a leaf li`);
+	}
+	assert.equal(highlights.filter((a) => a.closest("li > p")).length, 8, "the items with a nested Note or Tags keep a paragraph");
 });

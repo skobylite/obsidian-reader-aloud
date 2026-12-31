@@ -28,6 +28,17 @@ const TASK = /^\[(.)\](?:[ \t]+|$)/;
 // One to three words and a colon, as in "URL:" or "Source link:".
 const LABEL = /^\s*[^\s:]+(?:\s+[^\s:]+){0,2}:\s*$/;
 const FORMATTING = new Set(["strong_open", "strong_close", "em_open", "em_close", "s_open", "s_close", "mark_open", "mark_close"]);
+/** The picture types Obsidian shows. */
+const IMAGE_TYPES = new Map([["avif", "image/avif"], ["bmp", "image/bmp"], ["gif", "image/gif"], ["jpeg", "image/jpeg"],
+	["jpg", "image/jpeg"], ["png", "image/png"], ["svg", "image/svg+xml"], ["webp", "image/webp"]]);
+// A width, or a width and a height, after the last bar: `|200`, `|100x60`.
+const SIZE = /(?:^|\|)\s*\d+(?:x\d+)?\s*$/;
+// Any scheme ("https:", "data:") or a protocol-relative address: not a file in the vault.
+const SCHEME = /^\s*(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
+/** A document ends before a level-1 or level-2 heading once it holds this much source text... */
+const DOC_MIN = 12000;
+/** ...and the piece that would start the next one holds at least this much. */
+const PIECE_MIN = 3000;
 
 /** Raw HTML tags kept, without their attributes. */
 const HTML_KEPT = new Set(["p", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "blockquote", "strong", "b",
@@ -58,19 +69,40 @@ interface TocEntry {
 
 /** Where footnotes link to, known only once the note is split into documents. */
 interface RenderContext {
-	/** The document that holds the footnote definitions. */
-	footnoteDoc: string;
+	/** The document of each footnote definition, by its number. */
+	defDocs: Map<number, string>;
 	/** The document of each footnote reference, by its id. */
 	refDocs: Map<string, string>;
 }
 
-/** A picture or an embed: `![[link#sub|alias]]`, or `![alt](link)` when `embed` is false. */
-interface MediaRef {
-	embed: boolean;
+/** A picture packed into the archive. */
+interface Asset {
+	href: string;
+	mediaType: string;
+	bytes: Uint8Array;
+}
+
+interface WikiRef {
 	link: string;
 	sub: string;
 	alias: string | null;
-	alt: string;
+}
+
+/** A note embedded alone in its paragraph, at `at` (the paragraph_open). */
+interface NoteEmbed {
+	at: number;
+	token: Token;
+	path: string;
+	ref: WikiRef;
+}
+
+/** A footnote block taken out of a token stream. */
+interface Footnotes {
+	body: Token[];
+	/** Each definition, footnote_open to footnote_close, by its number. */
+	defs: Map<number, Token[]>;
+	open?: Token;
+	close?: Token;
 }
 
 /** Raw HTML filter state, carried across the HTML tokens of one paragraph. */
@@ -84,16 +116,21 @@ interface HtmlState {
 
 /** Translates a Markdown note into an in-memory EPUB archive, so the reader's EPUB
  *  path parses, renders, sanitises and anchors it unchanged. Reads, never writes. */
-export async function markdownToEpubZip(text: string, title: string, _source: NoteSource): Promise<JSZip> {
-	const ctx: RenderContext = { footnoteDoc: "", refDocs: new Map() };
+export async function markdownToEpubZip(text: string, title: string, source: NoteSource): Promise<JSZip> {
+	const ctx: RenderContext = { defDocs: new Map(), refDocs: new Map() };
 	const md = createParser(ctx);
 	const env: Env = {};
-	const tokens = md.parse(preprocess(text), env);
+	const src = preprocess(text);
+	const tokens = md.parse(src, env);
+	// The only reads: embedded notes first, then the pictures of the note and of what was inlined.
+	await embedNotes(md, tokens, source);
+	const assets = await loadImages(tokens, source);
+	placeMedia(tokens, source, assets);
 	numberHeadings(tokens);
-	const docs = splitDocuments(tokens);
+	const docs = splitDocuments(tokens, src);
 	placeFootnotes(docs, ctx);
 	const chapters = docs.map((d) => ({ href: d.href, html: renderDoc(md, d, title, env) }));
-	return packZip(title, chapters, contents(docs, title));
+	return packZip(title, chapters, Array.from(assets.values()), contents(docs, title));
 }
 
 /** Byte order mark, Windows and old Mac line ends, then the properties block. */
@@ -125,11 +162,12 @@ function createParser(ctx: RenderContext): MarkdownIt {
 	rules.md_unspoken_close = () => "</span>";
 	rules.md_math = (t, i) => `<code class="${UNSPOKEN}">${esc(t[i].content)}</code>`;
 	rules.md_math_block = (t, i) => `<pre class="${UNSPOKEN}">${esc(t[i].content)}</pre>\n`;
-	rules.md_embed = (t, i) => mediaHtml({ embed: true, ...parseWikilink(t[i].content), alt: "" });
-	rules.image = (t, i) => mediaHtml({ embed: false, link: String(t[i].attrGet("src") ?? ""), sub: "", alias: null, alt: t[i].content });
+	// placeMedia has turned every embed into a picture, a name or nothing.
+	rules.md_embed = () => "";
+	rules.image = (t, i) => `<img src="${esc(String(t[i].attrGet("src") ?? ""))}" alt="${esc(t[i].content)}" />`;
 	rules.footnote_ref = (t, i) => {
 		const { n, ref } = footnoteIds(t[i]);
-		return `<sup><a href="${ctx.footnoteDoc}#md-fn${n}" id="${ref}" role="doc-noteref">${n}</a></sup>`;
+		return `<sup><a href="${ctx.defDocs.get(n) ?? ""}#md-fn${n}" id="${ref}" role="doc-noteref">${n}</a></sup>`;
 	};
 	rules.footnote_block_open = () => '<section role="doc-endnotes"><hr /><ol>\n';
 	rules.footnote_block_close = () => "</ol></section>\n";
@@ -137,18 +175,13 @@ function createParser(ctx: RenderContext): MarkdownIt {
 	rules.footnote_anchor = (t, i) => {
 		const { ref } = footnoteIds(t[i]);
 		// \uFE0E keeps iOS from drawing the arrow as an emoji.
-		return ` <a href="${ctx.refDocs.get(ref) ?? ctx.footnoteDoc}#${ref}" role="doc-backlink">\u21a9\uFE0E</a>`;
+		return ` <a href="${ctx.refDocs.get(ref) ?? ""}#${ref}" role="doc-backlink">\u21a9\uFE0E</a>`;
 	};
 	return md;
 }
 
-/** What stands in the page for a picture or an embed. They are not converted yet, so nothing is shown. */
-function mediaHtml(_ref: MediaRef): string {
-	return "";
-}
-
 /** The parts of `[[link#sub|alias]]`. In a table the bar is written `\|`. */
-function parseWikilink(inner: string): { link: string; sub: string; alias: string | null } {
+function parseWikilink(inner: string): WikiRef {
 	const bar = /\\?\|/.exec(inner);
 	const target = bar ? inner.slice(0, bar.index) : inner;
 	const alias = bar ? inner.slice(bar.index + bar[0].length).trim() : null;
@@ -288,7 +321,10 @@ function obsidianRules(state: StateCore): void {
 		} else if (t.type === "inline" && t.children) {
 			const heading = tokens[i - 1]?.type === "heading_open";
 			const item = tokens[i - 1]?.type === "paragraph_open" && tokens[i - 2]?.type === "list_item_open";
-			inlineRules(state, t.children, heading, item);
+			const id = inlineRules(state, t.children, heading, item);
+			const block = id ? namedBlock(tokens, i, t.children.every(isBlank)) : undefined;
+			// Kept for `![[note#^id]]`, which finds the block by it.
+			if (block) block.meta = { ...block.meta, blockId: id.toLowerCase() };
 		}
 	}
 	for (let i = 0; i < tokens.length; i++) {
@@ -297,21 +333,37 @@ function obsidianRules(state: StateCore): void {
 	}
 }
 
-function inlineRules(state: StateCore, kids: Token[], heading: boolean, item: boolean): void {
+/** Returns the block id removed from the block, or "". */
+function inlineRules(state: StateCore, kids: Token[], heading: boolean, item: boolean): string {
 	inlineHtml(state, kids);
 	links(state, kids);
-	if (heading) return;
+	if (heading) return "";
 	tags(state, kids);
 	// The end of the block, and in a list item the end of its first line.
 	const ends = [kids.length];
 	const br = kids.findIndex(isBreak);
 	if (item && br >= 0) ends.unshift(br);
+	let id = "";
 	for (const end of ends.reverse()) {
-		blockId(kids, end);
+		id = blockId(kids, end) || id;
 		sourceReference(state, kids, end);
 	}
 	trimEnd(kids);
 	labelAndAddress(state, kids);
+	return id;
+}
+
+/** The block a ` ^id` names: its paragraph, or the list item it starts. An id alone in its
+ *  paragraph names the block before it, as Obsidian writes ids for quotes, tables and lists. */
+function namedBlock(tokens: Token[], i: number, alone: boolean): Token | undefined {
+	const open = tokens[i - 1];
+	if (open?.type !== "paragraph_open") return undefined;
+	const before = tokens[i - 2];
+	if (before?.type === "list_item_open") return before;
+	if (!alone || !before || before.level !== open.level) return open;
+	if (before.nesting === 0) return before;
+	for (let k = i - 3; k >= 0; k--) if (tokens[k].level === before.level && tokens[k].nesting === 1) return tokens[k];
+	return open;
 }
 
 function isBreak(t: Token): boolean {
@@ -546,14 +598,15 @@ function lastBefore(kids: Token[], end: number): number {
 	return j;
 }
 
-/** ` ^id` at the end of a block is an address: removed. */
-function blockId(kids: Token[], end: number): void {
+/** ` ^id` at the end of a block is an address: removed. Returns the id, or "". */
+function blockId(kids: Token[], end: number): string {
 	const j = lastBefore(kids, end);
 	const t = kids[j];
 	const m = t?.type === "text" ? BLOCK_ID.exec(t.content) : null;
-	if (!t || !m) return;
-	if (m.index === 0 && !m[1] && j > 0 && !isBreak(kids[j - 1])) return;
+	if (!t || !m) return "";
+	if (m.index === 0 && !m[1] && j > 0 && !isBreak(kids[j - 1])) return "";
 	t.content = t.content.slice(0, m.index);
+	return m[0].trim().slice(1);
 }
 
 /** Line breaks and blank text left at the end of a block. */
@@ -608,15 +661,55 @@ function footnoteIds(t: Token): { n: number; ref: string } {
 	return { n, ref: `md-fnref${n}${typeof sub === "number" && sub > 0 ? `-${sub}` : ""}` };
 }
 
-/** Footnote links point into the document that holds the definitions, and back to each reference's document. */
+/** Footnote links point into the document of each definition, and back to each reference's document. */
 function placeFootnotes(docs: NoteDoc[], ctx: RenderContext): void {
 	for (const d of docs) {
 		for (const t of d.tokens) {
-			if (t.type === "footnote_block_open") ctx.footnoteDoc = d.href;
+			if (t.type === "footnote_open") ctx.defDocs.set(footnoteIds(t).n, d.href);
 			for (const c of t.children ?? []) if (c.type === "footnote_ref") ctx.refDocs.set(footnoteIds(c).ref, d.href);
 		}
 	}
-	if (!ctx.footnoteDoc) ctx.footnoteDoc = docs[0].href;
+}
+
+/** Takes the footnote block at the top of `tokens` apart. */
+function footnoteDefs(tokens: Token[]): Footnotes {
+	const b = tokens.findIndex((t) => t.type === "footnote_block_open" && t.level === 0);
+	const e = b < 0 ? -1 : tokens.findIndex((t, i) => i > b && t.type === "footnote_block_close");
+	if (e < 0) return { body: tokens, defs: new Map() };
+	const defs = new Map<number, Token[]>();
+	for (let s = b + 1; s < e; s++) {
+		if (tokens[s].type !== "footnote_open") continue;
+		let f = s;
+		while (f < e && tokens[f].type !== "footnote_close") f++;
+		defs.set(footnoteIds(tokens[s]).n, tokens.slice(s, f + 1));
+		s = f;
+	}
+	return { body: [...tokens.slice(0, b), ...tokens.slice(e + 1)], defs, open: tokens[b], close: tokens[e] };
+}
+
+/** The footnotes `tokens` refers to, also through other definitions, that are not taken yet; in number order. */
+function footnotesFor(tokens: Token[], defs: Map<number, Token[]>, taken: Set<number>): number[] {
+	const ids: number[] = [];
+	const visit = (list: Token[]): void => {
+		for (const t of list) {
+			for (const c of t.children ?? []) {
+				const n = c.type === "footnote_ref" ? footnoteIds(c).n : 0;
+				const def = defs.get(n);
+				if (!def || taken.has(n)) continue;
+				taken.add(n);
+				ids.push(n);
+				visit(def);
+			}
+		}
+	};
+	visit(tokens);
+	return ids.sort((a, b) => a - b);
+}
+
+/** A footnote block holding the definitions `ids`. The same open and close tokens serve every document. */
+function footnoteBlock(ids: number[], notes: Footnotes): Token[] {
+	if (!ids.length || !notes.open || !notes.close) return [];
+	return [notes.open, ...ids.flatMap((n) => notes.defs.get(n) ?? []), notes.close];
 }
 
 /** Sequential ids, never from the text: duplicate headings stay distinct, and the
@@ -626,8 +719,250 @@ function numberHeadings(tokens: Token[]): void {
 	for (const t of tokens) if (t.type === "heading_open") t.attrSet("id", `md-h${n++}`);
 }
 
-function splitDocuments(tokens: Token[]): NoteDoc[] {
-	return [{ href: "doc-0.xhtml", tokens }];
+/** A level-1 or level-2 heading at the top of the note (not in a quote, list, callout or embed) with words in it. */
+function isCut(tokens: Token[], i: number): boolean {
+	const t = tokens[i];
+	return t.type === "heading_open" && t.level === 0 && (t.tag === "h1" || t.tag === "h2")
+		&& plainText(tokens[i + 1]?.children ?? []) !== "";
+}
+
+/** Pieces start at each cut. A piece opens a new document only when the current one holds
+ *  DOC_MIN characters of source and the piece PIECE_MIN, so a boundary depends only on the text
+ *  before it and the piece after it: text added at the end never moves an earlier one.
+ *  Footnote definitions go to the document of their first reference. */
+function splitDocuments(tokens: Token[], src: string): NoteDoc[] {
+	const notes = footnoteDefs(tokens);
+	const body = notes.body;
+	const lines = [0];
+	for (let i = src.indexOf("\n"); i >= 0; i = src.indexOf("\n", i + 1)) lines.push(i + 1);
+	const pieces = [{ at: 0, from: 0 }];
+	body.forEach((t, i) => {
+		if (i > 0 && isCut(body, i)) pieces.push({ at: i, from: lines[t.map?.[0] ?? 0] ?? 0 });
+	});
+	const starts = [0];
+	let held = 0;
+	pieces.forEach((p, k) => {
+		const size = (k + 1 < pieces.length ? pieces[k + 1].from : src.length) - p.from;
+		if (k > 0 && held >= DOC_MIN && size >= PIECE_MIN) {
+			starts.push(p.at);
+			held = 0;
+		}
+		held += size;
+	});
+	const docs = starts.map((s, n) => ({ href: `doc-${n}.xhtml`, tokens: body.slice(s, n + 1 < starts.length ? starts[n + 1] : body.length) }));
+	const taken = new Set<number>();
+	const ids = docs.map((d) => footnotesFor(d.tokens, notes.defs, taken));
+	// Every definition has a reference; this only keeps one that has none from being lost.
+	ids[ids.length - 1].push(...Array.from(notes.defs.keys()).filter((n) => !taken.has(n)));
+	docs.forEach((d, n) => d.tokens.push(...footnoteBlock(ids[n], notes)));
+	return docs;
+}
+
+/** A block token at `level`, or with `level` -1 a token inside an inline one. */
+function newToken(type: string, tag: string, nesting: -1 | 0 | 1, level: number): Token {
+	const t = new markdownIt.Token(type, tag, nesting);
+	t.block = level >= 0;
+	t.level = Math.max(level, 0);
+	return t;
+}
+
+/** A paragraph that shows nothing. */
+function hideParagraph(tokens: Token[], at: number): void {
+	tokens[at].hidden = tokens[at + 2].hidden = true;
+	tokens[at + 1].children = [];
+}
+
+function extension(path: string): string {
+	return /\.([^./]+)$/.exec(path)?.[1].toLowerCase() ?? "";
+}
+
+function baseName(path: string): string {
+	return path.split("/").pop() ?? "";
+}
+
+/** Percent escapes decoded; text that is not a valid escape stays as written. */
+function safeDecode(s: string): string {
+	try {
+		return decodeURIComponent(s);
+	} catch {
+		return s;
+	}
+}
+
+/** A read that fails gives null, so the note still converts. */
+async function attempt<T>(read: () => Promise<T>): Promise<T | null> {
+	try {
+		return await read();
+	} catch {
+		return null;
+	}
+}
+
+/** The vault path of what a picture or an embed points to, or null. */
+function mediaTarget(t: Token, source: NoteSource): string | null {
+	if (t.type === "md_embed") return source.resolve(parseWikilink(t.content).link);
+	const src = String(t.attrGet("src") ?? "");
+	return src && !SCHEME.test(src) ? source.resolve(safeDecode(src)) : null;
+}
+
+function isMedia(t: Token): boolean {
+	return t.type === "image" || t.type === "md_embed";
+}
+
+/** A note embed that is the only content of its paragraph (in a list item, quote or callout too). */
+function noteEmbedAt(tokens: Token[], at: number, source: NoteSource): NoteEmbed | null {
+	if (tokens[at].type !== "paragraph_open") return null;
+	const real = (tokens[at + 1]?.children ?? []).filter((k) => !isBlank(k));
+	const token = real[0];
+	if (real.length !== 1 || token.type !== "md_embed") return null;
+	const ref = parseWikilink(token.content);
+	const path = source.resolve(ref.link);
+	return path && extension(path) === "md" ? { at, token, path, ref } : null;
+}
+
+/** Notes embedded alone in a paragraph are shown in place, one level deep; each note is read once.
+ *  Every other note embed is left to placeMedia, which shows its name. */
+async function embedNotes(md: MarkdownIt, tokens: Token[], source: NoteSource): Promise<void> {
+	const embeds = tokens.map((_, i) => noteEmbedAt(tokens, i, source)).filter((e): e is NoteEmbed => e !== null);
+	if (!embeds.length) return;
+	const texts = new Map<string, string | null>();
+	for (const path of new Set(embeds.map((e) => e.path))) texts.set(path, null);
+	await Promise.all(Array.from(texts.keys(), async (path) => texts.set(path, await attempt(() => source.readText(path)))));
+	// Footnote numbers of inlined notes follow the note's own, in reading order, so ids stay unique.
+	let footnotes = tokens.filter((t) => t.type === "footnote_open").length;
+	const shown = embeds.map((e) => {
+		const text = texts.get(e.path);
+		const part = text == null ? null : notePart(md, text, e.ref, footnotes);
+		footnotes += part?.footnotes ?? 0;
+		return { e, text, part };
+	});
+	// From the end, so the positions of earlier embeds stay right.
+	for (const { e, text, part } of shown.reverse()) {
+		if (text == null) {
+			hideParagraph(tokens, e.at);
+		} else if (!part) {
+			// A missing section or block: the note's name, like a link.
+			e.token.type = "md_wikilink";
+			e.token.content = e.ref.alias ?? baseName(e.path).replace(/\.md$/i, "");
+		} else {
+			const level = tokens[e.at].level;
+			const quote = newToken("blockquote_open", "blockquote", 1, level);
+			quote.attrSet("class", "md-embed");
+			const name = e.ref.sub ? [] : boldLine(e.ref.alias ?? baseName(e.path).replace(/\.md$/i, ""), level + 1);
+			// One level deeper than the quote: never a cut point and never in the Contents.
+			for (const t of part.tokens) t.level += level + 1;
+			tokens.splice(e.at, 3, quote, ...name, ...part.tokens, newToken("blockquote_close", "blockquote", -1, level));
+		}
+	}
+}
+
+/** `<p><strong>name</strong></p>`, the title Obsidian shows above an embedded note. */
+function boldLine(name: string, level: number): Token[] {
+	const inline = newToken("inline", "", 0, level + 1);
+	const text = newToken("text", "", 0, -1);
+	text.content = name;
+	inline.children = [newToken("strong_open", "strong", 1, -1), text, newToken("strong_close", "strong", -1, -1)];
+	inline.content = name;
+	return [newToken("paragraph_open", "p", 1, level), inline, newToken("paragraph_close", "p", -1, level)];
+}
+
+/** The tokens an embed shows: the whole note, a section or a block, with the footnotes they use.
+ *  Null when the section or block is not there. */
+function notePart(md: MarkdownIt, text: string, ref: WikiRef, offset: number): { tokens: Token[]; footnotes: number } | null {
+	const all = md.parse(preprocess(text), {});
+	const notes = footnoteDefs(all);
+	const sub = ref.sub;
+	const part = !sub ? notes.body : sub.startsWith("^") ? blockPart(notes.body, sub.slice(1)) : sectionPart(notes.body, sub);
+	if (!part) return null;
+	const tokens = [...part, ...footnoteBlock(footnotesFor(part, notes.defs, new Set()), notes)];
+	for (const t of tokens.flatMap((x) => [x, ...(x.children ?? [])])) {
+		const id = t.meta?.id;
+		if (typeof id === "number" && t.type.startsWith("footnote_")) t.meta = { ...t.meta, id: id + offset };
+	}
+	return { tokens, footnotes: all.filter((t) => t.type === "footnote_open").length };
+}
+
+/** How headings are matched: by their words, ignoring case, spacing and the characters a link cannot hold. */
+function headingKey(s: string): string {
+	return s.replace(/[#^|:[\]%]/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+/** From the heading to just before the next heading of the same or a higher level. For `#A#B` the last part counts. */
+function sectionPart(tokens: Token[], sub: string): Token[] | null {
+	const want = headingKey(sub.split("#").pop() ?? "");
+	const isHeading = (i: number): boolean => tokens[i].type === "heading_open" && tokens[i].level === 0;
+	const at = tokens.findIndex((_, i) => isHeading(i) && headingKey(plainText(tokens[i + 1]?.children ?? [])) === want);
+	if (at < 0 || !want) return null;
+	const level = Number(tokens[at].tag.slice(1));
+	let end = at + 1;
+	while (end < tokens.length && !(isHeading(end) && Number(tokens[end].tag.slice(1)) <= level)) end++;
+	return tokens.slice(at, end);
+}
+
+/** The block that carried ` ^id`; a list item comes with its nested items, inside a list of its kind. */
+function blockPart(tokens: Token[], id: string): Token[] | null {
+	const at = tokens.findIndex((t) => t.meta?.blockId === id.toLowerCase());
+	if (at < 0 || !id) return null;
+	const open = tokens[at];
+	let end = at;
+	if (open.nesting === 1) while (!(tokens[end].nesting === -1 && tokens[end].level === open.level)) end++;
+	const block = tokens.slice(at, end + 1);
+	if (open.type !== "list_item_open") return block;
+	let k = at - 1;
+	while (k > 0 && !(tokens[k].nesting === 1 && tokens[k].level === open.level - 1)) k--;
+	const list = tokens[k];
+	const start = newToken(list.type, list.tag, 1, list.level);
+	start.markup = list.markup;
+	if (list.type === "ordered_list_open" && /^\d+$/.test(open.info)) start.attrSet("start", open.info);
+	return [start, ...block, newToken(list.type.replace("_open", "_close"), list.tag, -1, list.level)];
+}
+
+/** Each picture once, in the order it first appears; one that cannot be read is left out. */
+async function loadImages(tokens: Token[], source: NoteSource): Promise<Map<string, Asset>> {
+	const paths = new Set<string>();
+	for (const t of tokens) {
+		for (const k of t.children ?? []) {
+			const path = isMedia(k) ? mediaTarget(k, source) : null;
+			if (path && IMAGE_TYPES.has(extension(path))) paths.add(path);
+		}
+	}
+	const reads = await Promise.all(Array.from(paths, (path) => attempt(() => source.readBinary(path))));
+	const assets = new Map<string, Asset>();
+	Array.from(paths).forEach((path, i) => {
+		const bytes = reads[i];
+		const ext = extension(path);
+		if (bytes) assets.set(path, { href: `images/img-${assets.size}.${ext}`, mediaType: IMAGE_TYPES.get(ext) ?? "", bytes: new Uint8Array(bytes) });
+	});
+	return assets;
+}
+
+/** Pictures point into the archive; other embeds show their name, or nothing when missing.
+ *  A paragraph left empty (a remote or missing picture) is removed. */
+function placeMedia(tokens: Token[], source: NoteSource, assets: Map<string, Asset>): void {
+	tokens.forEach((t, i) => {
+		if (!t.children?.some(isMedia)) return;
+		t.children = t.children.flatMap((k) => isMedia(k) ? mediaTokens(k, source, assets) : [k]);
+		if (tokens[i - 1]?.type === "paragraph_open" && t.children.every(isBlank)) hideParagraph(tokens, i - 1);
+	});
+}
+
+function mediaTokens(t: Token, source: NoteSource, assets: Map<string, Asset>): Token[] {
+	const path = mediaTarget(t, source);
+	if (!path) return [];
+	const ref = t.type === "md_embed" ? parseWikilink(t.content) : null;
+	const asset = assets.get(path);
+	if (asset) {
+		const img = newToken("image", "img", 0, -1);
+		img.attrSet("src", asset.href);
+		// The alias or alt, without a size; never spoken.
+		img.content = (ref ? ref.alias ?? "" : t.content).replace(SIZE, "").trim();
+		return [img];
+	}
+	if (!ref || IMAGE_TYPES.has(extension(path))) return [];
+	const name = newToken("md_wikilink", "", 0, -1);
+	name.content = extension(path) === "md" ? wikilinkText(t.content)
+		: ref.alias ?? baseName(ref.link).replace(/\.[^.]*$/, "");
+	return [name];
 }
 
 function renderDoc(md: MarkdownIt, doc: NoteDoc, title: string, env: Env): string {
@@ -679,15 +1014,16 @@ function plainText(children: Token[]): string {
 	}).join("").replace(/\s+/g, " ").trim();
 }
 
-function packZip(title: string, chapters: { href: string; html: string }[], toc: TocEntry[]): JSZip {
+function packZip(title: string, chapters: { href: string; html: string }[], assets: Asset[], toc: TocEntry[]): JSZip {
 	const zip = new JSZip();
 	zip.file("mimetype", "application/epub+zip");
 	zip.file("META-INF/container.xml",
 		'<?xml version="1.0" encoding="UTF-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
 		+ '<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>');
 	for (const c of chapters) zip.file(c.href, c.html);
+	for (const a of assets) zip.file(a.href, a.bytes);
 	zip.file("nav.xhtml", renderNav(title, toc));
-	zip.file("content.opf", renderOpf(title, chapters.map((c) => c.href)));
+	zip.file("content.opf", renderOpf(title, chapters.map((c) => c.href), assets));
 	return zip;
 }
 
@@ -699,9 +1035,11 @@ function renderNav(title: string, toc: TocEntry[]): string {
 		+ `<head><title>${escapeXml(title)}</title></head><body><nav epub:type="toc">${list(toc)}</nav></body></html>`;
 }
 
-function renderOpf(title: string, hrefs: string[]): string {
+function renderOpf(title: string, hrefs: string[], assets: Asset[]): string {
 	const items = ['<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'];
 	hrefs.forEach((href, i) => items.push(`<item id="doc${i}" href="${escapeXml(href)}" media-type="application/xhtml+xml"/>`));
+	// The href is the zip path, so the reader finds the picture by it.
+	assets.forEach((a, i) => items.push(`<item id="img${i}" href="${escapeXml(a.href)}" media-type="${a.mediaType}"/>`));
 	const spine = hrefs.map((_, i) => `<itemref idref="doc${i}"/>`).join("");
 	return '<?xml version="1.0" encoding="UTF-8"?>'
 		+ '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">'
