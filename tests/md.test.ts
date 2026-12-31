@@ -957,3 +957,23 @@ test("A8 a block id at the end of any line is removed and names the smallest blo
 	assert.equal(h.chapters[0].root.querySelector("blockquote.md-embed p"), null, "the heading alone, not its section");
 	assert.deepEqual(spoken(await convert("![[Target#^code]]\n\n![[Target#^glued]]", files)), ["Target", "Target"], "code and a glued caret are no ids");
 });
+
+test("A9 a section embed matches its heading loosely when no heading matches as written", async () => {
+	const target = ["## 1. First steps", "", "Step text.", "", "## Plan, part 2: now", "", "Plan text.", "", "## **Bold** part & more", "",
+		"Bold text.", "", "## About [[Other|Alias]]", "", "About text.", "", "## A-b", "", "Hyphen.", "", "## A b!", "", "Bang.", "",
+		"## x-y", "", "Loose.", "", "## x y", "", "Exact.", "", "## Café Ünïcode", "", "Accents."].join("\n");
+	const files: Files = new Map([["Target.md", target]]);
+	const cases: [string, string[]][] = [
+		["![[Target#1 First steps]]", ["1. First steps", "Step text."]],
+		["![[Target#Plan part 2 now]]", ["Plan, part 2: now", "Plan text."]],
+		["![[Target#bold PART more]]", ["Bold part & more", "Bold text."]],
+		["![[Target#About Other Alias]]", ["About Alias", "About text."]],
+		["![[Target#About Alias]]", ["About Alias", "About text."]],
+		["![[Target#a b]]", ["A-b", "Hyphen."]],
+		["![[Target#x y]]", ["x y", "Exact."]],
+		["![[Target#cafe unicode]]", ["Target"]],
+		["![[Target#café  ünïcode.]]", ["Café Ünïcode", "Accents."]],
+		["![[Target#First steps]]", ["Target"]],
+	];
+	for (const [text, expected] of cases) assert.deepEqual(spoken(await convert(text, files)), expected, text);
+});

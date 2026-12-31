@@ -962,11 +962,23 @@ function headingKey(s: string): string {
 	return s.replace(/[#^|:[\]%]/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
 }
 
+// Built at runtime: the type library targets ES6, which has no property escapes.
+const NOT_WORD = new RegExp("[^\\p{L}\\p{N}]+", "gu");
+
+/** Lower case, every run of characters that are not letters or digits one space. */
+function looseKey(s: string): string {
+	return s.toLowerCase().replace(NOT_WORD, " ").trim();
+}
+
 /** From the heading to just before the next heading of the same or a higher level. For `#A#B` the last part counts. */
 function sectionPart(tokens: Token[], sub: string): Token[] | null {
 	const want = headingKey(sub.split("#").pop() ?? "");
 	const isHeading = (i: number): boolean => tokens[i].type === "heading_open" && tokens[i].level === 0;
-	const at = tokens.findIndex((_, i) => isHeading(i) && headingKey(plainText(tokens[i + 1]?.children ?? [])) === want);
+	const shown = (i: number): string => plainText(tokens[i + 1]?.children ?? []);
+	let at = tokens.findIndex((_, i) => isHeading(i) && headingKey(shown(i)) === want);
+	// Else loosely: only letters and digits count, against the shown text and the source text.
+	const loose = looseKey(want);
+	if (at < 0 && loose) at = tokens.findIndex((_, i) => isHeading(i) && (looseKey(shown(i)) === loose || looseKey(tokens[i + 1]?.content ?? "") === loose));
 	if (at < 0 || !want) return null;
 	const level = Number(tokens[at].tag.slice(1));
 	let end = at + 1;
