@@ -1252,3 +1252,19 @@ test("R-SEC-01 inlined embeds share one budget: a note that embeds itself stays 
 	const part = await rawDocs("![[S#Part]]\n\n".repeat(400), new Map([["S.md", sections]]));
 	assert.equal((part.match(/class="md-embed"/g) ?? []).length, 400);
 });
+
+test("R-CONV-01 a Markdown link to a note whose text is its own address shows the text without .md", async () => {
+	const cases: [string, string][] = [
+		["[Plan.md](Plan.md)", "Plan"], ["[Market research.md](Market%20research.md)", "Market research"],
+		["([Plan.md](Plan.md))", "(Plan)"], ["[Plan.md](./Plan.md)", "Plan"], ["[notes.MD](notes.MD)", "notes"],
+		["[mailto:a@b.org](mailto:a@b.org)", "a@b.org"], ["<mailto:x@y.md>", "x@y.md"],
+		["[x](obsidian://open?x)", "x"], ["[f](file:///a.pdf)", "f"],
+	];
+	for (const [link, text] of cases) {
+		const { c, root } = await page(`See ${link} now.`);
+		assert.deepEqual(spoken(c), [`See ${text} now.`], link);
+		assert.equal(root.querySelector("p")?.textContent, `See ${text} now.`, link);
+	}
+	const web = await page("[https://www.x.org/a.md](https://www.x.org/a.md)");
+	assert.equal(web.root.querySelector('a[href="https://www.x.org/a.md"]')?.textContent, "x.org", "a web address shows its host (A12)");
+});

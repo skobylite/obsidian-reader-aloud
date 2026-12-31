@@ -712,7 +712,8 @@ function links(state: StateCore, kids: Token[]): void {
 			continue;
 		}
 		const last = inner.filter((c) => c.type === "text").pop();
-		if (last) last.content = address ? last.content.replace(/^mailto:/i, "") : last.content.replace(/\.md$/i, "");
+		// By the scheme, not by whether the text is the address: `[Plan.md](Plan.md)` shows "Plan".
+		if (last) last.content = /^mailto:/i.test(href) ? last.content.replace(/^mailto:/i, "") : last.content.replace(/\.md$/i, "");
 		kids.splice(close, 1);
 		kids.splice(k--, 1);
 	}
