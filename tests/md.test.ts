@@ -1521,6 +1521,26 @@ test("L-DESK-3-01 a #tag in a heading is spoken without its #; the Contents labe
 	assert.equal(id.root.querySelector("h2")?.textContent, "^only-id", "a heading that is only a block id keeps it as its text");
 });
 
+test("L-DESK-3-02 a source reference in a heading is left out of its Contents label", async () => {
+	const label = async (text: string): Promise<unknown[]> => labels(toc((await convert(`# Title\n\n${text}`)).nav));
+	assert.deepEqual(await label("## Heading text ([View Highlight](https://r.example/9))"), ["Title", "Heading text"]);
+	assert.deepEqual(await label("## Spaced ( [View Tweet](https://r.example/1) )"), ["Title", "Spaced"]);
+	assert.deepEqual(await label("## A ([ref](https://u.example)) b"), ["Title", "A b"], "in the middle, single spaces");
+	assert.deepEqual(await label("## Sec: One? ([ref](https://u.example)) ^h1"), ["Title", "Sec: One?"], "with a block id (A8)");
+	assert.deepEqual(await label("### Level three ([ref](https://u.example))"), ["Title", "Level three"]);
+	assert.deepEqual(await label("## ([x](https://a.example))"), ["Title", "(x)"], "a heading that is only a reference keeps a label");
+	assert.deepEqual(await label("## Plan #todo ([ref](https://u.example))"), ["Title", "Plan #todo"], "a tag's # stays in the label");
+	assert.deepEqual(await label("## Open ==mark"), ["Title", "Open ==mark"], "an unpaired marker stays in the label as shown");
+	assert.deepEqual(await label("## Source https://www.example.org/a"), ["Title", "Source example.org"]);
+	const page1 = await page("## Heading text ([View Highlight](https://r.example/9))\n\nBody.");
+	assert.ok(page1.html.includes('<span class="tmr-unspoken">(<a href="https://r.example/9">View Highlight</a>)</span>'), "the page still shows it");
+	const embeds = await convert("![[Other#Heading text]]\n\n![[Other#Heading text View Highlight]]",
+		new Map([["Other.md", "## Heading text ([View Highlight](https://r.example/9))\n\nUnder it."]]));
+	assert.equal(spoken(embeds).filter((t) => t === "Under it.").length, 1, "A9 keys are unchanged: the shown text still holds the reference");
+	const cut = await convert(piece("## A ([r](https://u.example))", 12000) + piece("## B ([r](https://u.example))", 3000));
+	assert.equal(cut.chapters.length, 2, "still a cut point");
+});
+
 test("R-CONV-06 an escaped character is that character: no tag, task, callout, block id or line marker", async () => {
 	const tag = await page("Use \\#draft here");
 	assert.deepEqual(spoken(tag.c), ["Use #draft here"]);

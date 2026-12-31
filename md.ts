@@ -1450,7 +1450,9 @@ function contents(docs: NoteDoc[], title: string): TocEntry[] {
 		d.tokens.forEach((t, i) => {
 			if (t.type !== "heading_open" || t.level !== 0) return;
 			const level = Number(t.tag.slice(1));
-			const label = plainText(d.tokens[i + 1]?.children ?? []);
+			const kids = d.tokens[i + 1]?.children ?? [];
+			// A source reference is not part of the label; a heading that is only one keeps it.
+			const label = plainText(kids, true) || plainText(kids);
 			if (level > 3 || !label) return;
 			if (d === docs[0] && i === 0) startsWithEntry = true;
 			flat.push({ label, href: `${d.href}#${String(t.attrGet("id"))}`, level, children: [] });
@@ -1475,8 +1477,13 @@ function contents(docs: NoteDoc[], title: string): TocEntry[] {
 	return roots;
 }
 
-function plainText(children: Token[]): string {
+/** The text of a heading or block; `skipSpans` leaves out what an unspoken span holds. */
+function plainText(children: Token[], skipSpans = false): string {
+	let depth = 0;
 	return children.map((c) => {
+		if (skipSpans && c.type === "md_unspoken_open") depth++;
+		if (skipSpans && c.type === "md_unspoken_close") depth = Math.max(0, depth - 1);
+		if (depth) return "";
 		if (["text", "code_inline", "md_wikilink", "md_unspoken", "md_escaped"].includes(c.type)) return c.content;
 		return c.type === "softbreak" || c.type === "hardbreak" ? " " : "";
 	}).join("").replace(/\s+/g, " ").trim();
