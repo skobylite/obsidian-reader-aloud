@@ -35,6 +35,7 @@ import {
 } from "obsidian";
 import {
 	parseBook,
+	parseEpubZip,
 	READER_EXTENSIONS,
 	renderSpineRange,
 	renderSpineInert, // reader-aloud
@@ -50,6 +51,7 @@ import {
 	EpubTocItem,
 	type EpubLinkPreview,
 } from "./epub";
+import { markdownToEpubZip, type NoteSource } from "./md";
 import { OffsetMap, type CursorRange, isRegisterableBlock, REGISTERABLE_BLOCK_SELECTOR, decorateChapterOpeners } from "./pretext-layer";
 import { paintTocPages, renderTocTree, revealActiveTocRows } from "./toc-tree";
 import { findPrintPages, lastLabelBefore, pageAtTop, type PlacedMark, type PrintPages } from "./print-pages";
@@ -846,6 +848,28 @@ interface CapacitorGlobal {
 	registerPlugin?: (name: string) => CapacitorStatusBar;
 }
 
+/** What md.ts reads from the vault for one note. Links resolve from the note's own folder. */
+function noteSource(app: App, note: TFile): NoteSource {
+	const read = <T>(path: string, how: (file: TFile) => Promise<T>): Promise<T> => {
+		const file = app.vault.getFileByPath(path);
+		return file ? how(file) : Promise.reject(new Error(`${path} is not in the vault`));
+	};
+	return {
+		resolve: (link) => {
+			// The lookup fails on a link that still carries its #subpath.
+			const path = getLinkpath(link);
+			return path ? app.metadataCache.getFirstLinkpathDest(path, note.path)?.path ?? null : null;
+		},
+		readBinary: (path) => read(path, (file) => app.vault.readBinary(file)),
+		readText: (path) => read(path, (file) => app.vault.cachedRead(file)),
+	};
+}
+
+/** Changes when the note's file changes. */
+function stampOf(file: TFile): string {
+	return `${file.stat.mtime}:${file.stat.size}`;
+}
+
 // ─── REGION: ReaderView — Fields ────────────────────────────────────────────
 export class ReaderView extends ItemView {
 	private currentFile: TFile | null = null;
@@ -1005,6 +1029,8 @@ export class ReaderView extends ItemView {
 	private hiddenReleaseTimer: number | null = null;
 	private released = false;
 	private restoring: Promise<void> | null = null;
+	/** The note's file as it was when it was last loaded; empty after a failed load, so the next open retries. */
+	private noteStamp = "";
 	// reader-aloud: the view's read-aloud controller and the state its host needs.
 	readonly readAloud: ReadAloudController;
 	/** Set only around the controller's own synchronous advance/retreat/savePosition calls. */
@@ -2031,6 +2057,19 @@ export class ReaderView extends ItemView {
 		this.slide?.prepare();
 	}
 
+	/** A Markdown note, not a book: annotations, bookmarks and chapter initials are off. */
+	get isNote(): boolean {
+		return this.currentFile?.extension === "md";
+	}
+
+	/** Opening a note that is already in this tab again shows its edits, at the same place. */
+	reloadIfChanged(): void {
+		// A released or restoring tab reads the file again on its own; a second load would race it.
+		if (!this.isNote || this.released || this.restoring) return;
+		const file = this.currentFile;
+		if (file && stampOf(file) !== this.noteStamp) this.reloadInPlace(file);
+	}
+
 	private reloadInPlace(file: TFile): void {
 		this.flushPositionSave();
 		// reader-aloud: keep the spoken position across the reload and continue after it.
@@ -2976,9 +3015,18 @@ export class ReaderView extends ItemView {
 		this.pageFlow = verticalPagesOn(this.app) ? VERTICAL : PAGED;
 		this.syncStacked();
 		this.renderShell();
+		this.contentEl.toggleClass("tmr-note", this.isNote);
 		this.adoptCapitals();
 		if (READER_EXTENSIONS.includes(file.extension)) {
 			await this.loadEpub(async () => parseBook(await this.app.vault.readBinary(file), file.extension), initialPos);
+		} else if (file.extension === "md") {
+			const before = this.book;
+			// Taken first, so a second open during this load does not load it again.
+			this.noteStamp = stampOf(file);
+			await this.loadEpub(async () => parseEpubZip(await markdownToEpubZip(
+				await this.app.vault.cachedRead(file), file.basename, noteSource(this.app, file))), initialPos);
+			// A failed parse leaves the old book in place.
+			if (this.book === before) this.noteStamp = "";
 		} else {
 			this.showError(`Unsupported file type: .${file.extension}`);
 		}
@@ -3123,7 +3171,7 @@ export class ReaderView extends ItemView {
 				return;
 			}
 			console.error("[ThirdMindReader] epub parse error", err);
-			this.showError(`Failed to open epub: ${(err as Error).message}`);
+			this.showError(`${this.isNote ? "Couldn't open this note" : "Failed to open epub"}: ${(err as Error).message}`);
 		}
 	}
 

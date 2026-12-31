@@ -246,3 +246,118 @@ test("MD-H1: Markdown notes never join the reader's file types or the importer",
 	const list = /^export const IMPORT_EXTENSIONS = (.*);$/m.exec(importer)?.[1];
 	assert.equal(list, '[...READER_EXTENSIONS, "pdf"]');
 });
+
+/** The statements inside a method's braces, ready for compileFunction. */
+function inner(signature: string): string {
+	const src = body(signature);
+	return src.slice(src.indexOf("{") + 1);
+}
+
+/** An async method's statements, compiled so that `this` is the stand-in it is called on. */
+function asyncMethod(signature: string, params: string[]): (...args: unknown[]) => Promise<void> {
+	return compileFunction(`return (async () => {${inner(signature)}\n})();`, params) as (...args: unknown[]) => Promise<void>;
+}
+
+test("MD-H2: a note loads through markdownToEpubZip and parseEpubZip, with its stamp taken first and cleared after a failed parse", async () => {
+	const load = asyncMethod("\tprivate async loadFile(", [
+		"file", "initialPos", "READER_EXTENSIONS", "parseBook", "parseEpubZip", "markdownToEpubZip", "noteSource", "stampOf",
+		"verticalPagesOn", "VERTICAL", "PAGED",
+	]);
+	const calls: string[] = [];
+	const make = (extension: string, parseOk: boolean) => {
+		const file = { extension, basename: "My note", path: `n.${extension}`, stat: { mtime: 5, size: 10 } };
+		const view = {
+			book: "old" as unknown,
+			noteStamp: "earlier",
+			currentFile: file,
+			get isNote() { return this.currentFile.extension === "md"; },
+			app: {
+				vault: {
+					cachedRead: (f: unknown) => { calls.push(`cachedRead ${f === file}`); return Promise.resolve("# Text"); },
+					readBinary: () => { calls.push("readBinary"); return Promise.resolve(new ArrayBuffer(1)); },
+				},
+			},
+			resetViewState: () => undefined,
+			syncStacked: () => undefined,
+			renderShell: () => calls.push("renderShell"),
+			adoptCapitals: () => calls.push("adoptCapitals"),
+			contentEl: { toggleClass: (cls: string, on: boolean) => calls.push(`toggleClass ${cls} ${on}`) },
+			showError: (m: string) => calls.push(`error ${m}`),
+			loadEpub: async (parse: () => Promise<unknown>) => {
+				calls.push(`stamp before load ${view.noteStamp}`);
+				try { view.book = await parse(); } catch { calls.push("parse failed"); }
+			},
+		};
+		return { file, view, parseOk };
+	};
+	const run = async (extension: string, parseOk: boolean) => {
+		calls.length = 0;
+		const { file, view } = make(extension, parseOk);
+		await load.call(view, file, undefined, ["epub", "fb2", "fbz"],
+			() => { calls.push("parseBook"); return "book"; },
+			(zip: unknown) => { calls.push(`parseEpubZip ${String(zip)}`); if (!parseOk) throw new Error("bad"); return "note book"; },
+			(text: string, title: string, source: unknown) => { calls.push(`convert ${text} ${title} ${String(source)}`); return Promise.resolve("zip"); },
+			(app: unknown, f: unknown) => { calls.push(`noteSource ${app === view.app} ${f === file}`); return "source"; },
+			(f: { stat: { mtime: number; size: number } }) => `${f.stat.mtime}:${f.stat.size}`,
+			() => false, "vertical", "paged");
+		return view;
+	};
+
+	const ok = await run("md", true);
+	assert.equal(ok.book, "note book");
+	assert.equal(ok.noteStamp, "5:10");
+	assert.deepEqual(calls, [
+		"renderShell", "toggleClass tmr-note true", "adoptCapitals", "stamp before load 5:10",
+		"cachedRead true", "noteSource true true", "convert # Text My note source", "parseEpubZip zip",
+	]);
+
+	const failed = await run("md", false);
+	assert.equal(failed.book, "old", "a failed parse leaves the old book");
+	assert.equal(failed.noteStamp, "", "so the next open retries");
+
+	const book = await run("epub", true);
+	assert.equal(book.book, "book");
+	assert.equal(book.noteStamp, "earlier", "a book never touches the stamp");
+	assert.ok(calls.includes("toggleClass tmr-note false"));
+	assert.ok(calls.includes("parseBook") && calls.includes("readBinary"));
+	assert.ok(!calls.some((c) => c.startsWith("convert") || c.startsWith("cachedRead")), "a book never goes through md.ts");
+
+	const error = body("\tprivate async loadEpub(");
+	assert.match(error, /this\.showError\(`\$\{this\.isNote \? "Couldn't open this note" : "Failed to open epub"\}: \$\{\(err as Error\)\.message\}`\);/);
+});
+
+test("MD-H2: a note's links resolve from its own path with the #subpath dropped, and a missing file rejects", async () => {
+	const at = main.indexOf("function noteSource(app: App, note: TFile): NoteSource {");
+	assert.ok(at >= 0);
+	const src = main.slice(main.indexOf("{", at) + 1, main.indexOf("\n}\n", at))
+		.replace("const read = <T>(path: string, how: (file: TFile) => Promise<T>): Promise<T> =>", "const read = (path, how) =>");
+	const make = compileFunction(src, ["app", "note", "getLinkpath"]) as (app: unknown, note: unknown, getLinkpath: (l: string) => string) => {
+		resolve(link: string): string | null; readBinary(path: string): Promise<ArrayBuffer>; readText(path: string): Promise<string>;
+	};
+	const lookups: string[] = [];
+	const files = new Map([["Notes/pic.png", { path: "Notes/pic.png" }], ["Notes/Other.md", { path: "Notes/Other.md" }]]);
+	const app = {
+		metadataCache: {
+			getFirstLinkpathDest: (link: string, from: string) => {
+				lookups.push(`${link} from ${from}`);
+				return link === "Other" ? files.get("Notes/Other.md") : null;
+			},
+		},
+		vault: {
+			getFileByPath: (p: string) => files.get(p) ?? null,
+			readBinary: (f: unknown) => Promise.resolve(f === files.get("Notes/pic.png") ? new ArrayBuffer(3) : new ArrayBuffer(0)),
+			cachedRead: (f: unknown) => Promise.resolve(f === files.get("Notes/Other.md") ? "other text" : ""),
+		},
+	};
+	// As Obsidian's getLinkpath: the part before the first "#".
+	const source = make(app, { path: "Notes/Note.md" }, (l) => l.split("#")[0]);
+	assert.equal(source.resolve("Other#^abc"), "Notes/Other.md");
+	assert.equal(source.resolve("Missing"), null);
+	assert.equal(source.resolve("#Part"), null, "a link to the note's own heading is not a file to read");
+	assert.deepEqual(lookups, ["Other from Notes/Note.md", "Missing from Notes/Note.md"]);
+	assert.equal((await source.readBinary("Notes/pic.png")).byteLength, 3);
+	assert.equal(await source.readText("Notes/Other.md"), "other text");
+	await assert.rejects(source.readBinary("Notes/gone.png"));
+	await assert.rejects(source.readText("Notes/gone.md"));
+});
+
