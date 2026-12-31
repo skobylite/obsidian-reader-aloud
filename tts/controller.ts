@@ -1807,9 +1807,16 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 
 	/** Page of a block's text from `start`; -1 when unknown. Only the first rect of the range counts, and the
 	 *  text just after `start` shares its line: a short range first, so a long paragraph is not measured to
-	 *  its end once for every sentence. The whole rest of the block only when the short range has no rect. */
+	 *  its end once for every sentence. The whole rest of the block only when the short range has no rect.
+	 *  A start at or before the first letter takes the whole range at once: a range must take in the opening
+	 *  letter for a drop capital's box to be its first rect, and marks before that letter can outrun the probe. */
 	private pageOf(block: BlockDom, start: number): number {
 		const end = block.text.length;
+		const lead = /^[\p{P}\s]*\p{L}/u.exec(block.text);
+		if (lead && start < lead[0].length) {
+			const whole = this.deps.rangeOf(block, start, end);
+			return whole ? this.host.pageOfRange(whole) : -1;
+		}
 		const near = Math.min(end, start + PAGE_PROBE_CHARS);
 		const short = this.deps.rangeOf(block, start, near);
 		const page = short ? this.host.pageOfRange(short) : -1;

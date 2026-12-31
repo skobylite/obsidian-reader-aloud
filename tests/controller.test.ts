@@ -3310,10 +3310,12 @@ describe("LAST-1: the page of a sentence start is read from a short range", () =
 	class LayoutHost extends FakeHost {
 		layout = new Map<string, number[]>();
 		asked: number[] = [];
+		askedFrom: number[] = [];
 		pageOfRange(range: Range): number {
 			const r = asFake(range);
 			if (!r) return -1;
 			this.asked.push(r.end - r.start);
+			this.askedFrom.push(r.start);
 			const pages = this.layout.get(`${r.spine}:${r.key}`) ?? [];
 			for (let i = r.start; i < r.end; i++) if ((pages[i] ?? -1) >= 0) return pages[i];
 			return -1;
@@ -3331,28 +3333,36 @@ describe("LAST-1: the page of a sentence start is read from a short range", () =
 	}
 
 	/** One block of `n` sentences, 50 sentences a page, the reader on the last page: the walk passes every sentence. */
-	function walk(n: number): { asked: number[]; found: Pos | null } {
+	function walk(n: number): { asked: number[]; askedFrom: number[]; length: number; found: Pos | null } {
 		const block = longBlock(n);
 		const host = new LayoutHost([[block]]);
 		host.layout.set("0:b0", Array.from(block.text, (_, i) => Math.floor(i / 22 / 50)));
 		host.page = Math.floor((n - 1) / 50);
 		const r = setup({ host });
 		host.asked = [];
+		host.askedFrom = [];
 		const found = inner(r.c).firstOnPage();
-		return { asked: host.asked, found };
+		return { asked: host.asked, askedFrom: host.askedFrom, length: block.text.length, found };
 	}
 
 	t("(a) the sentence walk asks only short ranges, and the work grows in a straight line", () => {
 		const totals: number[] = [];
+		const lengths: number[] = [];
 		for (const n of [1000, 2000, 4000]) {
-			const { asked, found } = walk(n);
+			const { asked, askedFrom, length, found } = walk(n);
 			assert.deepEqual(found, { spine: 0, blockKey: "b0", char: Math.floor((n - 1) / 50) * 50 * 22 });
-			if (n === 2000) assert.ok(asked.every((len) => len <= 64), "every range is at most 64 characters");
+			// Z-POS-1: the block start (before its first letter) is measured whole, as at 80a533b: the binary
+			// search and sentence 0 each ask it once. Every other range is at most 64 characters.
+			if (n === 2000) {
+				assert.ok(asked.every((len, i) => len <= 64 || askedFrom[i] === 0), "every range from a later start is at most 64 characters");
+				assert.ok(asked.filter((len) => len > 64).length <= 2, "at most two whole ranges");
+			}
 			totals.push(asked.reduce((a, b) => a + b, 0));
+			lengths.push(length);
 		}
-		// The old pageOf asked about 11 × n² characters (1000 sentences: about 10 million); now at most 64 a call.
-		// Measured: 60,928, 124,928 and 252,928 characters for 1,000, 2,000 and 4,000 sentences.
-		[1000, 2000, 4000].forEach((n, i) => assert.ok(totals[i] <= 64 * (n + 2), `${n} sentences: ${totals[i]}`));
+		// The old pageOf asked about 11 × n² characters (1000 sentences: about 10 million); now at most 64 a call
+		// plus the whole block at most twice from its start.
+		[1000, 2000, 4000].forEach((n, i) => assert.ok(totals[i] <= 64 * (n + 2) + 2 * lengths[i], `${n} sentences: ${totals[i]}`));
 		assert.ok(Math.abs(totals[1] / totals[0] - 2) < 0.1, `2000 vs 1000: ${totals[1]} / ${totals[0]}`);
 		assert.ok(Math.abs(totals[2] / totals[1] - 2) < 0.1, `4000 vs 2000: ${totals[2]} / ${totals[1]}`);
 	});
@@ -3415,9 +3425,72 @@ describe("LAST-1: the page of a sentence start is read from a short range", () =
 		assert.deepEqual(host.asked, [64, 190]);
 		host.asked = [];
 		assert.equal(inner(r.c).pageOf(block, 0), 3);
+		// Z-POS-1: start 0 is at the first letter, so the whole range is measured, as at 80a533b.
+		assert.deepEqual(host.asked, [200]);
+		host.asked = [];
+		assert.equal(inner(r.c).pageOf(block, 1), 3);
 		assert.deepEqual(host.asked, [64]);
 		// No rect anywhere after the start: -1, as before.
 		host.layout.set("0:b0", Array.from(block.text, (_, i) => (i < 10 ? 3 : -1)));
 		assert.equal(inner(r.c).pageOf(block, 10), -1);
+	});
+
+	/** Z-POS-1. A floated opening (WebKit, no drawn capital): the marks before the first letter sit on page 0,
+	 *  the text after the float on page 1, and a range that takes in the first letter gives the capital box,
+	 *  whose top is that of the text after the float, as its first rect. */
+	class OpeningHost extends FakeHost {
+		letter = 0;
+		asked: number[] = [];
+		pageOfRange(range: Range): number {
+			const r = asFake(range);
+			if (!r) return -1;
+			this.asked.push(r.end - r.start);
+			if (r.start <= this.letter && r.end >= this.letter + 1) return 1;
+			return r.start < this.letter ? 0 : 1;
+		}
+	}
+
+	function opening(lead: string): { block: BlockDom; host: OpeningHost } {
+		const block = makeBlock(0, 0, `${lead}Then alpha be cat delta. Next fox golf hotel india.`);
+		const host = new OpeningHost([[block]]);
+		host.letter = lead.length;
+		host.page = 1;
+		return { block, host };
+	}
+
+	const leads: Array<[string, string]> = [
+		["64 hyphens", "-".repeat(64)],
+		["63 hyphens", "-".repeat(63)],
+		["70 em dashes", "\u2014".repeat(70)],
+		["66 straight double quotes", "\"".repeat(66)],
+		["65 curly quotes", "\u201C\u2018".repeat(32) + "\u201C"],
+		["spaces mixed with punctuation", "- \u2014 \u201C ".repeat(20)],
+	];
+	for (const [name, lead] of leads) {
+		t(`(d) an opening of ${name} gets the page the old pageOf gives, and speaking starts at the paragraph`, () => {
+			const { block, host } = opening(lead);
+			const r = setup({ host });
+			// Every start, the ones inside the leading marks included.
+			for (let start = 0; start < block.text.length; start++) {
+				assert.equal(inner(r.c).pageOf(block, start), oldPageOf(host, block, start), `at ${start}`);
+			}
+			assert.equal(inner(r.c).pageOf(block, 0), 1);
+			r.c.userToggle();
+			assert.equal(r.engine.speaks[0].req.chunk.text, `${lead}Then alpha be cat delta.`.trim());
+		});
+	}
+
+	t("(e) a block with no letter keeps the short probe and its fall-back to the whole range", () => {
+		const block = makeBlock(0, 0, "-".repeat(200));
+		const host = new LayoutHost([[block]]);
+		host.layout.set("0:b0", Array.from(block.text, (_, i) => (i < 100 ? -1 : 2)));
+		const r = setup({ host });
+		host.asked = [];
+		assert.equal(inner(r.c).pageOf(block, 0), 2);
+		assert.deepEqual(host.asked, [64, 200]);
+		host.layout.set("0:b0", Array.from(block.text, () => 5));
+		host.asked = [];
+		assert.equal(inner(r.c).pageOf(block, 0), 5);
+		assert.deepEqual(host.asked, [64]);
 	});
 });
