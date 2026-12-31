@@ -616,3 +616,25 @@ test("RC1-LOGIC-1 verse anchors and short chapters with ids are still read", () 
 		assert.ok(blocks.length > 0 && blocks.every((b) => b.skipped === null), name);
 	}
 });
+
+test("C1-LOGIC-3 a preface that ends with its own loose-layout notes is still read", () => {
+	const layouts: Record<string, (i: number) => string> = {
+		"empty anchor": (i) => `<p><a id="n${i}"></a><a href="pre.xhtml#r${i}">${i}.</a> Note text ${i}.</p>`,
+		"id on sup": (i) => `<p><sup id="n${i}"><a href="pre.xhtml#r${i}">${i}</a></sup> Note text ${i}.</p>`,
+		"id on span": (i) => `<p><span id="n${i}"><a href="pre.xhtml#r${i}">${i}</a></span> Note text ${i}.</p>`,
+	};
+	for (const [name, note] of Object.entries(layouts)) {
+		for (const [body, n] of [["<p>This book began as a lecture given in Paris many years ago.</p>", 5],
+			["<p>One.</p><p>Two two.</p><p>Three three.</p>", 12]] as const) {
+			let html = `<h2>Preface</h2>${body}<h3>Notes</h3>`;
+			for (let i = 1; i <= n; i++) html += note(i);
+			const blocks = extract(spine(html));
+			assert.ok(blocks.filter((b) => !/^(Notes|\d+\.? Note text)/.test(b.text)).every((b) => b.skipped === null),
+				`${name}, ${n} notes: ${blocks.map((b) => `${b.skipped ? "S" : "r"}:${b.text.slice(0, 12)}`).join(" | ")}`);
+		}
+		// Still skipped whole: a notes file under a notes title, with chapter subheadings.
+		let notesFile = "<h2>Notes to Chapter 3</h2><h3>Chapter 3</h3>";
+		for (let i = 1; i <= 5; i++) notesFile += note(i);
+		assert.ok(extract(spine(notesFile)).every((b) => b.skipped === "footnote"), `${name}: notes file`);
+	}
+});

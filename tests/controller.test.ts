@@ -6,7 +6,7 @@ import { playSample } from "../tts/sample";
 import { fingerprint } from "../tts/text";
 import { clock, fakeDocument } from "./helpers/controller-env";
 import {
-	FakeEngine, FakeHost, blockText, chunkId, flush, keyEvent, makeRig, makeSpines,
+	FakeEngine, FakeHost, asFake, blockText, chunkId, flush, keyEvent, makeRig, makeSpines,
 	type Rig,
 } from "./helpers/controller-world";
 
@@ -922,6 +922,7 @@ describe("following", () => {
 		assert.equal(r.c.snapshot().away, true);
 		r.host.page = 1;
 		r.c.onPageChanged(true);
+		// C2-LOGIC-1: following comes back at once, inside the 400 ms after the user's turn too.
 		s = r.c.snapshot();
 		assert.equal(s.following, true);
 		assert.equal(s.away, false);
@@ -2376,7 +2377,8 @@ describe("review round 2: page follow", () => {
 	async function pushed(): Promise<{ r: Rig; c: ReadAloudController; cover: (on: boolean) => void }> {
 		const r = makeRig();
 		let covered = false;
-		r.deps.firstRect = () => (covered ? rect(677, 696) : rect(100, 120));
+		// Sentence b is under the pill; `covered` puts sentence a there too.
+		r.deps.firstRect = (range) => (covered || (asFake(range)?.start ?? 0) >= 21 ? rect(677, 696) : rect(100, 120));
 		r.ui.pill = rect(669, 718);
 		const c = controller(r);
 		c.userToggle();
@@ -2604,4 +2606,411 @@ describe("review round 2: page follow", () => {
 		assert.equal(r.engine.speaks.length, before);
 		assert.equal(r.c.snapshot().status, "idle");
 	});
+});
+
+/* ── Review round 3: the pill turn on pages that move ─────────────────── */
+
+describe("review round 3: the pill turn on moving pages", () => {
+	type Box = { top: number; bottom: number; left: number; right: number };
+	const box = (top: number, bottom: number, left = 0, right = 300): DOMRect =>
+		({ top, bottom, left, right, width: right - left, height: bottom - top, x: left, y: top }) as DOMRect;
+	const FULL = box(669, 718, 0, 390);
+	const NARROW = box(669, 718, 100, 260);
+	const FLOWS = ["paged", "vertical"] as const;
+
+	/** `at` gives where a character sits with its own page shown. Another page shown moves it by whole pages:
+	 *  sideways in paged flow, up in vertical flow (one scrolled column). `slide` moves everything sideways. */
+	function lay(r: Rig, flow: "paged" | "vertical", at: (key: string, char: number) => Box, slide = (): number => 0): void {
+		r.deps.firstRect = (range) => {
+			const f = asFake(range);
+			if (!f) return null;
+			const d = r.host.page - r.host.pageOfRange(range);
+			const b = at(f.key, f.start);
+			const dx = (flow === "paged" ? d * 400 : 0) - slide();
+			const dy = flow === "vertical" ? d * 718 : 0;
+			return box(b.top - dy, b.bottom - dy, b.left - dx, b.right - dx);
+		};
+	}
+
+	/** Reads sentence a, then sentence b of block 0; b is under the pill, so the page turns to 1. */
+	async function readToPush(r: Rig, c: ReadAloudController, beforeB = (): void => undefined): Promise<void> {
+		c.userToggle();
+		r.engine.start();
+		r.engine.word(0, 4);
+		tick(10);
+		r.engine.end();
+		await flush();
+		beforeB();
+		r.engine.start();
+		r.engine.word(0, 4);
+		tick(10);
+		c.onPageChanged(false);
+		tick(10);
+		assert.deepEqual(r.host.turns.map((x) => x[0]), [1], "pushed past the pill");
+	}
+
+	async function skipBack(c: ReadAloudController, presses = 1): Promise<void> {
+		for (let i = 0; i < presses; i++) c.userSkip(-1);
+		tick(400);
+		await flush();
+	}
+
+	function speak(r: Rig, c: ReadAloudController, words: Array<[number, number]>): void {
+		for (const [a, b] of words) {
+			r.engine.word(a, b);
+			tick(10);
+			c.onPageChanged(false);
+			tick(10);
+		}
+	}
+
+	/** Block 0 sits on the pill's lines; block 1 at the top of its page. */
+	const allCovered = (key: string): Box => (key === "b0" ? box(677, 696) : box(100, 120));
+	/** Block 0: sentence a at the top of the page, sentence b under the pill. */
+	const bCovered = (key: string, char: number): Box => (key === "b0" && char >= 21 ? box(677, 696) : box(100, 120));
+
+	for (const flow of FLOWS) {
+		for (const paused of [false, true]) {
+			t(`C1-LOGIC-1 (${flow}${paused ? ", paused" : ""}): a skip back to a sentence also under the pill turns no page`, async () => {
+				const r = makeRig();
+				lay(r, flow, allCovered);
+				const c = controller(r);
+				// The pill shows only from sentence b on (a Contents jump shows the Back pill).
+				await readToPush(r, c, () => { r.ui.pill = FULL; });
+				const before = r.host.turns.length;
+				if (paused) c.userToggle();
+				await skipBack(c);
+				if (paused) c.userToggle();
+				r.engine.start();
+				speak(r, c, [[0, 4], [5, 9]]);
+				assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "a"));
+				assert.deepEqual(r.host.turns.slice(before).map((x) => x[0]), []);
+				assert.equal(r.host.page, 1);
+			});
+		}
+
+		t(`C1-LOGIC-1 (${flow}): a skip back to a sentence on the top lines still turns back once`, async () => {
+			const r = makeRig();
+			lay(r, flow, bCovered);
+			r.ui.pill = FULL;
+			const c = controller(r);
+			await readToPush(r, c);
+			await skipBack(c);
+			r.engine.start();
+			speak(r, c, [[0, 4], [5, 9]]);
+			assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "a"));
+			assert.deepEqual(r.host.turns.map((x) => x[0]), [1, 0]);
+			assert.equal(r.host.page, 0);
+		});
+
+		t(`C1-LOGIC-2 (${flow}): a skip back to a word beside a narrow pill turns back once`, async () => {
+			const r = makeRig();
+			lay(r, flow, (key, char) => (key !== "b0" ? box(100, 120) : char >= 21 ? box(677, 696, 150, 190) : box(677, 696, 0, 40)));
+			r.ui.pill = NARROW;
+			const c = controller(r);
+			await readToPush(r, c);
+			await skipBack(c);
+			r.engine.start();
+			speak(r, c, [[0, 4], [5, 9]]);
+			assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "a"));
+			assert.deepEqual(r.host.turns.map((x) => x[0]), [1, 0]);
+			assert.equal(r.host.page, 0, "the spoken word is on page 0");
+		});
+
+		t(`C1-LOGIC-1 (${flow}): P after a pushed stop, starting before the pill-turn word, turns no page`, async () => {
+			const r = makeRig();
+			lay(r, flow, allCovered);
+			const c = controller(r);
+			await readToPush(r, c, () => { r.ui.pill = FULL; });
+			await skipBack(c);
+			r.engine.start();
+			speak(r, c, [[5, 9]]);
+			c.userStop();
+			const before = r.host.turns.length;
+			c.userToggle();
+			assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "a"));
+			assert.equal(r.engine.last.req.fromChar, 5);
+			r.engine.start();
+			speak(r, c, [[5, 9], [10, 14]]);
+			assert.deepEqual(r.host.turns.slice(before).map((x) => x[0]), []);
+			assert.equal(r.host.page, 1);
+		});
+
+		t(`C1-LIVE-PHONE-2 (${flow}): after the voice reached the next page, a skip back under the pill turns no page`, async () => {
+			const r = makeRig();
+			// One second back is one sentence back.
+			r.host.settingsValue.skipSeconds = 1;
+			lay(r, flow, bCovered);
+			r.ui.pill = FULL;
+			const c = controller(r);
+			await readToPush(r, c);
+			r.engine.end();
+			await flush();
+			r.engine.start();
+			speak(r, c, [[0, 4]]);
+			assert.equal(r.engine.last.req.chunk.id, chunkId(0, 1, "a"));
+			assert.equal(r.host.page, 1);
+			await skipBack(c);
+			r.engine.start();
+			speak(r, c, [[0, 4], [5, 9]]);
+			assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "b"));
+			assert.deepEqual(r.host.turns.map((x) => x[0]), [1]);
+			assert.equal(r.host.page, 1);
+			// Further back, to the top lines of page 0: one turn back.
+			await skipBack(c);
+			r.engine.start();
+			speak(r, c, [[0, 4]]);
+			assert.equal(r.engine.last.req.chunk.id, chunkId(0, 0, "a"));
+			assert.deepEqual(r.host.turns.map((x) => x[0]), [1, 0]);
+		});
+	}
+
+	for (const paused of [false, true]) {
+		t(`C1-LIVE-PHONE-1${paused ? " (paused)" : ""}: a tap back to the pushed page holds while the page still slides`, async () => {
+			const r = makeRig();
+			let sliding = false;
+			lay(r, "paged", bCovered, () => (sliding ? -300 : 0));
+			r.ui.pill = FULL;
+			const c = controller(r);
+			await readToPush(r, c);
+			if (paused) c.userToggle();
+			// The tap: the page index changes at once, the content slides in over the next few hundred ms.
+			sliding = true;
+			c.onUserNavigate();
+			r.host.page = 0;
+			c.onPageChanged(true);
+			tick(200);
+			sliding = false;
+			tick(300);
+			if (paused) {
+				c.userToggle();
+				r.engine.start();
+			}
+			speak(r, c, [[5, 9], [10, 14]]);
+			assert.deepEqual(r.host.turns.map((x) => x[0]), [1], "no pill turn on the page the user turned to");
+			assert.equal(r.host.page, 0);
+			// The voice reaching page 1 follows again.
+			r.engine.end();
+			await flush();
+			r.engine.start();
+			speak(r, c, [[0, 4]]);
+			assert.equal(r.engine.last.req.chunk.id, chunkId(0, 1, "a"));
+			assert.equal(r.host.page, 1);
+		});
+	}
+
+	for (const paused of [false, true]) {
+		t(`C2-LOGIC-1${paused ? " (paused)" : ""}: after a tap back, the voice reaching the next page inside the slide is followed`, async () => {
+			const r = makeRig();
+			let sliding = false;
+			lay(r, "paged", bCovered, () => (sliding ? -300 : 0));
+			r.ui.pill = FULL;
+			const c = controller(r);
+			await readToPush(r, c);
+			if (paused) c.userToggle();
+			sliding = true;
+			c.onUserNavigate();
+			r.host.page = 0;
+			c.onPageChanged(true);
+			tick(50);
+			if (paused) {
+				c.userToggle();
+				r.engine.start();
+			}
+			tick(50);
+			// 100 ms after the tap, still sliding: the voice reaches page 1.
+			r.engine.end();
+			await flush();
+			r.engine.start();
+			speak(r, c, [[0, 4]]);
+			assert.equal(r.engine.last.req.chunk.id, chunkId(0, 1, "a"));
+			assert.equal(r.host.page, 1, "the page follows the voice inside the slide");
+			sliding = false;
+			tick(400);
+			speak(r, c, [[5, 9]]);
+			const s = c.snapshot();
+			assert.equal(s.following, true);
+			assert.equal(s.away, false);
+			assert.equal(r.host.page, 1);
+		});
+	}
+
+	t("C2-LOGIC-1: a turn back onto the voice's page follows the voice to the next page within 400 ms", async () => {
+		const r = makeRig();
+		r.host.pageAt = (_sp, key, ch) => (key === "b0" && ch < 21 ? 0 : 1);
+		const c = controller(r);
+		c.userToggle();
+		r.engine.start();
+		r.engine.word(0, 4);
+		tick(10);
+		c.onUserNavigate();
+		r.host.page = 3;
+		c.onPageChanged(true);
+		tick(1000);
+		c.onUserNavigate();
+		r.host.page = 0;
+		c.onPageChanged(true);
+		tick(100);
+		r.engine.end();
+		await flush();
+		r.engine.start();
+		r.engine.word(0, 4);
+		tick(10);
+		tick(400);
+		r.engine.word(5, 9);
+		tick(10);
+		const s = c.snapshot();
+		assert.equal(s.following, true);
+		assert.equal(s.away, false);
+		assert.deepEqual(r.host.turns.map((x) => x[0]), [1]);
+		assert.equal(r.host.page, 1);
+	});
+
+	t("C2-LOGIC-1: after a tap onto the voice's page, a word not under the pill there is not held past 400 ms", async () => {
+		const r = makeRig();
+		// Sentence a at the top of page 0, sentence b under the pill.
+		lay(r, "paged", bCovered);
+		r.ui.pill = FULL;
+		const c = controller(r);
+		c.userToggle();
+		r.engine.start();
+		r.engine.word(0, 4);
+		tick(10);
+		c.onUserNavigate();
+		r.host.page = 3;
+		c.onPageChanged(true);
+		tick(1000);
+		c.onUserNavigate();
+		r.host.page = 0;
+		c.onPageChanged(true);
+		tick(400);
+		// Sentence b, under the pill on the page the user chose: the pill turn still happens.
+		r.engine.end();
+		await flush();
+		r.engine.start();
+		speak(r, c, [[0, 4]]);
+		assert.deepEqual(r.host.turns.map((x) => x[0]), [1]);
+		assert.equal(r.host.page, 1);
+	});
+
+	// C3-LOGIC-1: the pill decision after a tap keys on the word spoken at the tap, measured on the settled page.
+	// Sentence a of block 0: chars 0-9 above the pill, chars 10 on under it.
+	const aSplit = (key: string, char: number): Box =>
+		(key === "b0" && char >= 21 ? box(677, 696) : key === "b0" && char >= 10 ? box(677, 696)
+			: key === "b0" ? box(600, 640) : box(100, 120));
+	for (const flow of FLOWS) {
+		for (const [gap, slides] of [[1000, false], [100, false], [1000, true]] as const) {
+			t(`C3-LOGIC-1 (${flow}, taps ${gap} ms apart${slides ? ", sliding" : ""}): a tap onto the voice's page with the word above the pill; the voice moves under it inside 400 ms`, async () => {
+				const r = makeRig();
+				let sliding = false;
+				lay(r, flow, aSplit, () => (sliding ? -300 : 0));
+				r.ui.pill = FULL;
+				const c = controller(r);
+				c.userToggle();
+				r.engine.start();
+				r.engine.word(0, 4);
+				tick(10);
+				c.onUserNavigate();
+				r.host.page = 3;
+				c.onPageChanged(true);
+				tick(gap);
+				sliding = slides;
+				c.onUserNavigate();
+				r.host.page = 0;
+				c.onPageChanged(true);
+				tick(100);
+				speak(r, c, [[10, 14]]);
+				sliding = false;
+				tick(400);
+				assert.deepEqual(r.host.turns.map((x) => x[0]), [1], "the word under the pill turns the page at the settle");
+				speak(r, c, [[15, 19]]);
+				assert.deepEqual(r.host.turns.map((x) => x[0]), [1]);
+				assert.equal(r.host.page, 1);
+			});
+		}
+	}
+
+	for (const paused of [false, true]) {
+		t(`C3-LOGIC-1${paused ? " (paused)" : ""}: a tap onto the voice's page with the word under the pill holds while the voice reads on under it`, async () => {
+			const r = makeRig();
+			lay(r, "paged", aSplit);
+			r.ui.pill = FULL;
+			const c = controller(r);
+			c.userToggle();
+			r.engine.start();
+			r.engine.word(0, 4);
+			tick(10);
+			speak(r, c, [[10, 14]]);
+			assert.deepEqual(r.host.turns.map((x) => x[0]), [1], "pushed past the pill");
+			if (paused) c.userToggle();
+			c.onUserNavigate();
+			r.host.page = 0;
+			c.onPageChanged(true);
+			tick(100);
+			if (paused) {
+				c.userToggle();
+				r.engine.start();
+			}
+			speak(r, c, [[15, 19]]);
+			tick(400);
+			speak(r, c, [[16, 19]]);
+			assert.deepEqual(r.host.turns.map((x) => x[0]), [1], "no pill turn on the page the user turned to");
+			assert.equal(r.host.page, 0);
+		});
+	}
+
+	t("C3-LOGIC-1: a tap onto the voice's page with the word above the pill, staying above it, turns nothing", async () => {
+		const r = makeRig();
+		lay(r, "paged", aSplit);
+		r.ui.pill = FULL;
+		const c = controller(r);
+		c.userToggle();
+		r.engine.start();
+		r.engine.word(0, 4);
+		tick(10);
+		c.onUserNavigate();
+		r.host.page = 3;
+		c.onPageChanged(true);
+		tick(1000);
+		c.onUserNavigate();
+		r.host.page = 0;
+		c.onPageChanged(true);
+		tick(500);
+		speak(r, c, [[5, 9]]);
+		assert.deepEqual(r.host.turns.map((x) => x[0]), []);
+		assert.equal(r.host.page, 0);
+		assert.equal(c.snapshot().following, true);
+	});
+
+	type Recorded ={ path: string; spine: number; range: unknown };
+	for (const [name, hidden, autoTurn, recorded] of [
+		["window hidden", true, true, 1],
+		["window shown", false, true, 0],
+		["window hidden, automatic turns off", true, false, 0],
+	] as const) {
+		t(`C1-LIVE-DESKTOP-1 (${name}): the end of the book records the last place read`, async () => {
+			const r = setup();
+			r.host.settingsValue.autoTurn = autoTurn;
+			const out: Recorded[] = [];
+			r.host.recordVoicePosition = (path, spine, range) => { out.push({ path, spine, range }); };
+			r.c.userToggle();
+			r.engine.start();
+			await next(r, 9);
+			assert.equal(r.c.snapshot().planSpine, 1);
+			r.engine.word(5, 9);
+			tick(10);
+			fakeDocument.hidden = hidden;
+			r.engine.end();
+			await flush();
+			assert.deepEqual(r.notes, ["Finished reading the book."]);
+			assert.equal(r.device.lastStop("books/test.epub"), null);
+			assert.equal(out.length, recorded);
+			if (recorded) {
+				const f = out[0].range as { spine: number; start: number };
+				assert.equal(out[0].spine, 1);
+				assert.equal(f.spine, 1);
+			}
+			fakeDocument.hidden = false;
+		});
+	}
 });

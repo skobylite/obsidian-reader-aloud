@@ -1787,6 +1787,28 @@ test("RC3-LOGIC-3: a short chunk echoed in another case is still removed", async
 	}
 });
 
+test("C1-LOGIC-4: a dotted capital I anywhere does not turn off the case-insensitive removal", async () => {
+	for (const [text, message, gone, kept] of [
+		["Seven", "Invalid input İ: seven", /seven/i, /Invalid input İ/],
+		["Chapter IX.", "İstek reddedildi: chapter ix. Try again", /chapter ix/i, /İstek reddedildi/],
+		["İki.", "Geçersiz İstek: iki.", /iki\./i, /Geçersiz İstek/],
+		// Long book text goes through the run search.
+		["The old fisherman went out alone", "İstek reddedildi, sunucu yanıt vermedi, lütfen sonra deneyin: THE OLD FISHERMAN WENT OUT ALONE",
+			/old fisherman/i, /İstek reddedildi/],
+	] as const) {
+		const w = world({
+			device: { source: "local" },
+			local: { preset: "custom", endpoint: "http://127.0.0.1:8898/v1", model: "m", format: "mp3", voices: { en: "alto" } },
+			answer: () => json({ error: { message } }, 400),
+		});
+		const d = new Driver(w, [chunk(7, text)]);
+		d.speak(0, 0, false);
+		await flush();
+		const m = d.errors[0]?.message ?? "";
+		assert.ok(kept.test(m) && !gone.test(m), m);
+	}
+});
+
 test("RC2-LOGIC-4: a short Chinese chunk inside the server's message is removed", async () => {
 	const w = world({
 		device: { source: "local" },

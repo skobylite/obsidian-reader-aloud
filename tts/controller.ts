@@ -107,6 +107,8 @@ interface Ahead {
 
 /** Where speech goes once a load finishes: the next spine item after `after`, or `at`. */
 type Pending = { after: number } | { at: TextPos };
+/** A pill turn: where the voice was, and where that word sat on screen with its page still shown. */
+type PillPush = { pos: TextPos; top: number; left: number };
 
 interface Point {
 	index: number;
@@ -137,8 +139,8 @@ interface Session {
 	behind: boolean;
 	/** The page shown is this page + 1 because the spoken word on this page was under the player pill. */
 	pushedFrom: number | null;
-	/** Where the voice was when the pill turn happened: the turn holds only from there on. */
-	pushedAt: TextPos | null;
+	/** Where the voice was when the pill turn happened: the turn holds from there on. */
+	pushedAt: PillPush | null;
 	/** The user turned to this page with the spoken word under the pill: no pill turn on it. */
 	noPushOn: number | null;
 	stalled: boolean;
@@ -303,9 +305,9 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		path: string | null; pos: TextPos; playing: boolean; reason: PauseReason | null; sleep: SleepChoice; sleepLeftMs: number;
 	} | null = null;
 	/** The last session stopped with the page turned past the pill: the stop on the page before counts as on this page. */
-	private pushedStop: { path: string | null; spread: number } | null = null;
+	private pushedStop: { path: string | null; spread: number; at: PillPush } | null = null;
 	/** lastStopStart took the pushed stop: the new session starts already turned past the pill from this page. */
-	private resumePushedFrom: number | null = null;
+	private resumePushedFrom: { from: number; at: PillPush } | null = null;
 	private showing = false;
 	private deviceKey: string;
 	private settingsKey: string;
@@ -476,7 +478,9 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	onPageChanged(_record: boolean): void {
 		const s = this.session;
 		if (!s) return;
-		if (!s.following) this.relock(s);
+		// Within 400 ms of a user turn the page may still slide in, so the word is not where it will be: the pill
+		// decision waits for the settled page.
+		if (!s.following) this.relock(s, this.relockTimer !== null);
 		this.updateAway(s);
 		if (s.following) {
 			s.resyncDue = true;
@@ -493,9 +497,17 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		s.pushedFrom = null;
 		s.pushedAt = null;
 		this.clearTimer("relockTimer");
+		const turnPos = { ...s.wordPos };
 		this.relockTimer = window.setTimeout(() => {
 			this.relockTimer = null;
 			if (!this.alive(s)) return;
+			// A relock while the page slid held the page provisionally: decide it again from the settled page, by the
+			// word spoken at the turn.
+			const spread = this.host.place()?.spread;
+			if (s.following && spread !== undefined && s.noPushOn === spread && this.voiceVisible(s)) {
+				s.noPushOn = this.underPill(s, 0, 0, turnPos) ? spread : null;
+				if (s.noPushOn === null) this.scheduleFollow();
+			}
 			this.relock(s);
 			this.updateAway(s);
 		}, RELOCK_DELAY_MS);
@@ -715,7 +727,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	}
 
 	private openSession(book: EpubBook, engine: TtsEngine, plan: Plan, at: { index: number; char: number },
-		pausedAs: PauseReason | null, pushedFrom: number | null = null): void {
+		pausedAs: PauseReason | null, pushed: { from: number; at: PillPush } | null = null): void {
 		this.pushedStop = null;
 		const chunk = plan.chunks[at.index];
 		const s: Session = {
@@ -726,10 +738,10 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			following: true, resyncDue: true, behind: false, pushedFrom: null, pushedAt: null, noPushOn: null, stalled: false, away: false, ahead: null, backgrounded: false,
 			pending: null, ollamaNoticed: false,
 		};
-		if (pushedFrom !== null) {
+		if (pushed) {
 			// Resumed on the page before the one shown: the page stays turned past the pill.
-			s.pushedFrom = pushedFrom;
-			s.pushedAt = { ...s.wordPos };
+			s.pushedFrom = pushed.from;
+			s.pushedAt = pushed.at;
 		}
 		this.session = s;
 		setActiveSession(this);
@@ -843,7 +855,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		// The page was turned past the pill: the covered lines at the bottom of the page before were not heard.
 		const pushed = this.pushedStop && this.pushedStop.path === path && this.pushedStop.spread === place.spread;
 		if (page !== place.spread && !(pushed && page === place.spread - 1)) return null;
-		if (page !== place.spread) this.resumePushedFrom = page;
+		if (page !== place.spread && this.pushedStop) this.resumePushedFrom = { from: page, at: this.pushedStop.at };
 		return { spine: stop.spine, blockKey: stop.blockKey, char: stop.char };
 	}
 
@@ -1090,6 +1102,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 
 	private finishBook(s: Session): void {
 		this.deps.notify(TEXT.finished);
+		// The book position moves to the end when the page could not follow (a hidden window); lastStop is cleared.
+		this.saveLastStop(s);
 		if (s.path) this.deps.device.setLastStop(s.path, null);
 		this.stopSession(false);
 	}
@@ -1211,8 +1225,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		if (!s) return;
 		if (save) this.saveLastStop(s);
 		const place = save ? this.host.place() : null;
-		this.pushedStop = place && s.pushedFrom !== null && place.spread === s.pushedFrom + 1
-			? { path: s.path, spread: place.spread } : null;
+		this.pushedStop = place && s.pushedFrom !== null && s.pushedAt && place.spread === s.pushedFrom + 1
+			? { path: s.path, spread: place.spread, at: s.pushedAt } : null;
 		this.runId++;
 		s.engine.stop();
 		this.deps.painter.clear(this);
@@ -1617,8 +1631,12 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		s.resyncDue = false;
 		s.behind = false;
 		if (s.noPushOn !== page) s.noPushOn = null;
-		// The voice went back before the pill turn (a skip back): the turn no longer holds, unless the word is under the pill too.
-		if (s.pushedFrom !== page || !s.pushedAt || (!this.atOrAfter(s, s.pushedAt) && !this.inPillBand(s))) {
+		// The pill turn holds while the voice reads on from it, on its page or the next. Back before it on its
+		// page (a skip back), it holds only for a word that was under the pill too.
+		const p = s.pushedAt;
+		const from = s.pushedFrom;
+		if (from === null || !p
+			|| (page !== from + 1 && (page !== from || !(this.atOrAfter(s, p.pos) || this.coveredWhenPushed(s, p))))) {
 			s.pushedFrom = null;
 			s.pushedAt = null;
 		}
@@ -1626,11 +1644,14 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		if (s.pushedFrom === page && place.spread === page + 1) {
 			// Already turned past the pill: stay until the voice reaches this page.
 			target = page + 1;
-		} else if (page === place.spread && page + 1 < place.pages && page !== s.noPushOn && this.underPill(s)) {
+		} else if (page === place.spread && page + 1 < place.pages && page !== s.noPushOn) {
 			// The spoken word is on the shown page but under the player pill (phones): show the next page.
-			target = page + 1;
-			s.pushedFrom = page;
-			s.pushedAt = { ...s.wordPos };
+			const word = this.underPill(s);
+			if (word) {
+				target = page + 1;
+				s.pushedFrom = page;
+				s.pushedAt = { pos: { ...s.wordPos }, top: word.top, left: word.left };
+			}
 		}
 		if (target !== place.spread) {
 			void this.host.turnTo(target, place.token).catch(() => {
@@ -1651,19 +1672,22 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		return a >= 0 && b >= 0 && a > b;
 	}
 
-	private underPill(s: Session): boolean {
+	/** The spoken word's rect (or the word at `pos`) when it is under the player pill, moved back by (dx, dy) first. */
+	private underPill(s: Session, dx = 0, dy = 0, pos = s.wordPos): DOMRect | null {
 		const pill = this.ui.pillRect?.() ?? null;
-		if (!pill) return false;
-		const word = this.wordRect(s);
-		return !!word && word.bottom > pill.top && word.top < pill.bottom && word.right > pill.left && word.left < pill.right;
+		if (!pill) return null;
+		const range = this.rangeAt(pos);
+		const word = (range && this.deps.firstRect(range)) ?? undefined;
+		return word && word.bottom - dy > pill.top && word.top - dy < pill.bottom
+			&& word.right - dx > pill.left && word.left - dx < pill.right ? word : null;
 	}
 
-	/** The spoken word's lines are in the pill's band. Columns keep a word's height while another page shows. */
-	private inPillBand(s: Session): boolean {
-		const pill = this.ui.pillRect?.() ?? null;
-		if (!pill) return false;
-		const word = this.wordRect(s);
-		return !!word && word.bottom > pill.top && word.top < pill.bottom;
+	/** The spoken word would be under the pill with the pill turn's page shown. Since the turn, the page has moved
+	 *  (sideways in columns, up in vertical flow): the pill-turn word shows by how much. */
+	private coveredWhenPushed(s: Session, p: PillPush): boolean {
+		const range = this.rangeAt(p.pos);
+		const ref = range ? this.deps.firstRect(range) : null;
+		return !!ref && !!this.underPill(s, ref.left - p.left, ref.top - p.top);
 	}
 
 	private showVoiceSpine(s: Session): void {
@@ -1691,11 +1715,11 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	}
 
 	/** Following comes back when the user's page shows the spoken word. */
-	private relock(s: Session): void {
+	private relock(s: Session, provisional = false): void {
 		if (s.following || !this.voiceVisible(s)) return;
 		s.following = true;
 		// The user turned to the page whose spoken word is under the pill: do not push it away again.
-		s.noPushOn = this.underPill(s) ? this.host.place()?.spread ?? null : null;
+		s.noPushOn = provisional || this.underPill(s) ? this.host.place()?.spread ?? null : null;
 	}
 
 	private updateAway(s: Session): void {

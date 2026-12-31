@@ -57,7 +57,7 @@ This fork can read your book out loud. Press **P** in a book, or tap the headpho
 
 Reading starts at your text selection if you have one. Otherwise it starts where you last stopped, if that is on the page, or else at the first sentence on the page.
 
-On a computer with **Quick highlight** on, a mouse selection becomes a highlight at once and the cursor moves to its note field. Click the headphones button to start reading from that selection. **P** in the note field types a letter.
+On a computer with **Quick highlight** on, a mouse selection opens its note field at once; press Enter to keep it as a highlight. Click the headphones button to start reading from that selection instead (the highlight is not kept). **P** in the note field types a letter.
 
 ### Keys
 
@@ -96,6 +96,8 @@ In the voice picker, each voice has a **Play sample** button, so you can hear it
 - PDFs are not read aloud. Only EPUB and FB2 books are.
 - Android has no system voices in Obsidian, so on Android choose a local server or OpenRouter.
 - On Linux, system voices need speech-dispatcher. Without it, choose a local server or OpenRouter.
+- On a phone, for a few pages after a jump (for example from Contents), the player sits a little higher and covers the last lines. Those pages turn a line or two before the voice gets there.
+- With one book open in two tabs, the book reopens at the place of the tab that saved last. That may not be where the voice stopped.
 
 ## Gloss — The Annotation Layer
 

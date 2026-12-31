@@ -614,7 +614,9 @@ class Extractor {
 		let total = 0;
 		let marked = 0;
 		let notes = 0;
-		const titled = this.blocks.some((b) => b.heading && NOTES_TITLE.test(trimmedText(b.el)));
+		// Titled as notes by its first heading: a chapter that ends with its own "Notes" is still a chapter.
+		const first = this.blocks.find((b) => b.heading);
+		const titled = !!first && NOTES_TITLE.test(trimmedText(first.el));
 		this.blocks.forEach((b, i) => {
 			if (b.heading) return;
 			total++;

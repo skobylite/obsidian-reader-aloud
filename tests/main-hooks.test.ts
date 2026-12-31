@@ -62,16 +62,38 @@ test("F2-RDR-2: a voice position marks the share read as due, and a reopen at th
 	assert.match(body("\tprivate finishCounting(): void {"), /stored\?\.pctDue && !stored\.voiceAnchor\) this\.schedulePositionSave\(\);/);
 });
 
+/** Source with line comments taken out, so a comment cannot pass a check on code. */
+const code = (src: string): string => src.replace(/\/\/[^\n]*/g, "");
+
 test("RC3-SURFACE-1: a finished count keeps the place the voice stored; the next save of the page clears the mark", () => {
-	assert.match(body("\tprivate recordVoicePosition("), /pctDue: true, voiceAnchor: true \}/);
-	const finish = body("\tprivate finishCounting(): void {");
+	assert.match(code(body("\tprivate recordVoicePosition(")), /\.\.\.existing,[\s\S]*?pctDue: true, voiceAnchor: true \}/);
+	const finish = code(body("\tprivate finishCounting(): void {"));
 	assert.match(finish, /if \(stored\?\.pctDue && !stored\.voiceAnchor\) this\.schedulePositionSave\(\);/);
 	assert.ok(!/\?\.pctDue\) this\.schedulePositionSave\(\);/.test(finish), "no save that ignores the voice mark");
-	assert.match(body("\tprivate writeBookPosition("), /voiceAnchor: undefined/);
 	// The reopen at the stored anchor still saves: there the page on screen is the voice's place.
 	const at = main.indexOf("if (start.anchor && await this.mountAtAnchor(start.anchor)) {");
-	const branch = main.slice(at, main.indexOf("return;", at));
+	const branch = code(main.slice(at, main.indexOf("return;", at)));
 	assert.match(branch, /if \(stored\) stored\.voiceAnchor = undefined;[\s\S]*stored\?\.pctDue && this\.countsReady\) this\.schedulePositionSave\(\);/);
+});
+
+test("C1-TESTS-2: a page save clears the voice mark (the real writeBookPosition on a stand-in view)", () => {
+	const src = body("\tprivate writeBookPosition(");
+	const write = compileFunction(src.slice(src.indexOf("{") + 1), ["path", "anchor"]) as (path: string, anchor: unknown) => void;
+	const positions: Record<string, Record<string, unknown>> = {
+		"b.epub": { anchor: { para: 1, prefix: "x", char: 0 }, pct: 0.2, pctDue: true, voiceAnchor: true },
+	};
+	const view = {
+		currentUnitIndex: 2, currentSpread: 3, countsReady: true, totalSpreads: 10,
+		plugin: { settings: { bookPositions: positions }, updateLibraryProgress: () => undefined },
+		getProgressFraction: () => 0.5,
+		getCurrentUnit: () => ({ startSpine: 1, spreadCount: 4 }),
+	};
+	write.call(view, "b.epub", null);
+	const saved = positions["b.epub"];
+	assert.equal(saved.voiceAnchor, undefined);
+	assert.equal(saved.pctDue, undefined);
+	assert.equal(saved.pct, 0.5);
+	assert.equal(saved.spread, 3);
 });
 
 test("F2-LIVE-T-1: a tablet's help sheet lists every read-aloud key, the same set as a computer", () => {

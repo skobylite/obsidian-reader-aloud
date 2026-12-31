@@ -205,12 +205,15 @@ function dailyLimit(message: string): boolean {
 	return /daily|per[ -]?day|\bfree\b/i.test(message);
 }
 
+/** Lower case that keeps every index in place: "İ" is the one letter whose lower case is longer. */
+function fold(x: string): string {
+	return x.replace(/\u0130/g, "i").toLowerCase();
+}
+
 /** Removes every stretch of `s` of `minRun` characters or more that also appears in `t` (any case). */
 function removeRuns(s: string, t: string, minRun: number): string {
-	const lowS = s.toLowerCase();
-	const lowT = t.toLowerCase();
-	const hay = lowS.length === s.length ? lowS : s;
-	const needle = lowS.length === s.length ? lowT : t;
+	const hay = fold(s);
+	const needle = fold(t);
 	const run = Math.min(minRun, t.length);
 	let out = "";
 	let i = 0;
@@ -235,10 +238,8 @@ function removeRuns(s: string, t: string, minRun: number): string {
  *  Scripts written without spaces have no word edges, so there every copy goes. */
 function removeWhole(s: string, t: string): string {
 	const spaceless = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u.test(t);
-	// Search in lower case only where that keeps every index in place.
-	const lower = s.toLowerCase().length === s.length && t.toLowerCase().length === t.length;
-	const hay = lower ? s.toLowerCase() : s;
-	const needle = lower ? t.toLowerCase() : t;
+	const hay = fold(s);
+	const needle = fold(t);
 	const word = (c: string): boolean => /[\p{L}\p{N}]/u.test(c);
 	let out = "";
 	let i = 0;
