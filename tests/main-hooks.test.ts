@@ -593,8 +593,8 @@ test("MD-H8: styles for notes hide the bookmark and highlights buttons and move 
 	assert.match(aloud, /\.tmr-root\.tmr-note button\.tmr-tts-toggle \{\s*right: var\(--tmr-chrome-inset\);\s*\}/);
 	assert.match(aloud, /\.tmr-root\.tmr-note \.tmr-unspoken \{\s*opacity: 0\.6;\s*\}/);
 	assert.match(aloud, /\.tmr-root\.tmr-note \.tmr-content \{\s*overflow-wrap: anywhere;\s*\}/);
-	// L-PHONE-3-04: the text of an item that holds a nested list has no paragraph gap under it.
-	assert.match(aloud, /\.tmr-root\.tmr-note \.tmr-content li > p\.md-item-text \{\s*margin: 0;\s*\}/);
+	// L-PHONE-3-04: the text of a tight item that holds a nested list has no paragraph gap under it.
+	assert.match(aloud, /\.tmr-root\.tmr-note \.tmr-content li\.md-item-text > p \{\s*margin: 0;\s*\}/);
 	assert.match(aloud, /li\.md-task > p:first-child::before \{\s*content: "☐ ";/);
 	assert.match(aloud, /li\.md-task\[data-task="done"\] > p:first-child::before \{\s*content: "☑ ";/);
 	// The default place stays for books: two buttons in from the edge.

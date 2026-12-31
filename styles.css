@@ -7588,7 +7588,7 @@ body.is-mobile:has(> .tmr-gloss-bar:not(.tmr-hidden)) .tmr-root .tmr-tts-player 
 
 /* The text of a list item that holds a nested list is a paragraph (md.ts), but not spaced as one:
    the nested list belongs to the text above it, not to the next item. */
-.tmr-root.tmr-note .tmr-content li > p.md-item-text {
+.tmr-root.tmr-note .tmr-content li.md-item-text > p {
 	margin: 0;
 }
 

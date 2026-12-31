@@ -573,13 +573,15 @@ function showItemParagraph(tokens: Token[], i: number): void {
 		if (t.level === level + 1 && (t.type === "bullet_list_open" || t.type === "ordered_list_open")) nested = true;
 	}
 	if (!nested) return;
+	let shown = false;
 	for (let k = i + 1; k < end; k++) {
 		const t = tokens[k];
 		if (t.level !== level + 1 || !t.hidden || (t.type !== "paragraph_open" && t.type !== "paragraph_close")) continue;
 		t.hidden = false;
-		// Styled as item text, without a paragraph's gap under it (styles.css).
-		if (t.type === "paragraph_open") t.attrJoin("class", "md-item-text");
+		shown = true;
 	}
+	// Its text is item text, without a paragraph's gap under it (styles.css).
+	if (shown) tokens[i].attrJoin("class", "md-item-text");
 }
 
 function htmlBlock(html: string): string {

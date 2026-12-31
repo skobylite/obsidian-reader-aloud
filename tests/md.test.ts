@@ -553,27 +553,30 @@ test("MD-23 a list item that holds a nested list keeps its own paragraph", async
 	assert.deepEqual(Array.from(flat.root.querySelectorAll("li"), (li) => li.innerHTML), ["one", "two"]);
 });
 
-test("L-PHONE-3-04 the text of a tight item that holds a nested list is a p.md-item-text, which notes give no paragraph gap", async () => {
-	const { root, c } = await page("- Highlight text ([View Highlight](https://a.org))\n    - Note: mine\n- Next highlight");
-	const p = root.querySelector("ul > li > p");
-	assert.equal(p?.getAttribute("class"), "md-item-text");
-	assert.equal(p?.textContent, "Highlight text (View Highlight)");
-	assert.ok(p?.querySelector(".tmr-unspoken a"), "the faint reference is still inside the item text");
+test("L-PHONE-3-04 a tight item that holds a nested list is an li.md-item-text, whose text notes give no paragraph gap", async () => {
+	const { root, c, html } = await page("- Highlight text ([View Highlight](https://a.org))\n    - Note: mine\n- Next highlight");
+	const item = root.querySelector("ul > li");
+	assert.equal(item?.getAttribute("class"), "md-item-text");
+	assert.ok(html.includes("<p>Highlight text "), "the item text is still a plain <p>");
+	assert.ok(item?.querySelector("p > .tmr-unspoken a"), "the faint reference is still inside the item text");
+	assert.equal(item?.querySelector("ul > li")?.classList.contains("md-item-text"), false, "a leaf sub-item stays plain");
+	assert.equal(root.querySelectorAll("li")[2]?.classList.contains("md-item-text"), false);
 	assert.deepEqual(spoken(c), ["Highlight text", "Note: mine", "Next highlight"]);
-	const forms = ["1. one\n    1. sub\n2. two", "- [ ] task\n    - [x] sub task", "- A\n    1. sub", "> - quoted\n>     - sub", "> [!note] T\n> - in callout\n>     - sub"];
+	const forms = ["1. one\n    1. sub\n2. two", "- A\n    1. sub", "> - quoted\n>     - sub", "> [!note] T\n> - in callout\n>     - sub", "- a\n    - b\n        - c"];
 	for (const text of forms) {
-		const item = await page(text);
-		assert.equal(item.root.querySelectorAll("p.md-item-text").length, 1, text);
+		const { root: r } = await page(text);
+		const held = Array.from(r.querySelectorAll("li")).filter((li) => li.querySelector("ul, ol"));
+		assert.ok(held.length > 0 && held.every((li) => li.classList.contains("md-item-text") && li.firstElementChild?.localName === "p"), text);
 	}
-	const task = (await page("- [ ] task\n    - [x] sub task")).root.querySelector("li.md-task > p:first-child");
-	assert.equal(task?.getAttribute("class"), "md-item-text", "a nested task keeps its first-child paragraph for the box");
+	const task = (await page("- [ ] task\n    - [x] sub task")).root.querySelector("li");
+	assert.equal(task?.getAttribute("class"), "md-task md-item-text", "a nested task keeps md-task");
+	assert.equal(task?.firstElementChild?.localName, "p", "and its first-child paragraph for the box");
 	const embedded = await convert("![[Inner]]", new Map([["Inner.md", "- outer\n    - inner"]]));
-	assert.equal(embedded.chapters[0].root.querySelectorAll("p.md-item-text").length, 1, "inside an embedded note");
+	assert.equal(embedded.chapters[0].root.querySelectorAll("li.md-item-text").length, 1, "inside an embedded note");
 	const loose = await page("- one\n\n    - sub\n\n- two");
 	assert.ok(loose.root.querySelectorAll("li > p").length > 0);
 	assert.equal(loose.root.querySelectorAll(".md-item-text").length, 0, "a loose list keeps its paragraphs as they are");
-	assert.equal((await page("- one\n- two")).root.querySelectorAll("p").length, 0, "leaf items stay plain li");
-	assert.equal((await page("Para\n\n- one")).root.querySelectorAll(".md-item-text").length, 0);
+	assert.equal((await page("- one\n- two")).root.querySelectorAll(".md-item-text").length, 0, "leaf items stay plain li");
 });
 
 test("block ids at the end of a block are removed", async () => {
