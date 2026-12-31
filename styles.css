@@ -7552,6 +7552,39 @@ body.is-mobile:has(> .tmr-gloss-bar:not(.tmr-hidden)) .tmr-root .tmr-tts-player 
 	text-align: right;
 	font-variant-numeric: tabular-nums;
 }
+
+/* Markdown notes. Bookmarks and highlights are off for them, so the headphones take the right edge. */
+.tmr-root.tmr-note :is(.tmr-bookmark-toggle, .tmr-highlights-toggle) {
+	display: none;
+}
+
+.tmr-root.tmr-note button.tmr-tts-toggle {
+	right: var(--tmr-chrome-inset);
+}
+
+/* Shown but not read aloud: reference links, addresses, a tag's "#". */
+.tmr-root.tmr-note .tmr-unspoken {
+	opacity: 0.6;
+}
+
+/* Task marks are drawn here, so they are never spoken; they take the bullet's place. */
+.tmr-root.tmr-note li.md-task {
+	list-style: none;
+}
+
+.tmr-root.tmr-note li.md-task:not(:has(> p))::before,
+.tmr-root.tmr-note li.md-task > p:first-child::before {
+	content: "☐ ";
+}
+
+.tmr-root.tmr-note li.md-task[data-task="done"]:not(:has(> p))::before,
+.tmr-root.tmr-note li.md-task[data-task="done"] > p:first-child::before {
+	content: "☑ ";
+}
+
+.tmr-root.tmr-note .tmr-content {
+	overflow-wrap: anywhere;
+}
 /* ── reader-aloud: end ── */
 
 /* ── reader-aloud settings: begin ── */

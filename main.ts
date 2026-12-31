@@ -58,7 +58,7 @@ import { findPrintPages, lastLabelBefore, pageAtTop, type PlacedMark, type Print
 import { ReadingPace, countWords, readSamples, timeLeftLabel } from "./reading-pace";
 import { capitalCrossed, capitalLeftOut, selectCapitalWord, textRects, tintCapitals, type Point } from "./capital-selection";
 import { CapitalWatcher, capitalRenderer, disposeCapitals, paintCapitals, stripCapitals, type CapitalLayout } from "./initials";
-import { CAPITAL_CHOICES, CAPITAL_FAMILIES, CAPITAL_MODES, capitalPool, capitalStyleFor, isCapitalChoice, isCapitalMode, resolveCapitals, toggleInPool, type CapitalChoice, type CapitalFamily, type CapitalMode } from "./initials-styles";
+import { CAPITAL_CHOICES, CAPITAL_FAMILIES, CAPITAL_MODES, capitalPool, capitalStyleFor, isCapitalChoice, isCapitalMode, resolveCapitals, toggleInPool, type BookCapitals, type CapitalChoice, type CapitalFamily, type CapitalMode } from "./initials-styles";
 import { activeProvider, isLocalEndpoint, probeProvider, REASONING_EFFORTS, starterModel, supportsReasoningEffort, type AiProvider, type ProviderKind, type LocalRuntime, type ReasoningEffort } from "./ai-client";
 import { findFlaggedDocs, processPendingInFile } from "./ai-queue";
 import { CapitalPickerModal, LibraryView, renderCapitalGrid, LIBRARY_VIEW_TYPE, LIBRARY_CARD_STYLES, type LibraryCardStyle } from "./library-view";
@@ -1682,7 +1682,7 @@ export class ReaderView extends ItemView {
 				// types an "s" into the field it just opened.
 				e.preventDefault();
 				if (e.key === "t") this.toggleToc();
-				else if (e.key === "h") this.pane.toggle();
+				else if (e.key === "h") { if (!this.isNote) this.pane.toggle(); }
 				else if (e.key === "b") void this.toggleBookmark();
 				else this.toggleBookSearch();
 			}
@@ -1997,12 +1997,13 @@ export class ReaderView extends ItemView {
 		if (this.readAloud.active) highlightPainter().setColours(root);
 	}
 
-	private bookCapitals(path: string) {
+	private bookCapitals(path: string): BookCapitals {
 		const s = this.plugin.settings;
 		const kept = this.keptCapital?.path === path ? this.keptCapital.family : null;
 		const capitals = resolveCapitals(s.capitalsByBook[path], s, path, kept);
 		this.keptCapital = { path, family: capitals.family };
-		return capitals;
+		// Here and not only in adoptCapitals: syncCapitals compares this layout and would reload a note.
+		return this.isNote ? { ...capitals, layout: "off" } : capitals;
 	}
 
 	private adoptCapitals(): void {
@@ -2947,6 +2948,7 @@ export class ReaderView extends ItemView {
 	/** Toggle the right-rail pane. Public so the plugin's command can reach it
 	 *  without knowing the pane exists. */
 	toggleHighlightsPane(): void {
+		if (this.isNote) return;
 		this.pane.toggle();
 	}
 
@@ -5121,7 +5123,7 @@ export class ReaderView extends ItemView {
 	 *  in Lite mode. Mirrors the GlossBar tile order. Used by the gloss commands'
 	 *  checkCallback so `1`–`5` only fire over a live selection. */
 	glossShortcutMode(slot: number): string | null {
-		return this.glossSurface.shortcutMode(slot);
+		return this.isNote ? null : this.glossSurface.shortcutMode(slot);
 	}
 
 	/** Flip 3C mode on/off. Shared by the TOC footer button and the
@@ -5200,6 +5202,8 @@ export class ReaderView extends ItemView {
 	 *  selection path (mouseup / settled `selectionchange`) and the anchored
 	 *  cross-page extend. `anchorRect` is ignored when the bar docks. */
 	private finalizeSelection(sel: Selection, anchorRect: DOMRect, trimmed: Range | null = null): void {
+		// No Gloss Bar on a note; the selection stays, so read-aloud can start from it.
+		if (this.isNote) return;
 		// On touch the handles own the native selection, so only the stored range is trimmed or widened.
 		const whole = sel.getRangeAt(0);
 		const range = (trimmed ?? whole).cloneRange();
@@ -5633,7 +5637,7 @@ export class ReaderView extends ItemView {
 
 	/** Set or clear a bookmark on the current page. */
 	async toggleBookmark(): Promise<void> {
-		if (!this.book) return;
+		if (!this.book || this.isNote) return;
 		const existing = this.bookmarkIndexOnSpread();
 		if (existing !== -1) {
 			// No confirmation: the same button that made it unmakes it.
@@ -5959,19 +5963,20 @@ export class ReaderView extends ItemView {
 	}
 
 	capitalBook(): { path: string; title: string } | null {
-		return this.currentFile && this.book ? { path: this.currentFile.path, title: this.companionDocTitle() } : null;
+		return this.currentFile && this.book && !this.isNote ? { path: this.currentFile.path, title: this.companionDocTitle() } : null;
 	}
 
 	private companionDocTitle(): string {
 		return this.book?.title || this.currentFile?.basename || "Book";
 	}
 
+	// A note has no annotation note: the title lookup would find a same-named book's.
 	private getCompanionDoc(): TFile | null {
-		return this.currentFile ? findCompanionDoc(this.currentFile, this.companionDocTitle()) : null;
+		return this.currentFile && !this.isNote ? findCompanionDoc(this.currentFile, this.companionDocTitle()) : null;
 	}
 
 	private async ensureCompanionDoc(): Promise<TFile | null> {
-		return this.currentFile ? ensureCompanionDoc(this.app, this.currentFile, this.companionDocTitle()) : null;
+		return this.currentFile && !this.isNote ? ensureCompanionDoc(this.app, this.currentFile, this.companionDocTitle()) : null;
 	}
 
 	private noteSectionForPara(paraId: string): NoteSection | null {
@@ -7475,7 +7480,7 @@ export default class ThirdMindReader extends Plugin {
 			name: "Open annotation notes",
 			checkCallback: (checking) => {
 				const v = this.activeReaderView();
-				if (!v) return false;
+				if (!v || v.isNote) return false;
 				if (!checking) void v.openCompanionDoc();
 				return true;
 			},
@@ -7504,7 +7509,7 @@ export default class ThirdMindReader extends Plugin {
 			checkCallback: (checking) => {
 				const reader = this.activeReaderView();
 				const pdf = this.pdfGloss?.activeController() ?? null;
-				if (!reader && !pdf) return false;
+				if (reader?.isNote || (!reader && !pdf)) return false;
 				if (!checking) {
 					if (reader) reader.toggleHighlightsPane();
 					else pdf?.togglePane();
@@ -7520,7 +7525,7 @@ export default class ThirdMindReader extends Plugin {
 			name: "Bookmark this page",
 			checkCallback: (checking) => {
 				const v = this.activeReaderView();
-				if (!v) return false;
+				if (!v || v.isNote) return false;
 				if (!checking) void v.toggleBookmark();
 				return true;
 			},

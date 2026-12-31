@@ -361,3 +361,67 @@ test("MD-H2: a note's links resolve from its own path with the #subpath dropped,
 	await assert.rejects(source.readText("Notes/gone.md"));
 });
 
+test("MD-H3: a note has no annotation note, so nothing finds or creates one for it", () => {
+	const get = compileFunction(inner("\tprivate getCompanionDoc(): TFile | null {"), ["findCompanionDoc"]) as (find: unknown) => unknown;
+	const ensure = compileFunction(inner("\tprivate async ensureCompanionDoc(): Promise<TFile | null> {"), ["ensureCompanionDoc"]) as (e: unknown) => unknown;
+	let looked = 0;
+	const find = () => { looked++; return "doc"; };
+	const view = (extension: string) => ({ currentFile: { extension }, isNote: extension === "md", app: {}, companionDocTitle: () => "T" });
+	assert.equal(get.call(view("md"), find), null);
+	assert.equal(ensure.call(view("md"), find), null);
+	assert.equal(looked, 0);
+	assert.equal(get.call(view("epub"), find), "doc");
+	assert.equal(ensure.call(view("epub"), find), "doc");
+	assert.equal(looked, 2, "a book still finds and creates its annotation note");
+	assert.match(body("\thasCompanionDoc(): boolean {"), /return this\.getCompanionDoc\(\) !== null;/);
+	assert.match(body("\tcapitalBook(): {"), /this\.currentFile && this\.book && !this\.isNote \?/);
+});
+
+test("MD-H4: chapter initials are off for a note in bookCapitals, which syncCapitals and adoptCapitals both read", () => {
+	const caps = compileFunction(inner("\tprivate bookCapitals(path: string): BookCapitals {"), ["path", "resolveCapitals"]) as (path: string, r: unknown) => { layout: string; family: unknown };
+	const resolve = () => ({ layout: "ornate", family: "F" });
+	const view = (isNote: boolean) => ({ isNote, keptCapital: null, plugin: { settings: { capitalsByBook: {} } } });
+	assert.deepEqual(caps.call(view(true), "n.md", resolve), { layout: "off", family: "F" });
+	assert.deepEqual(caps.call(view(false), "b.epub", resolve), { layout: "ornate", family: "F" });
+	assert.match(body("\tsyncCapitals(): void {"), /const next = this\.bookCapitals\(file\.path\);/);
+	assert.match(body("\tprivate adoptCapitals(): void {"), /this\.bookCapitals\(this\.currentFile\?\.path \?\? ""\)/);
+});
+
+test("MD-H5: on a note, a selection raises no Gloss Bar, and the annotation keys and commands do nothing", () => {
+	const finalize = code(inner("\tprivate finalizeSelection("));
+	assert.match(finalize, /^\s*if \(this\.isNote\) return;\s*const whole = sel\.getRangeAt\(0\);/, "the first statement");
+	const shortcut = compileFunction(inner("\tglossShortcutMode(slot: number): string | null {"), ["slot"]) as (slot: number) => string | null;
+	const surface = { shortcutMode: () => "explain" };
+	assert.equal(shortcut.call({ isNote: true, glossSurface: surface }, 1), null);
+	assert.equal(shortcut.call({ isNote: false, glossSurface: surface }, 1), "explain");
+	const pane = compileFunction(inner("\ttoggleHighlightsPane(): void {"), []) as () => void;
+	let toggles = 0;
+	pane.call({ isNote: true, pane: { toggle: () => toggles++ } });
+	assert.equal(toggles, 0);
+	pane.call({ isNote: false, pane: { toggle: () => toggles++ } });
+	assert.equal(toggles, 1);
+	assert.match(body("\tasync toggleBookmark(): Promise<void> {"), /^\s*async toggleBookmark\(\): Promise<void> \{\s*if \(!this\.book \|\| this\.isNote\) return;/);
+	assert.match(main, /else if \(e\.key === "h"\) \{ if \(!this\.isNote\) this\.pane\.toggle\(\); \}/);
+	const command = (id: string) => main.slice(main.indexOf(`id: "${id}"`), main.indexOf("\t\t});", main.indexOf(`id: "${id}"`)));
+	assert.match(command("open-annotations"), /if \(!v \|\| v\.isNote\) return false;/);
+	assert.match(command("toggle-bookmark"), /if \(!v \|\| v\.isNote\) return false;/);
+	assert.match(command("toggle-highlights-pane"), /if \(reader\?\.isNote \|\| \(!reader && !pdf\)\) return false;/);
+});
+
+test("MD-H8: styles for notes hide the bookmark and highlights buttons and move the headphones to the right edge", () => {
+	const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+	const aloud = css.slice(css.indexOf("reader-aloud: begin"), css.indexOf("reader-aloud: end"));
+	assert.match(aloud, /\.tmr-root\.tmr-note :is\(\.tmr-bookmark-toggle, \.tmr-highlights-toggle\) \{\s*display: none;\s*\}/);
+	assert.match(aloud, /\.tmr-root\.tmr-note button\.tmr-tts-toggle \{\s*right: var\(--tmr-chrome-inset\);\s*\}/);
+	assert.match(aloud, /\.tmr-root\.tmr-note \.tmr-unspoken \{\s*opacity: 0\.6;\s*\}/);
+	assert.match(aloud, /\.tmr-root\.tmr-note \.tmr-content \{\s*overflow-wrap: anywhere;\s*\}/);
+	assert.match(aloud, /li\.md-task > p:first-child::before \{\s*content: "☐ ";/);
+	assert.match(aloud, /li\.md-task\[data-task="done"\] > p:first-child::before \{\s*content: "☑ ";/);
+	// The default place stays for books: two buttons in from the edge.
+	assert.match(aloud, /\.tmr-root button\.tmr-tts-toggle \{\s*position: absolute;\s*top: var\(--tmr-chrome-inset\);\s*right: calc\(var\(--tmr-chrome-inset\) \+ 2 \* \(var\(--tmr-chrome-btn\) \+ 0\.5rem\)\);/);
+	// Every note rule is scoped to the note's root.
+	const noteRules = aloud.slice(aloud.indexOf("/* Markdown notes."));
+	const selectors = (noteRules.match(/^[^\s/}][^{]*\{/gm) ?? []).flatMap((s) => s.slice(0, -1).split(/,(?![^(]*\))/));
+	assert.ok(selectors.length >= 8);
+	for (const selector of selectors) assert.match(selector.trim(), /^\.tmr-root\.tmr-note /, selector);
+});
