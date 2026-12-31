@@ -425,7 +425,10 @@ function obsidianRules(state: StateCore): void {
 	}
 	for (let i = 0; i < tokens.length; i++) {
 		const kids = tokens[i + 1]?.children;
-		if (tokens[i].type === "paragraph_open" && kids && kids.every(isBlank)) tokens[i].hidden = tokens[i + 2].hidden = true;
+		// In a footnote the back link sits before the close: that paragraph stays to hold it.
+		if (tokens[i].type === "paragraph_open" && kids && kids.every(isBlank) && tokens[i + 2].type === "paragraph_close") {
+			tokens[i].hidden = tokens[i + 2].hidden = true;
+		}
 	}
 }
 
@@ -932,13 +935,14 @@ function placeFootnotes(docs: NoteDoc[], ctx: RenderContext): void {
 /** Takes the footnote block at the top of `tokens` apart. */
 function footnoteDefs(tokens: Token[]): Footnotes {
 	const b = tokens.findIndex((t) => t.type === "footnote_block_open" && t.level === 0);
-	const e = b < 0 ? -1 : tokens.findIndex((t, i) => i > b && t.type === "footnote_block_close");
+	// By level: an inlined note's own footnote block can sit inside a definition.
+	const e = b < 0 ? -1 : tokens.findIndex((t, i) => i > b && t.type === "footnote_block_close" && t.level === tokens[b].level);
 	if (e < 0) return { body: tokens, defs: new Map() };
 	const defs = new Map<number, Token[]>();
 	for (let s = b + 1; s < e; s++) {
 		if (tokens[s].type !== "footnote_open") continue;
 		let f = s;
-		while (f < e && tokens[f].type !== "footnote_close") f++;
+		while (f < e && !(tokens[f].type === "footnote_close" && tokens[f].level === tokens[s].level)) f++;
 		defs.set(footnoteIds(tokens[s]).n, tokens.slice(s, f + 1));
 		s = f;
 	}
@@ -1024,10 +1028,17 @@ function newToken(type: string, tag: string, nesting: -1 | 0 | 1, level: number)
 	return t;
 }
 
-/** A paragraph that shows nothing. */
+/** A paragraph that shows nothing. In a footnote the back link sits before the close: that paragraph stays to hold it. */
 function hideParagraph(tokens: Token[], at: number): void {
-	tokens[at].hidden = tokens[at + 2].hidden = true;
 	tokens[at + 1].children = [];
+	if (tokens[at + 2].type === "paragraph_close") tokens[at].hidden = tokens[at + 2].hidden = true;
+}
+
+/** The paragraph_close of the paragraph that opens at `at`. Footnote back links can sit before it. */
+function paragraphClose(tokens: Token[], at: number): number {
+	let close = at + 2;
+	while (close < tokens.length && !(tokens[close].type === "paragraph_close" && tokens[close].level === tokens[at].level)) close++;
+	return close;
 }
 
 function extension(path: string): string {
@@ -1102,10 +1113,14 @@ function splitEmbedLines(tokens: Token[], source: NoteSource): void {
 		groups.push(kids.slice(from));
 		const kept = groups.filter((g) => !g.every(isBlank));
 		if (kept.length < 2) continue;
-		tokens.splice(at, 3, ...kept.flatMap((g) => {
+		// The paragraph's own close, and a footnote back link before it, stay after the last piece,
+		// shown like the new pieces even in a tight list.
+		tokens[paragraphClose(tokens, at)].hidden = false;
+		tokens.splice(at, 2, ...kept.flatMap((g, n) => {
 			const inline = newToken("inline", "", 0, open.level + 1);
 			inline.children = g;
-			return [newToken("paragraph_open", "p", 1, open.level), inline, newToken("paragraph_close", "p", -1, open.level)];
+			const piece = [newToken("paragraph_open", "p", 1, open.level), inline];
+			return n < kept.length - 1 ? [...piece, newToken("paragraph_close", "p", -1, open.level)] : piece;
 		}));
 	}
 }
@@ -1158,7 +1173,11 @@ async function embedNotes(md: MarkdownIt, tokens: Token[], source: NoteSource, l
 			const name = e.ref.sub ? [] : boldLine(e.ref.alias ?? baseName(e.path).replace(/\.md$/i, ""), level + 1);
 			// One level deeper than the quote: never a cut point and never in the Contents.
 			for (const t of part.tokens) t.level += level + 1;
-			tokens.splice(e.at, 3, quote, ...name, ...part.tokens, newToken("blockquote_close", "blockquote", -1, level));
+			// A footnote back link after the embed keeps a paragraph of its own, after the quote.
+			const close = paragraphClose(tokens, e.at);
+			const anchors = tokens.slice(e.at + 2, close);
+			const after = anchors.length ? [newToken("paragraph_open", "p", 1, level), ...anchors, newToken("paragraph_close", "p", -1, level)] : [];
+			tokens.splice(e.at, close - e.at + 1, quote, ...name, ...part.tokens, newToken("blockquote_close", "blockquote", -1, level), ...after);
 		}
 	}
 }

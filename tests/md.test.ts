@@ -1268,3 +1268,49 @@ test("R-CONV-01 a Markdown link to a note whose text is its own address shows th
 	const web = await page("[https://www.x.org/a.md](https://www.x.org/a.md)");
 	assert.equal(web.root.querySelector('a[href="https://www.x.org/a.md"]')?.textContent, "x.org", "a web address shows its host (A12)");
 });
+
+/** Every back link and every reference points at an id that is in the documents. */
+function assertFootnoteLinks(c: Converted): void {
+	const ids = new Set(c.chapters.flatMap((ch) => Array.from(ch.root.querySelectorAll("[id]"), (e) => `${ch.href}#${e.id}`)));
+	for (const ch of c.chapters) {
+		for (const a of Array.from(ch.root.querySelectorAll('a[role="doc-backlink"], a[role="doc-noteref"]'))) {
+			const href = a.getAttribute("href") ?? "";
+			assert.ok(ids.has(href), `${href} names an id that exists`);
+		}
+	}
+}
+
+test("R-CONV-03 an embed alone in a footnote definition keeps the footnote's markup and its back link", async () => {
+	const balanced = (html: string): void => {
+		assert.equal((html.match(/<p>|<p /g) ?? []).length, (html.match(/<\/p>/g) ?? []).length, "every </p> has an open");
+		assert.equal((html.match(/<li\b/g) ?? []).length, (html.match(/<\/li>/g) ?? []).length);
+		assert.equal((html.match(/<blockquote\b/g) ?? []).length, (html.match(/<\/blockquote>/g) ?? []).length);
+	};
+	const inner = new Map<string, string | Uint8Array>([["T.md", "Inner text."], ["F.md", "Inner text[^a].\n\n[^a]: inner def."],
+		["S.md", "## S\n\nSection text. ^b1"], ["p.png", PNG]]);
+	for (const def of ["![[T]]", "![[S#S]]", "![[S#^b1]]", "![x](https://ex.org/a.png)", "![[p.png]]", "First line\n    ![[T]]\n    last line", "![[Gone]]"]) {
+		const { c, html, root } = await (async () => {
+			const conv = await convert(`Text[^1].\n\n[^1]: ${def}`, inner);
+			return { c: conv, html: /<body>([\s\S]*)<\/body>/.exec(conv.chapters[0].html)?.[1] ?? "", root: conv.chapters[0].root };
+		})();
+		balanced(html);
+		const li = root.querySelector("li#md-fn1");
+		assert.ok(li?.querySelector('a[role="doc-backlink"]'), `${def}: the back link is kept`);
+		assert.ok(li?.querySelector("p"), `${def}: the item keeps a paragraph`);
+		assertFootnoteLinks(c);
+		assert.deepEqual(spoken(c), ["Text."], def);
+	}
+	const quote = (await convert("Text[^1].\n\n[^1]: ![[T]]", inner)).chapters[0].root;
+	assert.equal(quote.querySelector("li#md-fn1 > blockquote.md-embed > p:last-child")?.textContent, "Inner text.", "the item holds the quote");
+
+	// The embedded note has its own footnote: the main footnote block stays whole, after the body.
+	const own = await convert("Text[^1].\n\nAfter.\n\n[^1]: ![[F]]", inner);
+	const ownHtml = /<body>([\s\S]*)<\/body>/.exec(own.chapters[0].html)?.[1] ?? "";
+	balanced(ownHtml);
+	const root = own.chapters[0].root;
+	assert.deepEqual(Array.from(root.children, (e) => e.localName), ["p", "p", "section"], "the body is the note's two paragraphs and its endnotes");
+	assert.equal(root.querySelector(":scope > section > ol > li#md-fn1 blockquote.md-embed li#md-fn2")?.textContent?.trim().startsWith("inner def."), true,
+		"the embedded note's footnote stays in its embed (ruling 6)");
+	assertFootnoteLinks(own);
+	assert.deepEqual(spoken(own), ["Text.", "After."]);
+});
