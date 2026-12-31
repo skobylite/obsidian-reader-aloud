@@ -28,9 +28,10 @@ const HOST = /^\s*https?:\/\/(?:[^@/?#\s]*@)?([^/?#:\s]+)/i;
 const ADDRESS = /https?:\/\/[^\s<>"'`]+/gi;
 /** Markers Markdown did not pair, and a footnote reference with no definition: shown, not spoken. */
 const UNPAIRED = /~~|==|\[\[|\]\]|%%|\[\^[^\]\s]+\]/g;
-/** A block marker that starts a line of text but did not make a block: a heading, list or quote
- *  marker, each with a task box or not, or a task box alone. Shown, not spoken. */
-const LINE_MARKER = /^(?:(?:#{1,6}|[-*+>]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\](?:[ \t]+|$))?|\[[ xX]\](?:[ \t]+|$))/;
+/** A block marker that starts a line of text but did not make a block: a heading, bullet or quote
+ *  marker, each with a task box or not, or a task box alone. Shown, not spoken. A number such as
+ *  "2019." is never a marker here: it is a year, a date or an amount, and it is spoken. */
+const LINE_MARKER = /^(?:(?:#{1,6}|[-*+>])[ \t]+(?:\[[ xX]\](?:[ \t]+|$))?|\[[ xX]\](?:[ \t]+|$))/;
 /** In the text of raw HTML: an address (group 1) or an unpaired marker. */
 const HTML_TEXT_RULES = new RegExp(`(${ADDRESS.source})|${UNPAIRED.source}`, "gi");
 const WIKILINK = /(!?)\[\[([^[\]\n]+)\]\]/y;

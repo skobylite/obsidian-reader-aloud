@@ -1186,16 +1186,17 @@ test("A15 a block marker at the start of a line that did not become a block is s
 	assert.match(bold.html, /<strong><span class="tmr-unspoken">### <\/span>Bold heading<\/strong>/);
 
 	const lines: [string, string[]][] = [
-		["Para line\n2. second\n10) tenth\n**+ plus**\n*> quote*", ["Para line\nsecond\ntenth\nplus\nquote"]],
+		// A number is not a marker (N-SPEECH-2-01): "2. second" is spoken in full.
+		["Para line\n2. second\n10) tenth\n**+ plus**\n*> quote*", ["Para line\n2. second\n10) tenth\nplus\nquote"]],
 		["*- [ ] task in italics*\nnext [x] done\n[X] alone", ["task in italics\nnext [x] done\nalone"]],
 		["Text<br>- [x] after a break", ["Text\nafter a break"]],
 		["<p># One</p>\n<ul><li>- [ ] two</li></ul>", ["One", "two"]],
-		["<div>\nfirst\n> quoted\n1. one\n</div>", ["first quoted one"]],
+		["<div>\nfirst\n> quoted\n1. one\n</div>", ["first quoted 1. one"]],
 		["<p>x</p><p>## y</p>", ["x", "y"]],
 		["<div>Text <b>- not at a line start</b> and <i>## nor</i></div>", ["Text - not at a line start and ## nor"]],
 	];
 	for (const [text, expected] of lines) assert.deepEqual(spoken(await convert(text)), expected, text);
-	for (const { place, c } of await everywhere("Line one\n**3. three** and\n*## four*")) assert.deepEqual(said(c), ["Line one\nthree and\nfour"], place);
+	for (const { place, c } of await everywhere("Line one\n**3. three** and\n*## four*")) assert.deepEqual(said(c), ["Line one\n3. three and\nfour"], place);
 
 	const real = await page("## 1. First steps\n\n- [ ] real task\n- two\n\n1. one\n2. two\n\n> quote\n\n| 1. cell | # c |\n|---|---|\n| - d | e |");
 	assert.deepEqual(spoken(real.c), ["1. First steps", "real task", "two", "one", "two", "quote", "1. cell", "# c", "- d", "e"],
@@ -1207,6 +1208,27 @@ test("A15 a block marker at the start of a line that did not become a block is s
 	];
 	for (const [text, expected] of kept) assert.deepEqual(spoken(await convert(text)), [expected], text);
 	assert.ok(!(await page("<pre>\n## x\n- y\n</pre>")).html.includes("tmr-unspoken"), "never inside code in raw HTML");
+});
+
+test("A15 never silences a number: a year, date, count or amount at the start of a wrapped line is spoken", async () => {
+	const cases: [string, string[]][] = [
+		["The project began in late\n2019. It grew quickly.", ["The project began in late\n2019. It grew quickly."]],
+		["I counted to  \n10. Then I stopped.", ["I counted to\n10. Then I stopped."]],
+		["Total so far<br>42. That is the answer.", ["Total so far\n42. That is the answer."]],
+		["> Line one\n> 2020. Line two", ["Line one\n2020. Line two"]],
+		["> [!note] Story\n> We met in\n> 2019. It was fun.", ["Story", "We met in\n2019. It was fun."]],
+		["- First point about\n  2021. Then more.", ["First point about\n2021. Then more."]],
+		["We agreed on\n3) three items", ["We agreed on\n3) three items"]],
+		["<div>\nThe team was founded in\n2015. It now has nine people.\n</div>", ["The team was founded in 2015. It now has nine people."]],
+		["<p>2019. A year in review.</p>", ["2019. A year in review."]],
+		["<table><tr><td>2019. Start</td></tr></table>", ["2019. Start"]],
+		["**2019. A year to remember**", ["2019. A year to remember"]],
+	];
+	for (const [text, expected] of cases) {
+		const { c, html } = await page(text);
+		assert.deepEqual(spoken(c), expected, text);
+		assert.doesNotMatch(html, /tmr-unspoken/, text);
+	}
 });
 
 test("A17 README credits, no style on table cells, a removed void tag removes only itself", async () => {
