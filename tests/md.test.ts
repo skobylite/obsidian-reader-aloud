@@ -1134,3 +1134,33 @@ test("A14 markers that Markdown did not pair are shown but not spoken, never ins
 	assert.deepEqual(spoken(code.c), ["Code a == b ~~ [[ %% and", "p ~~ q"], "short code is spoken as written");
 	assert.ok(!code.html.includes("tmr-unspoken"), "never inside code");
 });
+
+test("A15 a block marker at the start of a line that did not become a block is shown but not spoken", async () => {
+	const v9 = await page('<div class="x">Box</div>\n## Real heading\nText under.');
+	assert.deepEqual(spoken(v9.c), ["Box Real heading Text under."], "V9: after an HTML block");
+	assert.ok(v9.html.includes('<span class="tmr-unspoken">## </span>Real heading'), "shown");
+	const bold = await page("**### Bold heading**");
+	assert.deepEqual(spoken(bold.c), ["Bold heading"], "V9: wrapped in bold");
+	assert.match(bold.html, /<strong><span class="tmr-unspoken">### <\/span>Bold heading<\/strong>/);
+
+	const lines: [string, string[]][] = [
+		["Para line\n2. second\n10) tenth\n**+ plus**\n*> quote*", ["Para line\nsecond\ntenth\nplus\nquote"]],
+		["*- [ ] task in italics*\nnext [x] done\n[X] alone", ["task in italics\nnext [x] done\nalone"]],
+		["Text<br>- [x] after a break", ["Text\nafter a break"]],
+		["<p># One</p>\n<ul><li>- [ ] two</li></ul>", ["One", "two"]],
+		["<div>\nfirst\n> quoted\n1. one\n</div>", ["first quoted one"]],
+	];
+	for (const [text, expected] of lines) assert.deepEqual(spoken(await convert(text)), expected, text);
+	for (const { place, c } of await everywhere("Line one\n**3. three** and\n*## four*")) assert.deepEqual(said(c), ["Line one\nthree and\nfour"], place);
+
+	const real = await page("## 1. First steps\n\n- [ ] real task\n- two\n\n1. one\n2. two\n\n> quote\n\n| 1. cell | # c |\n|---|---|\n| - d | e |");
+	assert.deepEqual(spoken(real.c), ["1. First steps", "real task", "two", "one", "two", "quote", "1. cell", "# c", "- d", "e"],
+		"real blocks lose nothing; a heading and table cells are not lines of text");
+	const kept: [string, string][] = [
+		["Para\na dash - in the middle", "Para\na dash - in the middle"], ["Price $5 - $9", "Price $5 - $9"], ["Para\n#tag word", "Para\ntag word"],
+		["Para\n2020 was a year\n3.5 percent\n####### seven\n##no space", "Para\n2020 was a year\n3.5 percent\n####### seven\n##no space"],
+		["Para\n`## code` then", "Para\n## code then"],
+	];
+	for (const [text, expected] of kept) assert.deepEqual(spoken(await convert(text)), [expected], text);
+	assert.ok(!(await page("<pre>\n## x\n- y\n</pre>")).html.includes("tmr-unspoken"), "never inside code in raw HTML");
+});

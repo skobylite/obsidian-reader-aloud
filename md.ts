@@ -21,6 +21,9 @@ const HOST = /^\s*https?:\/\/(?:[^@/?#\s]*@)?([^/?#:\s]+)/i;
 const ADDRESS = /https?:\/\/[^\s<>"'`]+/gi;
 /** Markers Markdown did not pair, and a footnote reference with no definition: shown, not spoken. */
 const UNPAIRED = /~~|==|\[\[|\]\]|%%|\[\^[^\]\s]+\]/g;
+/** A block marker that starts a line of text but did not make a block: a heading, list or quote
+ *  marker, each with a task box or not, or a task box alone. Shown, not spoken. */
+const LINE_MARKER = /^(?:(?:#{1,6}|[-*+>]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\](?:[ \t]+|$))?|\[[ xX]\](?:[ \t]+|$))/;
 /** In the text of raw HTML: an address (group 1) or an unpaired marker. */
 const HTML_TEXT_RULES = new RegExp(`(${ADDRESS.source})|${UNPAIRED.source}`, "gi");
 const WIKILINK = /(!?)\[\[([^[\]\n]+)\]\]/y;
@@ -54,6 +57,9 @@ const HTML_KEPT = new Set(["p", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6", 
 const HTML_DROPPED = new Set(["script", "style", "iframe", "template", "textarea", "noscript", "object", "embed", "svg",
 	"math", "select", "head", "title"]);
 const HTML_VOID = new Set(["br", "hr"]);
+/** Kept tags after which raw HTML text starts a new line. */
+const HTML_LINE = new Set(["p", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "blockquote", "pre", "table", "thead",
+	"tbody", "tfoot", "tr", "th", "td", "caption", "dl", "dt", "dd"]);
 /** Removed tags that separate their text from the text around them ("<summary>S</summary>T"). */
 const HTML_SEPARATING = new Set(["div", "section", "article", "aside", "header", "footer", "main", "nav", "details",
 	"summary", "center", "figure", "figcaption", "address", "fieldset", "legend", "form"]);
@@ -120,6 +126,8 @@ interface HtmlState {
 	anchors: boolean[];
 	/** How many `<pre>` and `<code>` are open: their text is never rewritten. */
 	code: number;
+	/** Whether the next text starts a line. */
+	line: boolean;
 }
 
 /** Translates a Markdown note into an in-memory EPUB archive, so the reader's EPUB
@@ -395,9 +403,9 @@ function obsidianRules(state: StateCore): void {
 		} else if (t.type === "html_block") {
 			t.content = htmlBlock(t.content);
 		} else if (t.type === "inline" && t.children) {
-			const heading = tokens[i - 1]?.type === "heading_open";
-			const ids = inlineRules(state, t.children, heading);
-			const block = !ids.length ? undefined : heading ? tokens[i - 1] : namedBlock(tokens, i, t.children.every(isBlank));
+			const opener = tokens[i - 1]?.type ?? "";
+			const ids = inlineRules(state, t.children, opener);
+			const block = !ids.length ? undefined : opener === "heading_open" ? tokens[i - 1] : namedBlock(tokens, i, t.children.every(isBlank));
 			if (block) nameBlock(block, ids);
 		}
 	}
@@ -408,12 +416,15 @@ function obsidianRules(state: StateCore): void {
 }
 
 /** Returns the block ids removed from the block's lines. */
-function inlineRules(state: StateCore, kids: Token[], heading: boolean): string[] {
+function inlineRules(state: StateCore, kids: Token[], opener: string): string[] {
+	const heading = opener === "heading_open";
 	inlineHtml(state, kids);
 	links(state, kids);
 	addresses(state, kids);
 	const ids = lineIds(kids);
 	sourceReferences(state, kids);
+	// Headings and table cells are not lines of text.
+	if (opener === "paragraph_open") lineMarkers(state, kids);
 	if (!heading) {
 		tags(state, kids);
 		trimEnd(kids);
@@ -514,7 +525,7 @@ function showItemParagraph(tokens: Token[], i: number): void {
 }
 
 function htmlBlock(html: string): string {
-	const state: HtmlState = { drop: "", depth: 0, anchors: [], code: 0 };
+	const state: HtmlState = { drop: "", depth: 0, anchors: [], code: 0, line: true };
 	const out = filterHtml(html, state) + closeAnchors(state);
 	if (!out.trim()) return "";
 	return HTML_BLOCK_TAG.test(out) ? out : `<p>${out.trim()}</p>\n`;
@@ -523,7 +534,7 @@ function htmlBlock(html: string): string {
 /** The HTML tokens of a paragraph share one state, so the text inside a removed element goes too. */
 function inlineHtml(state: StateCore, kids: Token[]): void {
 	if (!kids.some((k) => k.type === "html_inline")) return;
-	const html: HtmlState = { drop: "", depth: 0, anchors: [], code: 0 };
+	const html: HtmlState = { drop: "", depth: 0, anchors: [], code: 0, line: true };
 	for (let k = 0; k < kids.length; k++) {
 		if (kids[k].type === "html_inline") kids[k].content = filterHtml(kids[k].content, html);
 		else if (html.drop) kids.splice(k--, 1);
@@ -558,12 +569,18 @@ function filterHtml(html: string, state: HtmlState): string {
 		HTML_TAG.lastIndex = lt;
 		const m = HTML_TAG.exec(html);
 		if (!m) {
-			if (!state.drop) out += "&lt;";
+			if (!state.drop) {
+				out += "&lt;";
+				state.line = false;
+			}
 			pos = lt + 1;
 			continue;
 		}
 		pos = lt + m[0].length;
-		out += htmlTag(m[2].toLowerCase(), m[1] === "/", m[4] === "/", m[3], state);
+		const name = m[2].toLowerCase();
+		const tag = htmlTag(name, m[1] === "/", m[4] === "/", m[3], state);
+		if (tag === "\n" || (tag && HTML_LINE.has(name))) state.line = true;
+		out += tag;
 	}
 	return out;
 }
@@ -611,13 +628,22 @@ function htmlTag(name: string, closing: boolean, selfClosing: boolean, attrs: st
 function htmlText(text: string, state: HtmlState): string {
 	if (state.code) return text;
 	const inLink = state.anchors.some(Boolean);
-	return text.replace(HTML_TEXT_RULES, (found: string, web?: string) => {
+	const rules = (t: string): string => t.replace(HTML_TEXT_RULES, (found: string, web?: string) => {
 		if (!web) return `<span class="${UNSPOKEN}">${found}</span>`;
 		const { address, rest } = addressAt(found);
 		const host = hostOf(address);
 		if (!host) return found;
 		return (inLink ? host : `<a href="${address}">${host}</a>`) + rest;
 	});
+	const lines = text.split("\n").map((line, n) => {
+		const indent = /^[ \t]*/.exec(line)?.[0] ?? "";
+		const m = n > 0 || state.line ? LINE_MARKER.exec(line.slice(indent.length)) : null;
+		if (!m) return rules(line);
+		return `${indent}<span class="${UNSPOKEN}">${m[0]}</span>${rules(line.slice(indent.length + m[0].length))}`;
+	});
+	if (text.trim()) state.line = /\n[ \t]*$/.test(text);
+	else if (text.includes("\n")) state.line = true;
+	return lines.join("\n");
 }
 
 /** The address in a match, without the punctuation that ends a sentence or an unopened bracket. */
@@ -770,6 +796,22 @@ function lineIds(kids: Token[]): string[] {
 		end = start - 1;
 	}
 	return ids;
+}
+
+/** A block marker at the start of a line of a paragraph, also inside bold or italic, becomes an unspoken token. */
+function lineMarkers(state: StateCore, kids: Token[]): void {
+	for (let k = 0; k < kids.length; k++) {
+		if (k > 0 && !isBreak(kids[k - 1]) && !(kids[k - 1].type === "html_inline" && /^<br\b/i.test(kids[k - 1].content))) continue;
+		let j = k;
+		while (kids[j] && (kids[j].type === "strong_open" || kids[j].type === "em_open" || (kids[j].type === "text" && !kids[j].content))) j++;
+		const t = kids[j];
+		const m = t?.type === "text" ? LINE_MARKER.exec(t.content) : null;
+		if (!t || !m) continue;
+		const marker = new state.Token("md_unspoken", "", 0);
+		marker.content = m[0];
+		t.content = t.content.slice(m[0].length);
+		kids.splice(j, 0, marker);
+	}
 }
 
 /** Each unpaired marker in text becomes an unspoken token. */
