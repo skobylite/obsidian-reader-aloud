@@ -712,9 +712,10 @@ function links(state: StateCore, kids: Token[]): void {
 /** An address still in text is shown and spoken as its host: inside a link as text, elsewhere
  *  as a link to the address. Code is never text, so never rewritten. */
 function addresses(state: StateCore, kids: Token[]): void {
+	const out: Token[] = [];
 	let inLink = 0;
-	for (let k = 0; k < kids.length; k++) {
-		const t = kids[k];
+	for (const t of kids) {
+		out.push(t);
 		if (t.type === "link_open" || t.type === "link_close") inLink += t.nesting;
 		else if (t.type === "html_inline") inLink += (t.content.match(/<a\s/g) ?? []).length - (t.content.match(/<\/a>/g) ?? []).length;
 		if ((t.type !== "text" && t.type !== "md_wikilink") || !/https?:\/\//i.test(t.content)) continue;
@@ -725,9 +726,9 @@ function addresses(state: StateCore, kids: Token[]): void {
 			});
 			continue;
 		}
-		const parts: Token[] = [];
+		const text = t.content;
 		let last = 0;
-		for (const m of t.content.matchAll(ADDRESS)) {
+		for (const m of text.matchAll(ADDRESS)) {
 			const { address } = addressAt(m[0]);
 			const host = hostOf(address);
 			const at = m.index ?? 0;
@@ -735,14 +736,14 @@ function addresses(state: StateCore, kids: Token[]): void {
 			const open = new state.Token("link_open", "a", 1);
 			open.attrSet("href", state.md.normalizeLink(address));
 			open.meta = { address: true };
-			parts.push(textToken(state, t.content.slice(last, at)), open, textToken(state, host), new state.Token("link_close", "a", -1));
+			if (last === 0) t.content = text.slice(0, at);
+			else out.push(textToken(state, text.slice(last, at)));
+			out.push(open, textToken(state, host), new state.Token("link_close", "a", -1));
 			last = at + address.length;
 		}
-		if (!parts.length) continue;
-		parts.push(textToken(state, t.content.slice(last)));
-		kids.splice(k, 1, ...parts);
-		k += parts.length - 1;
+		if (last) out.push(textToken(state, text.slice(last)));
 	}
+	replaceAll(kids, out);
 }
 
 /** `#tag` is spoken without its "#". Not a tag: a "#" after a letter ("C#", "issue#5"),
@@ -805,39 +806,50 @@ function lineIds(kids: Token[]): string[] {
 
 /** A block marker at the start of a line of a paragraph, also inside bold or italic, becomes an unspoken token. */
 function lineMarkers(state: StateCore, kids: Token[]): void {
-	for (let k = 0; k < kids.length; k++) {
-		if (k > 0 && !isBreak(kids[k - 1]) && !(kids[k - 1].type === "html_inline" && /^<br\b/i.test(kids[k - 1].content))) continue;
-		let j = k;
-		while (kids[j] && (kids[j].type === "strong_open" || kids[j].type === "em_open" || (kids[j].type === "text" && !kids[j].content))) j++;
-		const t = kids[j];
-		const m = t?.type === "text" ? LINE_MARKER.exec(t.content) : null;
-		if (!t || !m) continue;
-		const marker = new state.Token("md_unspoken", "", 0);
-		marker.content = m[0];
-		t.content = t.content.slice(m[0].length);
-		kids.splice(j, 0, marker);
+	const out: Token[] = [];
+	let lineStart = true;
+	for (const t of kids) {
+		if (lineStart && t.type === "text" && t.content) {
+			const m = LINE_MARKER.exec(t.content);
+			if (m) {
+				const marker = new state.Token("md_unspoken", "", 0);
+				marker.content = m[0];
+				t.content = t.content.slice(m[0].length);
+				out.push(marker);
+			}
+		}
+		out.push(t);
+		if (isBreak(t) || (t.type === "html_inline" && /^<br\b/i.test(t.content))) lineStart = true;
+		else if (t.type !== "strong_open" && t.type !== "em_open" && !(t.type === "text" && !t.content)) lineStart = false;
 	}
+	replaceAll(kids, out);
 }
 
 /** Each unpaired marker in text becomes an unspoken token. */
 function unpaired(state: StateCore, kids: Token[]): void {
-	for (let k = 0; k < kids.length; k++) {
-		const t = kids[k];
-		if (t.type !== "text") continue;
-		const parts: Token[] = [];
+	const out: Token[] = [];
+	for (const t of kids) {
+		if (t.type !== "text" || !t.content.match(UNPAIRED)) {
+			out.push(t);
+			continue;
+		}
 		let last = 0;
 		for (const m of t.content.matchAll(UNPAIRED)) {
 			const at = m.index ?? 0;
 			const marker = new state.Token("md_unspoken", "", 0);
 			marker.content = m[0];
-			parts.push(textToken(state, t.content.slice(last, at)), marker);
+			out.push(textToken(state, t.content.slice(last, at)), marker);
 			last = at + m[0].length;
 		}
-		if (!parts.length) continue;
-		parts.push(textToken(state, t.content.slice(last)));
-		kids.splice(k, 1, ...parts);
-		k += parts.length - 1;
+		out.push(textToken(state, t.content.slice(last)));
 	}
+	replaceAll(kids, out);
+}
+
+/** Puts `out` in place of the tokens of `kids`, without a spread that a long paragraph would overflow. */
+function replaceAll(kids: Token[], out: Token[]): void {
+	kids.length = 0;
+	for (const t of out) kids.push(t);
 }
 
 /** Line breaks and blank text left at the end of a block. */
@@ -848,21 +860,25 @@ function trimEnd(kids: Token[]): void {
 /** Parentheses holding one web link and nothing else (white space allowed), anywhere, are a source
  *  reference: shown, still a link, not spoken. The shape decides, never the words. */
 function sourceReferences(state: StateCore, kids: Token[]): void {
-	for (let o = 1; o < kids.length; o++) {
+	const out: Token[] = [];
+	for (let o = 0; o < kids.length; o++) {
 		// links() has already turned every link that is not a web link into text.
-		if (kids[o].type !== "link_open") continue;
-		const c = closeOf(kids, o);
-		const before = kids[o - 1];
-		const after = kids[c + 1];
-		const open = before.type === "text" ? /\(\s*$/.exec(before.content) : null;
+		const before = out[out.length - 1];
+		const c = kids[o].type === "link_open" ? closeOf(kids, o) : -1;
+		const after = c < 0 ? undefined : kids[c + 1];
+		const open = before?.type === "text" ? /\(\s*$/.exec(before.content) : null;
 		const close = after?.type === "text" ? /^\s*\)/.exec(after.content) : null;
-		if (!open || !close) continue;
+		if (!after || !open || !close) {
+			out.push(kids[o]);
+			continue;
+		}
 		before.content = before.content.slice(0, open.index);
 		after.content = after.content.slice(close[0].length);
-		kids.splice(c + 1, 0, textToken(state, close[0]), new state.Token("md_unspoken_close", "span", -1));
-		kids.splice(o, 0, new state.Token("md_unspoken_open", "span", 1), textToken(state, open[0]));
-		o = c + 4;
+		out.push(new state.Token("md_unspoken_open", "span", 1), textToken(state, open[0]), ...kids.slice(o, c + 1),
+			textToken(state, close[0]), new state.Token("md_unspoken_close", "span", -1));
+		o = c;
 	}
+	replaceAll(kids, out);
 }
 
 /** A block that is only a short label and an address ("URL: https://...") is metadata: not spoken. */

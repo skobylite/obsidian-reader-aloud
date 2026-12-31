@@ -1181,3 +1181,18 @@ test("A17 README credits, no style on table cells, a removed void tag removes on
 	assert.deepEqual(spoken(await convert('<embed src="x.swf">\nText after it.\n\nNext.')), ["Text after it.", "Next."]);
 	assert.deepEqual(spoken(await convert('<div><embed src="x"><p>Kept</p></div>')), ["Kept"]);
 });
+
+test("A12 to A15 stay linear: long paragraphs full of markers, references and addresses convert in well under a second", async () => {
+	const lines = (n: number, line: (i: number) => string): string => Array.from({ length: n }, (_, i) => line(i)).join("\n");
+	const notes = [
+		lines(7000, (i) => `Line ${i} ~~ a == b [[ c ]] d[^${i}] e\n**## ${i}** x\n2. y`),
+		"Start " + "word ([r](https://a.org)) ~~ == ".repeat(12000),
+		lines(6000, (i) => `[t https://www.a${i}.org/p](https://a.org/${i}) http://a_b${i}.example/x`),
+		"<div>\n" + lines(8000, (i) => `## line ${i} https://www.h${i}.org/q ~~ - [ ] x <b>- y</b>`) + "\n</div>",
+	];
+	for (const text of notes) assert.ok(text.length >= 300000, `${text.length} characters`);
+	const started = Date.now();
+	for (const text of notes) await markdownToEpubZip(text, "T", fakeSource(new Map()));
+	const ms = Date.now() - started;
+	assert.ok(ms < 1000, `${ms} ms for four notes`);
+});
