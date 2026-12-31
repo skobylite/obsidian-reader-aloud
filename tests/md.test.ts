@@ -1414,6 +1414,17 @@ test("R-CONV-06 an escaped character is that character: no tag, task, callout, b
 	for (const [text, said] of [["a \\* b \\$ c \\= d \\~ e \\_ f", "a * b $ c = d ~ e _ f"], ["See https://a.org/x\\_y now", "See a.org now"]]) {
 		assert.deepEqual(spoken(await convert(text)), [said], text);
 	}
+	for (const [text, said] of [["Type a \\=\\= b to compare.", "Type a == b to compare."], ["Type \\~\\~ for nothing.", "Type ~~ for nothing."],
+		["Close \\]\\] here", "Close ]] here"], ["Use \\%\\% here", "Use %% here"], ["2019\\. A great year", "2019. A great year"],
+		["Options:\n2\\) the second", "Options:\n2) the second"]]) {
+		const { c, html } = await page(text);
+		assert.deepEqual(spoken(c), [said], text);
+		assert.doesNotMatch(html, /tmr-unspoken/, text);
+	}
+	assert.deepEqual(spoken(await convert("- 1984\\. by an author")), ["1984. by an author"]);
+	assert.deepEqual(spoken(await convert("See [Plan\\.md](Plan.md) now")), ["See Plan now"], "an escaped dot before md is still the note's extension");
+	assert.deepEqual(spoken(await convert("Price:~~ ~~ and ==x")), ["Price: and x"], "unescaped unpaired markers stay unspoken");
+	assert.deepEqual(spoken(await convert("Use #tag\\. now")), ["Use tag. now"], "an escape ends a tag");
 	assert.deepEqual(spoken(await convert("[https://x.org/a\\-b](https://x.org/a-b)")), ["x.org"], "an escape inside a link's address text");
 	assert.deepEqual(spoken(await convert("\\#1 Source: https://a.org")), [], "an escape inside a short label");
 	const code = await page("Code `\\#x` here");
