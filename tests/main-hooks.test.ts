@@ -659,3 +659,99 @@ test("R-READ-3: a note's stored page counts are keyed also by the embedded notes
 	assert.equal(a, await stamp.call(view(true, [["E.md", "5:1"]])));
 	assert.equal(await stamp.call(view(false, [["E.md", "5:1"]])), "1.1.0:9:9:3:4:off", "a book's stamp is as before");
 });
+
+/** A module-level function of main.ts, compiled as JavaScript; `params` names its parameters and the outside names it uses. */
+function moduleFunction(signature: string, params: string[]): (...args: unknown[]) => unknown {
+	const at = main.indexOf(signature);
+	assert.ok(at >= 0, `${signature} is in main.ts`);
+	return compileFunction(main.slice(main.indexOf("{", at) + 1, main.indexOf("\n}\n", at)), params) as (...args: unknown[]) => unknown;
+}
+
+test("R-TEST-1: the real isNote getter is what every note guard reads", async () => {
+	const getter = compileFunction(inner("\tget isNote(): boolean {"), []) as (this: unknown) => boolean;
+	/** A stand-in view with the shipped getter. */
+	const view = <T extends object>(extension: string | null, more: T): T & { isNote: boolean } => {
+		// The field is replaced by the getter at once.
+		const v = { currentFile: extension === null ? null : { extension }, ...more, isNote: false };
+		Object.defineProperty(v, "isNote", { get: getter });
+		return v;
+	};
+	assert.equal(view("md", {}).isNote, true);
+	for (const extension of ["epub", "pdf", "fb2", "markdown", null]) assert.equal(view(extension, {}).isNote, false, String(extension));
+
+	// The h key of the reader.
+	const at = main.indexOf('\t\t\t\tif (e.key === "t") this.toggleToc();');
+	assert.ok(at >= 0);
+	const keys = compileFunction(main.slice(at, main.indexOf("\n", main.indexOf("else this.toggleBookSearch();", at))), ["e"]) as (e: unknown) => void;
+	for (const [extension, toggles] of [["md", 0], ["epub", 1]] as const) {
+		let n = 0;
+		keys.call(view(extension, { pane: { toggle: () => n++ }, toggleToc: () => undefined, toggleBookmark: () => Promise.resolve(), toggleBookSearch: () => undefined }), { key: "h" });
+		assert.equal(n, toggles, `h on ${extension}`);
+	}
+
+	// toggleBookmark returns before it touches the page on a note.
+	const bookmark = asyncMethod("\tasync toggleBookmark(): Promise<void> {", []);
+	const reached = { bookmarkIndexOnSpread: () => { throw new Error("reached"); } };
+	await bookmark.call(view("md", { book: {}, ...reached }));
+	await assert.rejects(bookmark.call(view("epub", { book: {}, ...reached })), /reached/);
+
+	// The three commands are not offered on a note.
+	const command = (id: string) => {
+		const src = main.slice(main.indexOf(`id: "${id}"`), main.indexOf("\t\t});", main.indexOf(`id: "${id}"`)));
+		const cb = src.slice(src.indexOf("checkCallback: ") + "checkCallback: ".length, src.lastIndexOf("},") + 1);
+		return compileFunction(`return ${cb};`, []) as () => (checking: boolean) => boolean;
+	};
+	for (const id of ["open-annotations", "toggle-bookmark", "toggle-highlights-pane"]) {
+		for (const [extension, offered] of [["md", false], ["epub", true]] as const) {
+			const reader = view(extension, { openCompanionDoc: () => Promise.resolve(), toggleBookmark: () => Promise.resolve(), toggleHighlightsPane: () => undefined });
+			const check = command(id).call({ activeReaderView: () => reader, pdfGloss: null });
+			assert.equal(check(true), offered, `${id} on ${extension}`);
+		}
+	}
+});
+
+test("R-TEST-2: notes are registered with no viewer, and the Library scan takes books only", () => {
+	assert.equal((main.match(/registerExtensions\(/g) ?? []).length, 1, "one registerExtensions call");
+	assert.match(main, /\n\t\tthis\.registerExtensions\(READER_EXTENSIONS, READER_VIEW_TYPE\);\n/);
+	const scan = readFileSync(new URL("../library-scan.ts", import.meta.url), "utf8");
+	const at = scan.indexOf("const isBookFile = (file: TAbstractFile): file is TFile =>");
+	assert.ok(at >= 0);
+	const expr = scan.slice(scan.indexOf("=>", at) + 2, scan.indexOf(";\n", at));
+	class FakeTFile { constructor(readonly extension: string) {} }
+	const isBook = compileFunction(`return ${expr.trim()};`, ["file", "TFile", "READER_EXTENSIONS"]) as (f: unknown, t: unknown, r: string[]) => boolean;
+	for (const [extension, book] of [["md", false], ["canvas", false], ["epub", true], ["pdf", true], ["fb2", true]] as const) {
+		assert.equal(isBook(new FakeTFile(extension), FakeTFile, READER_EXTENSIONS), book, extension);
+	}
+	assert.equal(isBook({ extension: "epub" }, FakeTFile, READER_EXTENSIONS), false, "a folder is not a book");
+	assert.match(scan, /if \(isBookFile\(f\) && !\(excludeAnnotations && f\.path\.startsWith\(annotationsPrefix\)\)\) files\.push\(f\);/,
+		"the scan lists through isBookFile");
+});
+
+test("R-TEST-3: the real stampOf changes with the note's time or size, and reloadIfChanged runs on it", () => {
+	const stampOf = moduleFunction("function stampOf(file: TFile): string {", ["file"]) as (f: unknown) => string;
+	const file = (mtime: number, size: number) => ({ stat: { mtime, size } });
+	assert.equal(stampOf(file(1, 2)), stampOf(file(1, 2)));
+	assert.notEqual(stampOf(file(1, 2)), stampOf(file(3, 2)), "only the time differs");
+	assert.notEqual(stampOf(file(1, 2)), stampOf(file(1, 5)), "only the size differs");
+	const stampAtSrc = moduleFunction("function stampAt(app: App, path: string): string {", ["app", "path", "stampOf"]) as (a: unknown, p: string, s: unknown) => string;
+	const files = new Map([["E.md", file(4, 4)]]);
+	const app = { vault: { getFileByPath: (p: string) => files.get(p) ?? null } };
+	const stampAt = (a: unknown, p: string) => stampAtSrc(a, p, stampOf);
+	assert.equal(stampAt(app, "E.md"), stampOf(file(4, 4)));
+	assert.equal(stampAt(app, "Gone.md"), "gone");
+
+	const reload = compileFunction(inner("\treloadIfChanged(): void {"), ["stampOf", "stampAt"]) as (stampOf: unknown, stampAt: unknown) => void;
+	let reloads = 0;
+	const note = file(1, 2);
+	const view = { isNote: true, released: false, restoring: null, app, currentFile: note, noteStamp: stampOf(note),
+		noteEmbeds: new Map([["E.md", stampAt(app, "E.md")]]), reloadInPlace: () => reloads++ };
+	reload.call(view, stampOf, stampAt);
+	assert.equal(reloads, 0, "nothing changed");
+	note.stat.size = 3;
+	reload.call(view, stampOf, stampAt);
+	assert.equal(reloads, 1, "the note grew");
+	view.noteStamp = stampOf(note);
+	files.set("E.md", file(4, 9));
+	reload.call(view, stampOf, stampAt);
+	assert.equal(reloads, 2, "an embedded note grew");
+});
