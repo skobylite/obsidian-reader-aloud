@@ -1303,6 +1303,10 @@ test("R-CONV-01 a Markdown link to a note whose text is its own address shows th
 		["([Plan.md](Plan.md))", "(Plan)"], ["[Plan.md](./Plan.md)", "Plan"], ["[notes.MD](notes.MD)", "notes"],
 		["[mailto:a@b.org](mailto:a@b.org)", "a@b.org"], ["<mailto:x@y.md>", "x@y.md"],
 		["[x](obsidian://open?x)", "x"], ["[f](file:///a.pdf)", "f"],
+		// N-FIX-2-02: an address with a scheme is plain text as written; only "mailto:" goes.
+		["[obsidian://open?file=a.md](obsidian://open?file=a.md)", "obsidian://open?file=a.md"], ["<file:///x/notes.md>", "file:///x/notes.md"],
+		["[Email.md](mailto:a@b.co)", "Email"], ["<mailto:a@b.co>", "a@b.co"], ["[Write](mailto:a@b.co)", "Write"],
+		["[Plan](Plan.md)", "Plan"], ["[[Plan.md]]", "Plan"],
 	];
 	for (const [link, text] of cases) {
 		const { c, root } = await page(`See ${link} now.`);

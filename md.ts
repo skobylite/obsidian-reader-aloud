@@ -740,8 +740,9 @@ function links(state: StateCore, kids: Token[]): void {
 			continue;
 		}
 		const last = inner.filter((c) => c.type === "text").pop();
-		// By the scheme, not by whether the text is the address: `[Plan.md](Plan.md)` shows "Plan".
-		if (/^mailto:/i.test(href)) {
+		// An address with a scheme (mailto:, obsidian://, file://) is shown as written, without "mailto:".
+		// Any other link text loses ".md": `[Plan.md](Plan.md)` and `[Email.md](mailto:a@b.co)` show "Plan" and "Email".
+		if (address && /^[a-z][a-z0-9+.-]*:/i.test(href)) {
 			if (last) last.content = last.content.replace(/^mailto:/i, "");
 		} else if (/\.md$/i.test(text)) cutEnd(inner, 3);
 		// The link's text without the link; it is read again from here, as before.
@@ -751,7 +752,7 @@ function links(state: StateCore, kids: Token[]): void {
 	replaceAll(kids, out);
 }
 
-/** Removes the last `n` characters of the text of `tokens`, also when an escape splits them ("Plan\\.md"). */
+/** Removes the last `n` characters of the text of `tokens`, also when an escape splits them ("Plan\.md"). */
 function cutEnd(tokens: Token[], n: number): void {
 	for (let k = tokens.length - 1; k >= 0 && n > 0; k--) {
 		const t = tokens[k];
