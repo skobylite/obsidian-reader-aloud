@@ -1424,6 +1424,22 @@ function renderOpf(title: string, hrefs: string[], assets: Asset[]): string {
 		+ `</metadata><manifest>${items.join("")}</manifest><spine>${spine}</spine></package>`;
 }
 
+/** Without the characters XML 1.0 forbids: controls other than tab and line ends, U+FFFE, U+FFFF and
+ *  a surrogate that is not half of a pair. One of them in content.opf would stop the note from opening. */
+function xmlChars(s: string): string {
+	let out = "";
+	for (let i = 0; i < s.length; i++) {
+		const c = s.charCodeAt(i);
+		if (c >= 0xd800 && c <= 0xdbff && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+			out += s.slice(i, i + 2);
+			i++;
+		} else if (!((c < 0x20 && c !== 0x09 && c !== 0x0a && c !== 0x0d) || (c >= 0xd800 && c <= 0xdfff) || c === 0xfffe || c === 0xffff)) {
+			out += s[i];
+		}
+	}
+	return out;
+}
+
 function escapeXml(s: string): string {
-	return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" }[c]!));
+	return xmlChars(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" }[c]!));
 }

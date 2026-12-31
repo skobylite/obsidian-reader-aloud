@@ -1388,3 +1388,156 @@ test("R-CONV-07 a block that is only a short label and an address is not spoken,
 	]) assert.deepEqual(spoken(await convert(text)), [said], text);
 	assert.deepEqual(spoken(await convert("> [!info] Source:\n> body")), ["Source:", "body"], "a label with nothing after it");
 });
+
+test("R-CONV-01 a Markdown link to a note whose text is its own address shows the text without .md", async () => {
+	const cases: [string, string][] = [
+		["[Plan.md](Plan.md)", "Plan"], ["[Market research.md](Market%20research.md)", "Market research"],
+		["([Plan.md](Plan.md))", "(Plan)"], ["[Plan.md](./Plan.md)", "Plan"], ["[notes.MD](notes.MD)", "notes"],
+		["[mailto:a@b.org](mailto:a@b.org)", "a@b.org"], ["<mailto:x@y.md>", "x@y.md"],
+		["[x](obsidian://open?x)", "x"], ["[f](file:///a.pdf)", "f"],
+	];
+	for (const [link, text] of cases) {
+		const { c, root } = await page(`See ${link} now.`);
+		assert.deepEqual(spoken(c), [`See ${text} now.`], link);
+		assert.equal(root.querySelector("p")?.textContent, `See ${text} now.`, link);
+	}
+	const web = await page("[https://www.x.org/a.md](https://www.x.org/a.md)");
+	assert.equal(web.root.querySelector('a[href="https://www.x.org/a.md"]')?.textContent, "x.org", "a web address shows its host (A12)");
+});
+
+/** Every back link and every reference points at an id that is in the documents. */
+function assertFootnoteLinks(c: Converted): void {
+	const ids = new Set(c.chapters.flatMap((ch) => Array.from(ch.root.querySelectorAll("[id]"), (e) => `${ch.href}#${e.id}`)));
+	for (const ch of c.chapters) {
+		for (const a of Array.from(ch.root.querySelectorAll('a[role="doc-backlink"], a[role="doc-noteref"]'))) {
+			const href = a.getAttribute("href") ?? "";
+			assert.ok(ids.has(href), `${href} names an id that exists`);
+		}
+	}
+}
+
+test("R-CONV-03 an embed alone in a footnote definition keeps the footnote's markup and its back link", async () => {
+	const balanced = (html: string): void => {
+		assert.equal((html.match(/<p>|<p /g) ?? []).length, (html.match(/<\/p>/g) ?? []).length, "every </p> has an open");
+		assert.equal((html.match(/<li\b/g) ?? []).length, (html.match(/<\/li>/g) ?? []).length);
+		assert.equal((html.match(/<blockquote\b/g) ?? []).length, (html.match(/<\/blockquote>/g) ?? []).length);
+	};
+	const inner = new Map<string, string | Uint8Array>([["T.md", "Inner text."], ["F.md", "Inner text[^a].\n\n[^a]: inner def."],
+		["S.md", "## S\n\nSection text. ^b1"], ["p.png", PNG]]);
+	for (const def of ["![[T]]", "![[S#S]]", "![[S#^b1]]", "![x](https://ex.org/a.png)", "![[p.png]]", "First line\n    ![[T]]\n    last line", "![[Gone]]"]) {
+		const { c, html, root } = await (async () => {
+			const conv = await convert(`Text[^1].\n\n[^1]: ${def}`, inner);
+			return { c: conv, html: /<body>([\s\S]*)<\/body>/.exec(conv.chapters[0].html)?.[1] ?? "", root: conv.chapters[0].root };
+		})();
+		balanced(html);
+		const li = root.querySelector("li#md-fn1");
+		assert.ok(li?.querySelector('a[role="doc-backlink"]'), `${def}: the back link is kept`);
+		assert.ok(li?.querySelector("p"), `${def}: the item keeps a paragraph`);
+		assertFootnoteLinks(c);
+		assert.deepEqual(spoken(c), ["Text."], def);
+	}
+	const quote = (await convert("Text[^1].\n\n[^1]: ![[T]]", inner)).chapters[0].root;
+	assert.equal(quote.querySelector("li#md-fn1 > blockquote.md-embed > p:last-child")?.textContent, "Inner text.", "the item holds the quote");
+
+	// The embedded note has its own footnote: the main footnote block stays whole, after the body.
+	const own = await convert("Text[^1].\n\nAfter.\n\n[^1]: ![[F]]", inner);
+	const ownHtml = /<body>([\s\S]*)<\/body>/.exec(own.chapters[0].html)?.[1] ?? "";
+	balanced(ownHtml);
+	const root = own.chapters[0].root;
+	assert.deepEqual(Array.from(root.children, (e) => e.localName), ["p", "p", "section"], "the body is the note's two paragraphs and its endnotes");
+	assert.equal(root.querySelector(":scope > section > ol > li#md-fn1 blockquote.md-embed li#md-fn2")?.textContent?.trim().startsWith("inner def."), true,
+		"the embedded note's footnote stays in its embed (ruling 6)");
+	assertFootnoteLinks(own);
+	assert.deepEqual(spoken(own), ["Text.", "After."]);
+});
+
+test("R-CONV-04 a footnote that only an unreferenced definition refers to is not shown", async () => {
+	for (const text of ["Text.\n\n[^1]: Def one [^2].\n\n[^2]: Def two.", "Text.\n\n[^1]: Def one\n^[lazy inline]"]) {
+		const c = await convert(text);
+		assert.doesNotMatch(c.chapters[0].html, /doc-endnotes|doc-backlink/, text);
+	}
+	const chain = await convert("Text[^1].\n\n[^1]: Def one [^2].\n\n[^2]: Def two.");
+	assert.deepEqual(Array.from(chain.chapters[0].root.querySelectorAll("li"), (li) => li.id), ["md-fn1", "md-fn2"]);
+	assertFootnoteLinks(chain);
+	const places = await convert("# H[^1]\n\n| a |\n|---|\n| b[^2] |\n\n- item[^3]\n\n> [!note] t\n> c[^4]\n\nInline^[here].\n\n![[N]]\n\n[^1]: one\n[^2]: two\n[^3]: three\n[^4]: four",
+		new Map([["N.md", "Embedded.[^1]\n\n[^1]: its own."]]));
+	assert.equal(places.chapters[0].root.querySelectorAll("li[id^=md-fn]").length, 6);
+	assertFootnoteLinks(places);
+});
+
+test("R-CONV-05 a tag that opens a callout title, or sits in bold, italic or a highlight after white space, is spoken without its #", async () => {
+	const callout = await page("> [!todo] #urgent call the bank\n> body #home");
+	assert.deepEqual(spoken(callout.c), ["urgent call the bank", "body home"]);
+	assert.match(callout.html, /<strong><span class="tmr-unspoken">#<\/span>urgent call/);
+	assert.deepEqual(spoken(await convert("**#urgent** and *#later* and ==#mark== text and **#tag**")), ["urgent and later and mark text and tag"]);
+	assert.deepEqual(spoken(await convert("Line\n**#next** line")), ["Line\nnext line"]);
+	for (const text of ["word**#tag**", "C# and issue#5", "**#123**", "A [**#x**](https://a.org)", "x *y#z*"]) {
+		assert.doesNotMatch((await page(text)).html, /tmr-unspoken/, text);
+	}
+	assert.deepEqual(spoken(await convert("> [!note] A title\n> body")), ["A title", "body"]);
+	assert.deepEqual(spoken(await convert("> [!note] #tag title ^c1\n> body")), ["tag title", "body"], "an id on the title line (A8)");
+	assert.deepEqual(spoken(await convert("## About #topic")), ["About #topic"], "not in a heading");
+});
+
+test("R-CONV-06 an escaped character is that character: no tag, task, callout, block id or line marker", async () => {
+	const tag = await page("Use \\#draft here");
+	assert.deepEqual(spoken(tag.c), ["Use #draft here"]);
+	assert.doesNotMatch(tag.html, /tmr-unspoken/);
+	const task = await page("- \\[ ] not a task");
+	assert.equal(task.root.querySelector("li")?.className, "");
+	assert.equal(task.root.querySelector("li")?.textContent, "[ ] not a task");
+	const callout = await page("> \\[!note] not a callout");
+	assert.equal(callout.root.querySelector("blockquote")?.className, "");
+	assert.deepEqual(spoken(callout.c), ["[!note] not a callout"]);
+	const id = await page("Price is 5 \\^abc");
+	assert.equal(id.root.querySelector("p")?.textContent, "Price is 5 ^abc");
+	const heading = await convert("## C\\# basics\n\nText.");
+	assert.deepEqual(labels(toc(heading.nav)), ["C# basics"]);
+	for (const [text, said] of [["\\- not a marker", "- not a marker"], ["\\# not a heading", "# not a heading"], ["\\> not a quote", "> not a quote"]]) {
+		const { c, html } = await page(text);
+		assert.deepEqual(spoken(c), [said], text);
+		assert.doesNotMatch(html, /tmr-unspoken/, text);
+	}
+	for (const [text, said] of [["a \\* b \\$ c \\= d \\~ e \\_ f", "a * b $ c = d ~ e _ f"], ["See https://a.org/x\\_y now", "See a.org now"]]) {
+		assert.deepEqual(spoken(await convert(text)), [said], text);
+	}
+	const code = await page("Code `\\#x` here");
+	assert.equal(code.root.querySelector("code")?.textContent, "\\#x");
+	assert.deepEqual(spoken(await convert("Use #draft and - [ ] x")), ["Use draft and - [ ] x"]);
+	const real = await page("- [ ] task\n\n> [!note] t\n> b\n\nPara. ^id1");
+	assert.equal(real.root.querySelector("li")?.className, "md-task");
+	assert.equal(real.root.querySelector("blockquote")?.className, "md-callout");
+	assert.doesNotMatch(real.html, /\^id1/);
+});
+
+test("R-CONV-07 a block that is only a short label and an address is not spoken, also inside bold, italic or a callout title", async () => {
+	const bold = await page("**Source: https://example.org/a**");
+	assert.deepEqual(spoken(bold.c), []);
+	assert.equal(bold.root.querySelector('a[href="https://example.org/a"]')?.textContent, "example.org", "still shown");
+	assert.deepEqual(spoken(await convert("> [!info] Source: https://example.org/x\n> body")), ["body"]);
+	assert.deepEqual(spoken(await convert("*URL: https://a.org*")), []);
+	for (const [text, said] of [
+		["**Source: https://a.org** and more", "Source: a.org and more"],
+		["**One two three four: https://a.org**", "One two three four: a.org"],
+		["**Source: https://a.org https://b.org**", "Source: a.org b.org"],
+		["Source: [paper](https://a.org)", "Source: paper"],
+	]) assert.deepEqual(spoken(await convert(text)), [said], text);
+	assert.deepEqual(spoken(await convert("> [!info] Source:\n> body")), ["Source:", "body"], "a label with nothing after it");
+});
+
+/** The characters of `s` that XML 1.0 forbids, as code points; a lone surrogate counts. */
+function notXml(s: string): number[] {
+	return Array.from(s, (ch) => ch.codePointAt(0) ?? 0).filter((c) => (c < 0x20 && c !== 0x09 && c !== 0x0a && c !== 0x0d)
+		|| (c >= 0xd800 && c <= 0xdfff) || c === 0xfffe || c === 0xffff);
+}
+
+test("R-SEC-02 characters XML forbids, in the title or a heading, are left out of content.opf and nav.xhtml", async () => {
+	const c = await convert("# Bell\u0007 he\uFFFEading\n\nText.\n\n## [[C\u0002]] & <b>\n\n## Lone \uD800 half\n\n## Emoji 🎧 and 漢字\tok", new Map(), "Bad\u0001na\uFFFEme & \"q\" ]]>");
+	for (const [name, xml] of [["content.opf", c.opf], ["nav.xhtml", c.nav]]) {
+		assert.deepEqual(notXml(xml), [], name);
+		assertWellFormed(xml, name);
+	}
+	assert.match(c.opf, /<dc:title>Badname &amp; &quot;q&quot; \]\]&gt;<\/dc:title>/);
+	assert.deepEqual(labels(toc(c.nav)), ["Bell heading", "C &", "Lone  half", "Emoji 🎧 and 漢字 ok"], "the other text is kept");
+	assert.ok(spoken(c).includes("Text."));
+});
