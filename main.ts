@@ -1833,6 +1833,12 @@ export class ReaderView extends ItemView {
 		window.requestAnimationFrame(() => this.syncHiddenRelease());
 	}
 
+	/** reader-aloud: the tab was just brought forward: a released tab restores now, without
+	 *  waiting for a workspace event that revealLeaf does not fire. */
+	onRevealed(): void {
+		this.syncHiddenRelease();
+	}
+
 	/** A tab hidden for HIDDEN_RELEASE_DELAY_MS gives back its book, and reopens
 	 *  through the normal load path (stored page counts, saved anchor) when shown. */
 	private syncHiddenRelease(): void {
@@ -7727,6 +7733,12 @@ export default class ThirdMindReader extends Plugin {
 			const view = existing.view;
 			if (view instanceof ReaderView && view.isNote) view.reloadIfChanged();
 			await this.app.workspace.revealLeaf(existing);
+			// reader-aloud: revealLeaf neither makes the tab active nor fires a workspace event, so a
+			// released note tab stayed on "Opening…" until tapped. Books are left as they were.
+			if (view instanceof ReaderView && view.isNote) {
+				this.app.workspace.setActiveLeaf(existing, { focus: true });
+				view.onRevealed();
+			}
 			return;
 		}
 		this._openingEpub = true;

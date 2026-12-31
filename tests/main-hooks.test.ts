@@ -537,6 +537,7 @@ test("MD-H7: opening a note already in a tab reloads it only when it changed, an
 		constructor(readonly file: string, readonly isNote: boolean) {}
 		getState() { return { file: this.file }; }
 		reloadIfChanged() { this.calls.push("reload"); }
+		onRevealed() { this.calls.push("revealed"); }
 	}
 	const note = new FakeReader("n.md", true);
 	const book = new FakeReader("b.epub", false);
@@ -549,13 +550,14 @@ test("MD-H7: opening a note already in a tab reloads it only when it changed, an
 			workspace: {
 				getLeavesOfType: () => leaves,
 				revealLeaf: (leaf: { view: FakeReader }) => { leaf.view.calls.push("reveal"); return Promise.resolve(); },
+				setActiveLeaf: (leaf: { view: FakeReader }) => { leaf.view.calls.push("active"); },
 				getLeaf: () => { throw new Error("no new tab for an open file"); },
 			},
 		},
 	};
 	await open.call(plugin, "n.md", "reader", FakeReader);
 	await open.call(plugin, "b.epub", "reader", FakeReader);
-	assert.deepEqual(note.calls, ["reload", "reveal"], "the check runs before the tab is shown");
+	assert.deepEqual(note.calls, ["reload", "reveal", "active", "revealed"], "the check runs before the tab is shown (L-PHONE-2-01: then made active)");
 	assert.deepEqual(book.calls, ["reveal"], "a book is only shown");
 });
 
@@ -590,6 +592,7 @@ test("R-READ-1: a note whose reader tab was restored in the background (deferred
 		constructor(readonly file: string, readonly isNote: boolean) {}
 		getState() { return { file: this.file }; }
 		reloadIfChanged() { calls.push(`reload ${this.file}`); }
+		onRevealed() { calls.push(`revealed ${this.file}`); }
 	}
 	/** A leaf as Obsidian restores a background tab: a DeferredView until loadIfDeferred. */
 	const deferred = (file: string, isNote: boolean) => {
@@ -611,6 +614,7 @@ test("R-READ-1: a note whose reader tab was restored in the background (deferred
 			workspace: {
 				getLeavesOfType: () => leaves,
 				revealLeaf: (l: { getViewState: () => { state: { file: string } } }) => { calls.push(`reveal ${l.getViewState().state.file}`); return Promise.resolve(); },
+				setActiveLeaf: (l: { getViewState: () => { state: { file: string } } }) => { calls.push(`active ${l.getViewState().state.file}`); },
 				getLeaf: () => {
 					calls.push("new tab");
 					return { setViewState: () => Promise.resolve(), getViewState: () => ({ state: { file: "new" } }) };
@@ -619,10 +623,124 @@ test("R-READ-1: a note whose reader tab was restored in the background (deferred
 		},
 	};
 	await open.call(plugin, "n.md", "reader", FakeReader);
-	assert.deepEqual(calls, ["loadIfDeferred n.md", "reload n.md", "reveal n.md"], "no second tab; loaded before the check");
+	assert.deepEqual(calls, ["loadIfDeferred n.md", "reload n.md", "reveal n.md", "active n.md", "revealed n.md"], "no second tab; loaded before the check");
 	calls.length = 0;
 	await open.call(plugin, "b.epub", "reader", FakeReader);
 	assert.deepEqual(calls, ["new tab", "reveal new"], "a book behaves as before: only a loaded reader tab is found");
+});
+
+test("L-PHONE-2-01: opening a note whose tab was released brings it back at once, makes it the active tab, and opens no second tab", async () => {
+	const open = asyncMethod("\tasync openEpubInNewTab(filePath: string): Promise<void> {", ["filePath", "READER_VIEW_TYPE", "ReaderView"]);
+	const calls: string[] = [];
+	class FakeReader {
+		constructor(readonly file: string, readonly isNote: boolean) {}
+		getState() { return { file: this.file }; }
+		reloadIfChanged() { calls.push(`reload ${this.file}`); }
+		onRevealed() { calls.push(`revealed ${this.file}`); }
+	}
+	const loaded = (file: string, isNote: boolean) => {
+		const view = new FakeReader(file, isNote);
+		return { view, getViewState: () => ({ type: "reader", state: { file } }), loadIfDeferred: () => Promise.resolve() };
+	};
+	const deferred = (file: string) => {
+		const l: { view: unknown; getViewState: () => unknown; loadIfDeferred: () => Promise<void> } = {
+			view: { getState: () => ({}) },
+			getViewState: () => ({ type: "reader", state: { file } }),
+			loadIfDeferred: async () => { calls.push(`loadIfDeferred ${file}`); l.view = new FakeReader(file, true); },
+		};
+		return l;
+	};
+	const leaves = [loaded("n.md", true), loaded("b.epub", false), deferred("d.md")];
+	const fileOf = (l: { getViewState: () => unknown }) => (l.getViewState() as { state: { file: string } }).state.file;
+	const plugin = {
+		_openingEpub: false,
+		app: {
+			workspace: {
+				getLeavesOfType: () => leaves,
+				revealLeaf: (l: { getViewState: () => unknown }) => { calls.push(`reveal ${fileOf(l)}`); return Promise.resolve(); },
+				setActiveLeaf: (l: { getViewState: () => unknown }, params: { focus?: boolean }) => { calls.push(`active ${fileOf(l)} ${params.focus}`); },
+				getLeaf: () => { throw new Error("no second tab"); },
+			},
+		},
+	};
+	await open.call(plugin, "n.md", "reader", FakeReader);
+	assert.deepEqual(calls, ["reload n.md", "reveal n.md", "active n.md true", "revealed n.md"], "checked, shown, made active, then restored");
+	calls.length = 0;
+	await open.call(plugin, "d.md", "reader", FakeReader);
+	assert.deepEqual(calls, ["loadIfDeferred d.md", "reload d.md", "reveal d.md", "active d.md true", "revealed d.md"], "a deferred note");
+	calls.length = 0;
+	await open.call(plugin, "b.epub", "reader", FakeReader);
+	assert.deepEqual(calls, ["reveal b.epub"], "a book behaves as before");
+
+	// onRevealed runs the real visibility sync: a released tab restores with no workspace event,
+	// a tab still restoring is not loaded twice, and a hidden-release timer is cleared.
+	const reveal = compileFunction(inner("\tonRevealed(): void {"), []) as () => void;
+	const sync = compileFunction(inner("\tprivate syncHiddenRelease(): void {"), ["HIDDEN_RELEASE_DELAY_MS", "window"]) as (d: number, w: unknown) => void;
+	const cleared: unknown[] = [];
+	const win = { clearTimeout: (t: unknown) => cleared.push(t), setTimeout: () => assert.fail("a shown tab starts no release timer") };
+	const restore = compileFunction(inner("\tprivate restoreReleased(): Promise<void> {"), []) as () => Promise<void>;
+	const loads: string[] = [];
+	const shown: string[] = [];
+	const view = (o: Record<string, unknown>) => {
+		const v: Record<string, unknown> = {
+			containerEl: { isShown: () => true }, hiddenReleaseTimer: null, released: false, restoring: null, book: null,
+			currentFile: { path: "n.md" }, readAloud: { onShown: () => shown.push("onShown") },
+			savedStart: () => undefined,
+			loadFile: (f: { path: string }) => { loads.push(f.path); return new Promise<void>((r) => setImmediate(r)); },
+			...o,
+		};
+		v.syncHiddenRelease = () => sync.call(v, 60_000, win);
+		v.restoreReleased = () => restore.call(v);
+		return v;
+	};
+	const released = view({ released: true });
+	reveal.call(released);
+	assert.deepEqual(loads, ["n.md"], "a released note loads again");
+	assert.equal(released.released, false);
+	reveal.call(released);
+	assert.deepEqual(loads, ["n.md"], "while it restores, no second load");
+	await released.restoring;
+	const hidden = view({ hiddenReleaseTimer: 7, book: {} });
+	reveal.call(hidden);
+	assert.deepEqual(cleared, [7], "the hidden-release timer is cleared, so the tab is not released while on screen");
+	assert.equal(hidden.hiddenReleaseTimer, null);
+	assert.deepEqual(shown, ["onShown", "onShown"], "a tab that is not released (the restoring one, then this one) is only told it is shown");
+	assert.deepEqual(loads, ["n.md"]);
+});
+
+test("L-PHONE-2-08: the navbar fill follows the active reader: a switch paints the new tab's progress, a markdown tab clears it", () => {
+	const fill = compileFunction(inner("\tprivate syncNavbarFill(): void {"), ["Platform", "document", "ReaderView", "getComputedStyle"]) as (...a: unknown[]) => void;
+	const props = new Map<string, string>();
+	const classes = new Set<string>();
+	const doc = { body: {
+		style: { setProperty: (k: string, v: string) => props.set(k, v), removeProperty: (k: string) => props.delete(k) },
+		addClass: (c: string) => classes.add(c), removeClass: (c: string) => classes.delete(c),
+	} };
+	let active: unknown = null;
+	const FakeReaderView = { clearNavbarFill: () => { classes.delete("tmr-navbar-fill"); props.clear(); } };
+	const workspace = { getActiveViewOfType: () => active };
+	const reader = (page: number, left: number) => ({
+		app: { workspace }, mobileLocalPage: page, mobilePagesLeft: left,
+		contentEl: { hasClass: () => true, style: { getPropertyValue: (k: string) => k === "--tmr-nav-w" ? "300" : "40" } },
+	});
+	const style = () => ({ getPropertyValue: (k: string) => k === "--color-success" ? "green" : "purple" });
+	const run = (v: unknown) => fill.call(v, { isMobile: true }, doc, FakeReaderView, style);
+	const embeds = reader(3, 2);
+	const deutsch = reader(1, 0);
+	active = embeds;
+	run(embeds);
+	assert.equal(props.get("--tmr-navbar-fill-color"), "purple");
+	assert.notEqual(props.get("--tmr-navbar-fill-edge"), "100%");
+	// The dedup path now makes the tab active, so active-leaf-change runs syncMobileChrome on each reader.
+	active = deutsch;
+	run(embeds);
+	run(deutsch);
+	assert.equal(props.get("--tmr-navbar-fill-edge"), "100%", "a one-page note is full");
+	assert.equal(props.get("--tmr-navbar-fill-color"), "green");
+	active = null;
+	run(deutsch);
+	assert.ok(!classes.has("tmr-navbar-fill") && props.size === 0, "a markdown tab clears the fill");
+	assert.match(body("\tsyncMobileChrome(): void {"), /this\.syncNavbarFill\(\);/);
 });
 
 test("R-READ-2: a note opens in the reader only after the editors that show it have saved it", async () => {
