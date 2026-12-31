@@ -22,7 +22,8 @@
 //
 // Also: POST /dev/captioned_speech (Kokoro-FastAPI shape: audio with word
 // timestamps), GET /v1/audio/voices, GET /_stats, POST /_reset, and
-// POST /_config {"captioned": false, "delayMs": 0} to change behaviour in tests.
+// POST /_config {"captioned": false, "delayMs": 0} to change behaviour in tests (delayMs up to
+// 120000, so a client timeout can be tested).
 import http from "node:http";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
@@ -166,7 +167,7 @@ const server = http.createServer(async (req, res) => {
 			try { body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"); } catch { return fail(res, 400, "body is not JSON"); }
 			if (url.pathname === "/_config") {
 				if (typeof body.captioned === "boolean") config.captioned = body.captioned;
-				if (typeof body.delayMs === "number") config.delayMs = Math.max(0, Math.min(20000, body.delayMs));
+				if (typeof body.delayMs === "number") config.delayMs = Math.max(0, Math.min(120000, body.delayMs));
 				return json(res, 200, config);
 			}
 			if (url.pathname === "/dev/captioned_speech") {

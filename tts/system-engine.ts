@@ -1,6 +1,7 @@
 // reader-aloud: the system voice engine (window.speechSynthesis).
-// No runtime obsidian import: every platform object comes through SpeechBackend.
+// Platform objects come through SpeechBackend, so tests can drive a fake synth.
 
+import { Notice } from "obsidian";
 import {
 	CHARS_PER_SECOND,
 	type ChunkPolicy, type EngineAvailability, type EngineCaps, type EngineEnv, type PausePoint,
@@ -14,6 +15,8 @@ export interface SpeechBackend {
 	setTimeout(fn: () => void, ms: number): number;
 	clearTimeout(id: number): void;
 	now(): number;
+	/** Tells the user something once, for example that a language has no voice. */
+	notify?(text: string): void;
 }
 
 export function browserSpeechBackend(win: Window): SpeechBackend | null {
@@ -26,6 +29,7 @@ export function browserSpeechBackend(win: Window): SpeechBackend | null {
 		setTimeout: (fn, ms) => win.setTimeout(fn, ms),
 		clearTimeout: (id) => win.clearTimeout(id),
 		now: () => (win.performance ? win.performance.now() : Date.now()),
+		notify: (text) => { new Notice(text); },
 	};
 }
 
@@ -39,6 +43,8 @@ const START_TRIES = 3;
 const VOICE_WAIT_MS = 2000;
 // An utterance of ours that ended this recently explains synth.speaking on its own.
 const OWN_END_GRACE_MS = 250;
+// A language without a voice is mentioned again only after this long, not at every skip or chapter.
+const NO_VOICE_NOTICE_MS = 30 * 60 * 1000;
 
 const MSG_NO_START = "System speech did not start. Check that Obsidian is not muted.";
 const MSG_STOPPED = "System speech stopped responding.";
@@ -80,6 +86,20 @@ function isSpace(ch: string): boolean {
 	return ch === " " || ch === "\n" || ch === "\t" || ch === "\r" || ch === "\u00a0" || ch === "\u2009" || ch === "\u202f";
 }
 
+function primaryOf(tag: string): string {
+	return (tag || "").toLowerCase().split(/[-_]/)[0];
+}
+
+/** "Welsh" for "cy"; the tag itself when the platform has no names. */
+function languageName(tag: string): string {
+	try {
+		const names = new Intl.DisplayNames(["en"], { type: "language" });
+		return names.of(primaryOf(tag)) ?? tag;
+	} catch {
+		return tag;
+	}
+}
+
 export class SystemEngine implements TtsEngine {
 	readonly kind = "system" as const;
 	private cur: Active | null = null;
@@ -91,6 +111,8 @@ export class SystemEngine implements TtsEngine {
 	private disposed = false;
 	private latestToken = -1;
 	private voiceWaiters: (() => void)[] = [];
+	/** When each primary language without a voice was last mentioned. */
+	private noVoiceSaid = new Map<string, number>();
 	private readonly onVoices = (): void => {
 		this.longWait = true;
 		for (const w of this.voiceWaiters.splice(0)) w();
@@ -305,6 +327,7 @@ export class SystemEngine implements TtsEngine {
 		const chunkLang = a.req.chunk.lang;
 		const choice = chooseSystemVoice(infos, chunkLang, this.env.device.get().systemVoices, this.env.platform);
 		const voice = choice ? raw[infos.indexOf(choice)] : undefined;
+		if (infos.length) this.checkVoiceLanguage(chunkLang, choice);
 		const utt = backend.createUtterance(spoken);
 		utt.lang = chunkLang && chunkLang !== "und" ? chunkLang : (voice ? voice.lang : "");
 		if (voice) utt.voice = voice;
@@ -337,6 +360,19 @@ export class SystemEngine implements TtsEngine {
 		} catch {
 			this.fail(a, { kind: "engine", message: MSG_FAILED });
 		}
+	}
+
+	/** One Notice when the book's language has no system voice and another voice reads it. */
+	private checkVoiceLanguage(lang: string, choice: SystemVoiceInfo | null): void {
+		const want = primaryOf(lang);
+		if (!want || want === "und" || (choice && primaryOf(choice.lang) === want)) return;
+		const backend = this.backend;
+		if (!backend?.notify) return;
+		const now = backend.now();
+		const said = this.noVoiceSaid.get(want);
+		if (said !== undefined && now - said < NO_VOICE_NOTICE_MS) return;
+		this.noVoiceSaid.set(want, now);
+		backend.notify(`No system voice for ${languageName(lang)}. Reading with the default voice.`);
 	}
 
 	private handleStart(a: Active): void {

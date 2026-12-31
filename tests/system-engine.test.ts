@@ -111,6 +111,7 @@ function voice(name: string, lang: string, isDefault = false): SpeechSynthesisVo
 
 function setup(platform: PlatformInfo = { os: "mac", mobile: false, phone: false }, systemVoices: DeviceSettings["systemVoices"] = {}) {
 	const clock = new Clock();
+	const notices: string[] = [];
 	const synth = new FakeSynth();
 	synth.voices = [voice("Daniel", "en-GB", true), voice("Samantha", "en-US"), voice("Thomas", "fr-FR")];
 	const backend: SpeechBackend = {
@@ -119,6 +120,7 @@ function setup(platform: PlatformInfo = { os: "mac", mobile: false, phone: false
 		setTimeout: (fn, ms) => clock.setTimeout(fn, ms),
 		clearTimeout: (id) => clock.clearTimeout(id),
 		now: () => clock.t,
+		notify: (text) => notices.push(text),
 	};
 	const settings: DeviceSettings = { ...DEFAULT_DEVICE, systemVoices };
 	const device: DeviceStore = {
@@ -132,7 +134,7 @@ function setup(platform: PlatformInfo = { os: "mac", mobile: false, phone: false
 	};
 	const env: EngineEnv = { app: {} as EngineEnv["app"], settings: () => DEFAULT_READ_ALOUD, device, platform };
 	const engine = new SystemEngine(env, backend);
-	return { clock, synth, engine };
+	return { clock, synth, engine, notices };
 }
 
 type Ev = [string, number, ...unknown[]];
@@ -676,4 +678,22 @@ test("after the own-end grace, a speaking synth is cleared before our utterance"
 	assert.equal(synth.spoken.length, 1);
 	clock.advance(80);
 	assert.equal(synth.spoken.length, 2);
+});
+
+test("a language with no system voice gets one Notice, not one per sentence", () => {
+	// Harden: a Welsh chapter was read by an English voice with no word to the user.
+	const { clock, synth, engine, notices } = setup();
+	const { cb } = recorder();
+	engine.speak({ chunk: chunk("Bore da.", "cy"), fromChar: 0, rate: 1, volume: 0, token: 1 }, cb);
+	assert.equal(synth.last.lang, "cy");
+	synth.start();
+	synth.end();
+	engine.speak({ chunk: chunk("Sut mae.", "cy"), fromChar: 0, rate: 1, volume: 0, token: 2 }, cb);
+	engine.speak({ chunk: chunk(TEXT, "en-GB"), fromChar: 0, rate: 1, volume: 0, token: 3 }, cb);
+	engine.speak({ chunk: chunk("Bonjour.", "fr"), fromChar: 0, rate: 1, volume: 0, token: 4 }, cb);
+	engine.speak({ chunk: chunk("Hello.", "und"), fromChar: 0, rate: 1, volume: 0, token: 5 }, cb);
+	assert.deepEqual(notices, ["No system voice for Welsh. Reading with the default voice."]);
+	clock.advance(31 * 60 * 1000);
+	engine.speak({ chunk: chunk("Nos da.", "cy"), fromChar: 0, rate: 1, volume: 0, token: 6 }, cb);
+	assert.equal(notices.length, 2, "said again after half an hour");
 });

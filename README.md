@@ -51,6 +51,48 @@ Chapters open with a drawn initial, from fifteen ornamental styles. By default, 
 
 FB2 books (`.fb2` and `.fbz`) open just like EPUBs. The source file is never modified.
 
+## Read aloud
+
+This fork can read your book out loud. Press **P** in a book, or tap the headphones button in the reader toolbar. The sentence being read is highlighted, and so is the word when the voice reports its timing. Pages turn by themselves to follow the voice. If you turn a page yourself, the player offers **Return** (back to the voice) and **Read here** (start reading from this page).
+
+Reading starts at your text selection if you have one. Otherwise it starts where you last stopped, if that is on the page, or else at the first sentence on the page.
+
+### Keys
+
+| Key | Action |
+| --- | --- |
+| `p` | Play or pause |
+| `Shift`+`p` | Stop |
+| `Shift`+`←` / `→` | Skip back or forward (15 seconds by default) |
+| `,` / `.` | Slower or faster (0.5× to 3×) |
+| `Shift`+`↑` / `↓` | Volume (not on iPhone or iPad) |
+
+The player also has a speed menu, a sleep timer, a voice picker and a switch for automatic page turns. Every action is also in the command palette, with no hotkey set, so you can add your own.
+
+### Voices
+
+Choose the voice source in **Settings → Reader Aloud → Read aloud**. The choice is kept for each device.
+
+- **System voices.** The voices of your computer, iPhone or iPad. They are free, work offline and send nothing anywhere.
+- **Local server.** A speech server you run yourself, on your computer or your network. Nothing goes to the internet. There are two presets:
+  - **Kokoro-FastAPI**, at `http://localhost:8880/v1`. It gives exact word timing.
+  - **Ollama**, at `http://localhost:11434/v1`, with the `phonon` model. It reads English only.
+  - **Custom** works with any server that speaks the OpenAI `/audio/speech` format. Set the address (ending in `/v1`), the model, the voice and the audio format.
+- **OpenRouter.** Cloud voices from [OpenRouter](https://openrouter.ai). You need an OpenRouter API key, which is kept in Obsidian's secret storage, never in the plugin's data file. These voices cost money: the model picker shows an estimate for an hour of listening (about 54,000 characters), and the first time you play a paid voice the plugin tells you the price. **The text being read is sent to OpenRouter**, and from there to the model's provider.
+
+Use **Play sample** in the settings to hear a voice before you choose it.
+
+### Phones and tablets
+
+- System voices stop when the screen locks. Keep the screen on (the **Keep screen awake** setting), or use a server voice.
+- Server voices keep playing when the screen locks, and the lock screen shows play and pause where the system allows it.
+- To use a local server from a phone, run the server on your computer and point the phone at the computer's address on the network, such as `http://my-mac.local:8880/v1`. On a phone, `localhost` means the phone itself. iPhone and iPad block plain `http` to a numeric address such as `192.168.1.20`, so use the computer's `.local` name, or `https`. The server must accept connections from the network: for Ollama, start it with `OLLAMA_HOST=0.0.0.0`.
+
+### Limits
+
+- PDFs are not read aloud. Only EPUB and FB2 books are.
+- Android has no system voices in Obsidian, so on Android choose a local server or OpenRouter.
+
 ## Gloss — The Annotation Layer
 
 Select any text and a small toolbar appears. The name derives from the medieval scholarly practice of _glossing_; of annotating manuscripts between the lines and in the margins. This interaction is the heart of the whole thing, and the reason I built this reader.
@@ -172,6 +214,7 @@ A cheat sheet — **"How to use the reader"** — opens the first time you open 
 | `Esc` | Close a panel, or dismiss the Gloss toolbar |
 | `p` | Read aloud, or pause (this fork) |
 | `Shift`+`p` | Stop reading aloud (this fork) |
+| `Shift`+`←` / `→`, `,` / `.` | Skip, and change the speed, while reading aloud (this fork; see [Read aloud](#read-aloud)) |
 
 On mobile, tap the left or right edge to turn the page and the middle to reveal the controls. On phones, you can also swipe up or down to turn it.
 

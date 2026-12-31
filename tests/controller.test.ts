@@ -1,7 +1,8 @@
 import "./helpers/controller-env";
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { ReadAloudController, activeReadAloud } from "../tts/controller";
+import { ReadAloudController, activeReadAloud, readAloudSettingsChanged } from "../tts/controller";
+import { playSample } from "../tts/sample";
 import { fingerprint } from "../tts/text";
 import { clock, fakeDocument } from "./helpers/controller-env";
 import {
@@ -113,13 +114,25 @@ describe("start from idle", () => {
 	t("a live text selection: starts at its start and clears it", () => {
 		const r = setup();
 		const node = { fakeNode: true } as unknown as Node;
-		r.host.selection = { startContainer: node, startOffset: 3 } as unknown as Range;
+		r.host.selection = { startContainer: node, startOffset: 5 } as unknown as Range;
 		r.deps.positionOf = (_blocks, n, offset) => (n === node ? { blockKey: "b2", char: 21 + offset } : null);
 		const c = controller(r);
 		c.userToggle();
 		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 2, "b"));
-		assert.equal(r.engine.last.req.fromChar, 3);
+		assert.equal(r.engine.last.req.fromChar, 5);
 		assert.equal(r.host.selectionClears, 1);
+	});
+
+	t("a selection that starts inside a word starts at that word", () => {
+		const r = setup();
+		const node = { fakeNode: true } as unknown as Node;
+		// "X02b bbbb cccc dddd.": offset 7 is inside "bbbb" (5 to 9).
+		r.host.selection = { startContainer: node, startOffset: 7 } as unknown as Range;
+		r.deps.positionOf = (_blocks, n, offset) => (n === node ? { blockKey: "b2", char: 21 + offset } : null);
+		const c = controller(r);
+		c.userToggle();
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 2, "b"));
+		assert.equal(r.engine.last.req.fromChar, 5);
 	});
 
 	t("the selection captured at pointerdown is used after the click collapsed it", () => {
@@ -193,12 +206,12 @@ describe("start from idle", () => {
 		assert.equal(r.c.snapshot().status, "idle");
 	});
 
-	t("no engine for the voice source: setup Notice, no session", () => {
+	t("no engine for the voice source: the setup modal, no Notice, no session", () => {
 		const r = setup();
 		r.engineRef.current = null;
 		r.c.userToggle();
-		assert.equal(r.notes.length, 1);
-		assert.match(r.notes[0], /not set up/);
+		assert.deepEqual(r.notes, []);
+		assert.equal(r.setups.length, 1);
 		assert.equal(r.c.snapshot().status, "idle");
 	});
 
@@ -1471,5 +1484,312 @@ describe("review regressions", () => {
 		assert.equal(stop?.spine, 1);
 		assert.equal(stop?.blockKey, "b0");
 		assert.equal(stop?.char, 0);
+	});
+});
+
+/* ── Stage 2: server voices, setup, media, notices ────────────────────── */
+
+describe("stage 2 controller", () => {
+	function serverRig(opts: { hush?: boolean; source?: "openrouter" | "local" } = {}): Rig & { c: ReadAloudController } {
+		const engine = new FakeEngine("server");
+		if (opts.hush !== false) engine.withHush();
+		const rig = makeRig({ engine });
+		rig.device.data.source = opts.source ?? "local";
+		return { ...rig, c: controller(rig) };
+	}
+
+	t("a setup error: no Notice, the session ends, the setup modal gets the engine's problem", async () => {
+		const r = serverRig();
+		r.engine.availabilityValue = { ok: false, reason: "no-key", message: "Add a key." };
+		r.c.userToggle();
+		r.engine.error("setup", "Add an OpenRouter API key in Read aloud settings to use this voice.");
+		assert.equal(r.c.snapshot().status, "idle");
+		assert.equal(activeReadAloud(), null);
+		assert.deepEqual(r.notes, []);
+		await flush();
+		assert.deepEqual(r.setups, [{ reason: "no-key", message: "Add a key." }]);
+	});
+
+	t("a setup error while availability says ok: the error's own message", async () => {
+		const r = serverRig();
+		r.c.userToggle();
+		r.engine.error("setup", "The speech server address is not valid.");
+		await flush();
+		assert.deepEqual(r.setups, [{ reason: "no-endpoint", message: "The speech server address is not valid." }]);
+	});
+
+	t("nothing to read after prime(): the primed engine is stopped", () => {
+		const r = serverRig();
+		r.host.mounted = [];
+		r.c.userToggle();
+		assert.equal(r.engine.primes, 1);
+		assert.equal(r.engine.stops, 1);
+		assert.deepEqual(r.notes, ["Nothing to read on this page."]);
+	});
+
+	t("a skip while playing uses hush(), not stop(), when the engine has it", () => {
+		const r = serverRig();
+		r.host.settingsValue.skipSeconds = 1;
+		r.c.userToggle();
+		r.engine.start();
+		const stops = r.engine.stops;
+		r.c.userSkip(1);
+		tick(350);
+		assert.equal(r.engine.hushes, 1);
+		assert.equal(r.engine.stops, stops);
+		assert.equal(r.engine.speaks.length, 2);
+	});
+
+	t("a skip while playing uses stop() when the engine has no hush()", () => {
+		const r = serverRig({ hush: false });
+		r.host.settingsValue.skipSeconds = 1;
+		r.c.userToggle();
+		r.engine.start();
+		const stops = r.engine.stops;
+		r.c.userSkip(1);
+		tick(350);
+		assert.equal(r.engine.hushes, 0);
+		assert.equal(r.engine.stops, stops + 1);
+	});
+
+	t("a skip while paused stops the engine (no hush)", () => {
+		const r = serverRig();
+		r.host.settingsValue.skipSeconds = 1;
+		r.c.userToggle();
+		r.engine.start();
+		r.c.userToggle();
+		const stops = r.engine.stops;
+		r.c.userSkip(1);
+		tick(350);
+		assert.equal(r.engine.hushes, 0);
+		assert.ok(r.engine.stops > stops);
+	});
+
+	t("Read here while playing uses hush()", () => {
+		const r = serverRig();
+		r.c.userToggle();
+		r.engine.start();
+		r.host.page = 2;
+		r.c.userReadFromHere();
+		assert.equal(r.engine.hushes, 1);
+		assert.equal(r.engine.last.req.chunk.id, chunkId(0, 2, "a"));
+	});
+
+	t("an error keeps stop(): no hush", () => {
+		const r = serverRig();
+		r.c.userToggle();
+		r.engine.start();
+		const stops = r.engine.stops;
+		r.engine.error("server", "boom");
+		assert.equal(r.engine.hushes, 0);
+		assert.ok(r.engine.stops > stops);
+	});
+
+	t("natural advance into the next spine item: no stop(), no hush(), one speak for the new chunk", async () => {
+		const engine = new FakeEngine("server").withHush();
+		const rig = makeRig({ engine });
+		const c = controller(rig);
+		c.userToggle();
+		engine.start();
+		await next(rig, 7);
+		const stops = engine.stops;
+		const before = engine.speaks.length;
+		engine.end();
+		await flush();
+		assert.equal(engine.stops, stops);
+		assert.equal(engine.hushes, 0);
+		assert.equal(engine.speaks.length, before + 1);
+		assert.equal(engine.last.req.chunk.id, chunkId(1, 0, "a"));
+		assert.equal(engine.last.req.fromChar, 0);
+		assert.equal(c.snapshot().planSpine, 1);
+	});
+
+	t("settingsChanged: a new OpenRouter model while playing restarts at the word", () => {
+		const r = serverRig({ source: "openrouter" });
+		r.engine.audio.add(chunkId(0, 0, "a"));
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(10, 14);
+		r.host.settingsValue.openrouterModel = "other/model";
+		readAloudSettingsChanged();
+		assert.equal(r.engine.speaks.length, 2);
+		assert.equal(r.engine.last.req.fromChar, 10);
+		assert.equal(r.engine.hushes, 1);
+		// The same signature again changes nothing.
+		readAloudSettingsChanged();
+		assert.equal(r.engine.speaks.length, 2);
+	});
+
+	t("settingsChanged: a new voice while paused makes the point not resumable", () => {
+		const r = serverRig({ source: "openrouter" });
+		r.engine.resumable = true;
+		r.c.userToggle();
+		r.engine.start();
+		r.c.userToggle();
+		r.host.settingsValue.openrouterVoices = { en: "af_bella" };
+		readAloudSettingsChanged();
+		assert.equal(r.engine.speaks.length, 1);
+		r.c.userToggle();
+		assert.equal(r.engine.resumes, 0, "the held sound has the old voice");
+		assert.equal(r.engine.speaks.length, 2);
+	});
+
+	t("settingsChanged: the highlight mode is applied and the pill re-rendered", () => {
+		const r = serverRig();
+		r.c.userToggle();
+		const renders = r.ui.states.length;
+		r.host.settingsValue.highlight = "sentence";
+		readAloudSettingsChanged();
+		assert.equal(r.painter.mode, "sentence");
+		assert.ok(r.ui.states.length > renders);
+		assert.equal(r.engine.speaks.length, 1);
+	});
+
+	t("the OpenRouter price Notice: once on this device, for a paid model", () => {
+		const r = serverRig({ source: "openrouter" });
+		r.device.data.openrouterKeyId = "openrouter-key";
+		r.c.userToggle();
+		assert.equal(r.notes.length, 1);
+		assert.match(r.notes[0], /^OpenRouter voices cost money\. This model: about \$[0-9.]+ an hour\.$/);
+		assert.equal(r.device.get().priceNoticeShown, true);
+		r.c.userStop();
+		r.c.userToggle();
+		assert.equal(r.notes.length, 1);
+	});
+
+	t("no price Notice for a local server", () => {
+		const r = serverRig({ source: "local" });
+		r.c.userToggle();
+		assert.deepEqual(r.notes, []);
+	});
+
+	t("the network Notice names the local server's host, or OpenRouter", () => {
+		const local = serverRig({ source: "local" });
+		local.device.data.local = { ...local.device.data.local, endpoint: "http://192.168.1.20:8880/v1" };
+		local.c.userToggle();
+		local.engine.error("network");
+		assert.deepEqual(local.notes, ["Read aloud paused. Can't reach the voice server at 192.168.1.20:8880. Check that it is running and that the address is right."]);
+		local.c.userStop();
+		const or = serverRig({ source: "openrouter" });
+		or.device.data.priceNoticeShown = true;
+		or.c.userToggle();
+		or.engine.error("network");
+		assert.deepEqual(or.notes, ["Read aloud paused. Can't reach OpenRouter. Check your internet connection."]);
+	});
+
+	t("a credit error names OpenRouter only for the OpenRouter source", () => {
+		const local = serverRig({ source: "local" });
+		local.c.userToggle();
+		local.engine.error("credit");
+		assert.deepEqual(local.notes, ["Read aloud paused. The voice server account is out of credit."]);
+		local.c.userStop();
+		const or = serverRig({ source: "openrouter" });
+		or.device.data.priceNoticeShown = true;
+		or.c.userToggle();
+		or.engine.error("credit");
+		assert.deepEqual(or.notes, ["Read aloud paused. Your OpenRouter account is out of credit."]);
+	});
+
+	t("the word is painted only with exact word events", () => {
+		const r = serverRig();
+		r.engine.capsValue = { ...r.engine.capsValue, wordEvents: "estimated" };
+		r.c.userToggle();
+		r.engine.start();
+		r.engine.word(5, 9);
+		const last = r.painter.lastCall;
+		assert.ok(last && last.kind === "paint");
+		assert.equal(last.word, null);
+		assert.deepEqual(last.sentence, { fake: true, spine: 0, key: "b0", start: 0, end: 20 });
+		assert.deepEqual(r.c.snapshot().wordPos, { spine: 0, blockKey: "b0", char: 5 }, "onWord still drives the position");
+		r.engine.capsValue = { ...r.engine.capsValue, wordEvents: "exact" };
+		r.engine.word(10, 14);
+		const exact = r.painter.lastCall;
+		assert.ok(exact && exact.kind === "paint");
+		assert.deepEqual(exact.word, { fake: true, spine: 0, key: "b0", start: 10, end: 14 });
+	});
+
+	t("stopSample() at session start and on resume", () => {
+		const r = serverRig();
+		r.c.userToggle();
+		assert.equal(r.sampleStops.count, 1);
+		r.engine.start();
+		r.c.userToggle();
+		r.c.userToggle();
+		assert.equal(r.sampleStops.count, 2);
+	});
+
+	t("a sample pauses the playing session (onBeforeSample)", async () => {
+		const r = serverRig();
+		r.c.userToggle();
+		r.engine.start();
+		const env = {
+			app: r.host.app, settings: () => r.host.settings(), device: r.device,
+			platform: { os: "mac" as const, mobile: false, phone: false },
+		};
+		r.device.data.source = "system";
+		const message = await playSample(env, "A sample.", "en");
+		assert.equal(r.c.snapshot().status, "paused");
+		assert.equal(r.c.snapshot().pauseReason, "user");
+		assert.equal(typeof message, "string", "no speech synthesis under Node: the sample reports why");
+	});
+
+	t("media: loading, playing, paused and idle with the book title and chapter", () => {
+		const r = serverRig();
+		r.c.userToggle();
+		assert.deepEqual(r.media[r.media.length - 1], { status: "loading", engine: "server", title: "Test book", chapter: "Chapter 1" });
+		r.engine.start();
+		assert.equal(r.media[r.media.length - 1].status, "playing");
+		r.c.userToggle();
+		assert.equal(r.media[r.media.length - 1].status, "paused");
+		r.c.userStop();
+		assert.deepEqual(r.media[r.media.length - 1], { status: "idle", engine: null, title: "", chapter: "" });
+		const count = r.media.length;
+		r.c.userStop();
+		assert.equal(r.media.length, count, "idle is sent once");
+	});
+
+	t("phone with system voices and no wake lock: the screen-lock Notice once per device", () => {
+		const rig = makeRig({ mobile: true });
+		rig.wake.ok = false;
+		const c = controller(rig);
+		c.userToggle();
+		assert.deepEqual(rig.notes, ["System voices stop when the screen locks. Keep the screen on, or use a server voice."]);
+		c.userStop();
+		c.userToggle();
+		assert.equal(rig.notes.length, 1);
+	});
+
+	t("phone with keep awake and a wake lock: no screen-lock Notice", () => {
+		const rig = makeRig({ mobile: true });
+		const c = controller(rig);
+		c.userToggle();
+		assert.deepEqual(rig.notes, []);
+	});
+
+	t("Ollama with a book in another language: one Notice for the session, speech continues", async () => {
+		const spines = makeSpines([4, 1]).map((list) => list.map((b) => ({ ...b, lang: "fr" })));
+		const engine = new FakeEngine("server").withHush();
+		const rig = makeRig({ engine, spines });
+		rig.device.data.source = "local";
+		rig.device.data.local = { ...rig.device.data.local, preset: "ollama" };
+		const c = controller(rig);
+		c.userToggle();
+		engine.start();
+		await next(rig, 2);
+		assert.deepEqual(rig.notes, ["This local model reads English only."]);
+		assert.equal(c.snapshot().status, "playing");
+	});
+
+	t("openVoicePicker: the chunk's language; a choice persists and reaches the session", () => {
+		const r = serverRig({ source: "openrouter" });
+		r.c.userToggle();
+		r.engine.start();
+		r.c.openVoicePicker();
+		assert.equal(r.pickers.length, 1);
+		assert.equal(r.pickers[0].lang, "en");
+		r.host.settingsValue.openrouterVoices = { en: "af_bella" };
+		r.pickers[0].onChanged();
+		assert.equal(r.host.persists, 1);
+		assert.equal(r.engine.speaks.length, 2, "playing: restarted with the new voice");
 	});
 });

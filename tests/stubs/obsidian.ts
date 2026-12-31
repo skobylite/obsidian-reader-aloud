@@ -216,3 +216,11 @@ export class SuggestModal<T> extends Modal {
 }
 
 export class FuzzySuggestModal<T> extends SuggestModal<T> {}
+
+/** Obsidian 1.11+ settings group. Builds no DOM, like Setting above. */
+export class SettingGroup {
+	constructor(_containerEl?: unknown) {}
+	setHeading(_heading: unknown): this { return this; }
+	addClass(_cls: string): this { return this; }
+	addSetting(build: (setting: Setting) => unknown): this { build(new Setting()); return this; }
+}

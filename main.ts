@@ -116,6 +116,7 @@ import { WheelTurns } from "./wheel-turns";
 // reader-aloud: read-aloud feature.
 import { ReadAloudController, disposeReadAloud, readAloudSettingsChanged } from "./tts/controller";
 import { deviceStore, normaliseReadAloud, platformInfo } from "./tts/device";
+import { highlightPainter } from "./tts/highlight";
 import { renderReadAloudSettings, type ReadAloudSettingsHost } from "./tts/settings-page";
 import { DEFAULT_READ_ALOUD, type ReadAloudHost, type ReadAloudSettings } from "./tts/types";
 
@@ -623,6 +624,19 @@ function helpGroups(touch: boolean, settings: GlossHostSettings): { heading: str
 					{ key: "b", desc: "Create or Remove Bookmark" },
 					{ key: "s", desc: "Search in book" },
 					{ key: "Esc", desc: "Close a panel or dismiss the Gloss toolbar" },
+				],
+		},
+		// reader-aloud: keys and the Listen button for reading aloud.
+		{
+			heading: "Listening",
+			rows: touch
+				? [{ icon: "headphones", desc: "Listen; the player stays at the bottom while you read" }]
+				: [
+					{ key: "p", desc: "Play or pause" },
+					{ key: "Shift P", desc: "Stop" },
+					{ key: "Shift ← / →", desc: "Skip back or forward" },
+					{ key: ", / .", desc: "Slower or faster" },
+					...(Platform.isIosApp ? [] : [{ key: "Shift ↑ / ↓", desc: "Volume" }]),
 				],
 		},
 		{ heading: "Annotating – Select Text, Then Press", rows: glossHelpRows(touch, settings) },
@@ -1163,10 +1177,18 @@ export class ReaderView extends ItemView {
 			openSettings: () => {
 				// Undocumented app.setting API, as in library-view.ts: the only route to a specific tab.
 				const setting = (this.app as unknown as {
-					setting?: { open?: () => void; openTabById?: (id: string) => void };
+					setting?: { open?: () => void; openTabById?: (id: string) => void; activeTab?: { containerEl?: HTMLElement } };
 				}).setting;
 				setting?.open?.();
 				setting?.openTabById?.(this.plugin.manifest.id);
+				// The tab opens on its main list; go on to the Read aloud page, as its row would.
+				const rows = setting?.activeTab?.containerEl?.querySelectorAll<HTMLElement>(".setting-item.mod-navigable") ?? [];
+				for (const row of Array.from(rows)) {
+					if (row.querySelector(".setting-item-name")?.textContent === "Read aloud") {
+						row.click();
+						break;
+					}
+				}
 			},
 
 			book: () => this.book,
@@ -1851,6 +1873,8 @@ export class ReaderView extends ItemView {
 		this.updateTocFooter();
 		window.requestAnimationFrame(() => this.renderSavedHighlights());
 		this.paintCapitals();
+		// reader-aloud: the reader's own theme switch fires no css-change, so the spoken-word colours follow here.
+		if (this.readAloud.active) highlightPainter().setColours(root);
 	}
 
 	private bookCapitals(path: string) {
@@ -3657,11 +3681,11 @@ export class ReaderView extends ItemView {
 		node.className = "tmr-unit";
 		// reader-aloud: a load started during the render must not get this render in its cache.
 		// this.book keeps the old book until the new one is parsed, so compare the generation too.
+		// A re-assembly of the units during the render is harmless: the cache key names the spine range.
 		const book = this.book;
 		const gen = this.loadGen;
-		const units = this.units;
 		await renderSpineRange(book, unit.startSpine, unit.endSpine, node);
-		if (book !== this.book || gen !== this.loadGen || units !== this.units) return null;
+		if (book !== this.book || gen !== this.loadGen) return null;
 		this.annotateItalicBlocks(node);
 		this.offsetMap.prepareUnit(node);
 		if (this.capitalLayout !== "ornate") stripCapitals(node);

@@ -6995,6 +6995,13 @@ body.is-mobile .tmr-root.tmr-library {
 	--tmr-tts-sentence-bg: color-mix(in srgb, var(--primary) 12%, transparent);
 	--tmr-tts-word-bg: color-mix(in srgb, var(--primary) 32%, transparent);
 	--tmr-tts-word-fg: var(--foreground);
+	/* Pill height: the top band on desktop and iPad, 49px on phones. */
+	--tmr-tts-h: var(--tmr-chrome-btn);
+	--tmr-tts-safe-b: 0px;
+}
+
+body.is-mobile .tmr-root {
+	--tmr-tts-safe-b: var(--safe-area-inset-bottom, 0px);
 }
 
 body.theme-light .tmr-root:not(.tmr-3c-mode),
@@ -7020,7 +7027,567 @@ body.theme-light .tmr-root:not(.tmr-3c-mode),
 .tmr-tts-probe { position: absolute; visibility: hidden; pointer-events: none; width: 0; height: 0; }
 .tmr-tts-probe-sentence { background-color: var(--tmr-tts-sentence-bg); }
 .tmr-tts-probe-word { background-color: var(--tmr-tts-word-bg); color: var(--tmr-tts-word-fg); }
+
+/* Listen toggle: a copy of the chrome family box, third from the right.
+   Container plus element (0,2,1) so Obsidian's tablet and mobile button
+   rules cannot pad or resize it; it wins on source order like the family. */
+.tmr-root button.tmr-tts-toggle {
+	position: absolute;
+	top: var(--tmr-chrome-inset);
+	right: calc(var(--tmr-chrome-inset) + 2 * (var(--tmr-chrome-btn) + 0.5rem));
+	z-index: 25;
+	box-sizing: border-box;
+	width: var(--tmr-chrome-btn);
+	height: var(--tmr-chrome-btn);
+	min-width: 0;
+	min-height: 0;
+	padding: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	border-radius: 0.5625rem;
+	border: 1px solid transparent;
+	background: transparent;
+	box-shadow: none;
+	color: var(--foreground);
+	cursor: pointer;
+	opacity: 0;
+	transition: opacity 200ms ease, background 150ms ease, color 150ms ease;
+	--icon-size: 1rem;
+}
+
+.tmr-root button.tmr-tts-toggle .svg-icon {
+	flex: none;
+	color: inherit;
+}
+
+.tmr-root.tmr-chrome-visible .tmr-tts-toggle,
+.tmr-root .tmr-tts-toggle:focus-visible {
+	opacity: 1;
+}
+
+/* Keyboard users need to see where they are, as on the pill buttons. */
+.tmr-root button.tmr-tts-toggle:focus-visible {
+	box-shadow: 0 0 0 2px var(--primary);
+}
+
+@media (hover: hover) {
+	.tmr-root:hover .tmr-tts-toggle {
+		opacity: 1;
+	}
+
+	.tmr-root button.tmr-tts-toggle:hover {
+		background: var(--hover-popover);
+		color: var(--muted-foreground);
+	}
+}
+
+/* Invisible chrome must not eat taps meant for the page. */
+@media (hover: none) {
+	.tmr-root:not(.tmr-chrome-visible) .tmr-tts-toggle {
+		pointer-events: none;
+	}
+}
+
+.tmr-root button.tmr-tts-toggle[aria-pressed="true"] {
+	color: var(--primary);
+}
+
+/* 3C light: the green is 2.4:1 on the page; the play button's mix gives 3.4:1. */
+.tmr-root.tmr-3c-mode[data-tmr-theme="light"] button.tmr-tts-toggle[aria-pressed="true"] {
+	color: color-mix(in srgb, var(--primary) 35%, var(--foreground));
+}
+
+@media (min-width: 551px) {
+	.tmr-root button.tmr-tts-toggle[aria-pressed="true"] {
+		border-color: var(--primary);
+	}
+
+	.tmr-root.tmr-3c-mode[data-tmr-theme="light"] button.tmr-tts-toggle[aria-pressed="true"] {
+		border-color: currentColor;
+	}
+}
+
+/* The Highlights pane slides over this corner; the bookmark gets the same
+   from JS. (0,4,0) beats every reveal rule. */
+.tmr-root:has(> .tmr-highlights-panel.tmr-highlights-open) .tmr-tts-toggle {
+	opacity: 0;
+	pointer-events: none;
+}
+
+/* ── Player pill ── */
+.tmr-root .tmr-tts-player {
+	position: absolute;
+	z-index: 19;
+	box-sizing: border-box;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: 2px;
+	height: var(--tmr-tts-h);
+	padding: 0 4px;
+	/* --card, not --popover: 3C dark sets the popover to the page colour. */
+	background: var(--card);
+	border: 1px solid var(--border);
+	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+	user-select: none;
+	-webkit-user-select: none;
+	-webkit-touch-callout: none;
+	transition: opacity 200ms ease;
+}
+
+body.theme-light .tmr-root:not(.tmr-3c-mode) .tmr-tts-player,
+.tmr-root.tmr-3c-mode[data-tmr-theme="light"] .tmr-tts-player {
+	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.15);
+}
+
+/* (0,3,1): beats `.is-tablet button:not(.clickable-icon)` and mobile sizing. */
+.tmr-root .tmr-tts-player button.tmr-tts-btn {
+	position: relative;
+	box-sizing: border-box;
+	flex: none;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: calc(var(--tmr-tts-h) - 2px);
+	height: calc(var(--tmr-tts-h) - 2px);
+	min-width: 0;
+	min-height: 0;
+	margin: 0;
+	padding: 0;
+	border: none;
+	border-radius: var(--radius-min);
+	background: transparent;
+	box-shadow: none;
+	color: var(--muted-foreground);
+	cursor: pointer;
+	--icon-size: 16px;
+}
+
+.tmr-root .tmr-tts-player button.tmr-tts-btn .svg-icon {
+	flex: none;
+}
+
+.tmr-root .tmr-tts-player button.tmr-tts-play {
+	color: var(--primary);
+}
+
+.tmr-root .tmr-tts-player button.tmr-tts-text,
+.tmr-root .tmr-tts-player button.tmr-tts-speed {
+	width: auto;
+	color: var(--foreground);
+	white-space: nowrap;
+}
+
+/* Block, not flex: text-overflow only works on a block's own text. */
+.tmr-root .tmr-tts-player button.tmr-tts-text {
+	display: block;
+	flex: 0 1 auto;
+	line-height: calc(var(--tmr-tts-h) - 2px);
+	text-align: center;
+	padding: 0 8px;
+	font-family: var(--font-secondary);
+	font-size: 13px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.tmr-root .tmr-tts-player button.tmr-tts-speed {
+	min-width: 3.25em;
+	padding: 0 6px;
+	font-family: var(--font-mono);
+	font-size: 12px;
+	font-variant-numeric: tabular-nums;
+}
+
+/* 3C light: its muted grey is 1.9:1 on the card, and the green 2.1:1. These give
+   4.4:1 and about 3.4:1. */
+.tmr-root.tmr-3c-mode[data-tmr-theme="light"] .tmr-tts-player button.tmr-tts-btn {
+	color: var(--foreground);
+}
+
+.tmr-root.tmr-3c-mode[data-tmr-theme="light"] .tmr-tts-player button.tmr-tts-play {
+	color: color-mix(in srgb, var(--primary) 35%, var(--foreground));
+}
+
+/* "2×", Return and Read here are text, so they need 4.5:1: Prince-900 gives 5.1:1. */
+.tmr-root.tmr-3c-mode[data-tmr-theme="light"] .tmr-tts-player button:is(.tmr-tts-speed, .tmr-tts-text) {
+	color: #605a4d;
+}
+
+@media (hover: hover) {
+	.tmr-root .tmr-tts-player button.tmr-tts-btn:hover {
+		background: var(--hover-popover);
+		color: var(--foreground);
+	}
+
+	.tmr-root .tmr-tts-player button.tmr-tts-play:hover {
+		color: var(--primary);
+	}
+}
+
+.tmr-root .tmr-tts-player button.tmr-tts-btn:focus-visible {
+	box-shadow: 0 0 0 2px var(--primary);
+}
+
+/* Sleep timer running: a dot on the More button. */
+.tmr-tts-dot {
+	display: none;
+}
+
+.tmr-tts-player.tmr-tts-sleeping .tmr-tts-dot {
+	display: block;
+	position: absolute;
+	top: 3px;
+	right: 3px;
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background: var(--primary);
+	pointer-events: none;
+}
+
+/* Waiting for audio: a ring drawn in CSS replaces the play icon. */
+.tmr-tts-spinner {
+	display: none;
+}
+
+.tmr-tts-player.tmr-tts-loading .tmr-tts-play .svg-icon {
+	opacity: 0;
+}
+
+.tmr-tts-player.tmr-tts-loading .tmr-tts-spinner {
+	display: block;
+	position: absolute;
+	inset: 0;
+	margin: auto;
+	box-sizing: border-box;
+	width: 14px;
+	height: 14px;
+	border-radius: 50%;
+	border: 2px solid color-mix(in srgb, var(--primary) 30%, transparent);
+	border-top-color: var(--primary);
+	animation: tmr-tts-spin 0.9s linear infinite;
+}
+
+@keyframes tmr-tts-spin {
+	to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.tmr-root .tmr-tts-player {
+		transition: none;
+	}
+
+	.tmr-tts-player.tmr-tts-loading .tmr-tts-spinner {
+		animation: none;
+		opacity: 0.6;
+	}
+}
+
+/* Placement A: desktop and iPad, 551px and up. The top band is exactly
+   --tmr-chrome-btn tall here, so the pill hangs from the top edge and never
+   covers text. Below the panes (z 20), so they slide over it. */
+@media (min-width: 551px) {
+	.tmr-root .tmr-tts-player {
+		top: 0;
+		left: 50%;
+		transform: translateX(-50%);
+		max-width: calc(100% - 2 * (3 * var(--tmr-chrome-btn) + 1rem + 2 * var(--tmr-chrome-inset)));
+		border-top: none;
+		border-radius: 0 0 var(--radius-s) var(--radius-s);
+	}
+
+	.tmr-root.tmr-clear-frame .tmr-tts-player {
+		max-width: calc(100% - 2 * (var(--frame-left-space, 0px) + 3 * var(--tmr-chrome-btn) + 1rem + 2 * var(--tmr-chrome-inset)));
+	}
+
+	/* iPad: wider reach, but never below the band onto the first line. */
+	body.is-mobile .tmr-root .tmr-tts-player {
+		gap: 13px;
+		padding: 0 8px;
+	}
+
+	body.is-mobile .tmr-root .tmr-tts-player button.tmr-tts-btn::after {
+		content: "";
+		position: absolute;
+		top: 50%;
+		left: 50%;
+		width: 44px;
+		height: var(--tmr-tts-h);
+		transform: translate(-50%, -50%);
+	}
+}
+
+/* Placements B and C: phone-sized. */
+@media (max-width: 550px) {
+	.tmr-root {
+		--tmr-tts-h: 49px;
+	}
+
+	.tmr-root .tmr-tts-player {
+		border-radius: var(--radius-L);
+		gap: 6px;
+		padding: 0 9px;
+	}
+
+	.tmr-root .tmr-tts-player button.tmr-tts-btn {
+		width: 39px;
+		height: 39px;
+		--icon-size: 24px;
+	}
+
+	.tmr-root .tmr-tts-player button:is(.tmr-tts-text, .tmr-tts-speed) {
+		width: auto;
+	}
+
+	.tmr-root .tmr-tts-player button.tmr-tts-text {
+		padding: 0 4px;
+		line-height: 39px;
+	}
+
+	/* Return and Read here need the room; Stop stays in the More menu. */
+	.tmr-root.tmr-tts-away .tmr-tts-player button.tmr-tts-close {
+		display: none;
+	}
+
+	.tmr-root .tmr-tts-player button.tmr-tts-btn::after {
+		content: "";
+		position: absolute;
+		top: 50%;
+		left: 50%;
+		width: 44px;
+		height: 44px;
+		transform: translate(-50%, -50%);
+	}
+
+	/* C: no navbar (iPad Split View, narrow desktop pane): bottom fallback. */
+	.tmr-root:not(.tmr-navbar-tracked) .tmr-tts-player {
+		left: 50%;
+		transform: translateX(-50%);
+		bottom: calc(var(--tmr-tts-safe-b) + 1.5rem);
+		max-width: calc(100% - 2 * var(--tmr-chrome-inset));
+	}
+
+	.tmr-root.tmr-back-showing:not(.tmr-navbar-tracked) .tmr-tts-player {
+		bottom: calc(var(--tmr-tts-safe-b) + 1.5rem + 28px);
+	}
+
+	/* B1: navbar on screen. Sit above it, lifted over the Back pill. */
+	.tmr-root.tmr-navbar-tracked .tmr-tts-player {
+		z-index: 22;
+		left: var(--tmr-nav-l);
+		width: var(--tmr-nav-w);
+		top: calc(var(--tmr-nav-t) - var(--tmr-tts-h) - 8px);
+		justify-content: space-between;
+	}
+
+	.tmr-root.tmr-navbar-tracked.tmr-back-showing .tmr-tts-player {
+		top: calc(var(--tmr-nav-t) - var(--tmr-tts-h) - 42px);
+	}
+
+	/* B2: navbar away, no Back pill: take its slot like the docked GlossBar.
+	   The page caption and track would sit under it, so they step aside. */
+	body.tmr-immersive .tmr-root.tmr-navbar-tracked.tmr-tts-active:not(.tmr-back-showing) .tmr-tts-player {
+		top: var(--tmr-nav-t);
+		height: var(--tmr-nav-h);
+	}
+
+	body.tmr-immersive .tmr-root.tmr-navbar-tracked.tmr-tts-active:not(.tmr-back-showing) :is(.tmr-footer, .tmr-mobile-pages) {
+		opacity: 0;
+		pointer-events: none;
+	}
+
+	/* Toolbar: the family's phone colours and 44px lid. */
+	.tmr-root.tmr-chrome-visible .tmr-tts-toggle {
+		color: var(--muted-foreground);
+	}
+
+	.tmr-root.tmr-chrome-visible button.tmr-tts-toggle {
+		background: transparent;
+	}
+
+	.tmr-root .tmr-tts-toggle::after {
+		content: "";
+		position: absolute;
+		top: 50%;
+		left: 50%;
+		transform: translate(-50%, -50%);
+		min-width: 44px;
+		min-height: 44px;
+		width: 100%;
+		height: 100%;
+	}
+
+	/* A centred title that clears three buttons on each side. */
+	.tmr-root.tmr-tts-ready .tmr-toolbar-title {
+		width: min(174px, calc(100% - 2 * (3 * var(--tmr-chrome-btn) + 1rem + var(--tmr-chrome-inset))));
+	}
+
+	/* Hide with the rest of the bar. (0,4,0) beats the reveal rules. */
+	.tmr-root.tmr-search-open.tmr-tts-ready .tmr-tts-toggle,
+	.tmr-root.tmr-pane-open.tmr-tts-ready .tmr-tts-toggle {
+		opacity: 0;
+		pointer-events: none;
+	}
+
+	.tmr-root.tmr-pane-open .tmr-tts-player {
+		opacity: 0;
+		pointer-events: none;
+	}
+}
+
+@media (max-width: 374px) {
+	/* Stop stays in the More menu. */
+	.tmr-root .tmr-tts-player button.tmr-tts-close {
+		display: none;
+	}
+}
+
+/* Yield to open search and to keyboard surfaces; on touch also to the GlossBar. */
+.tmr-root:is(.tmr-search-open, .tmr-scrim, .tmr-gloss-input-up) .tmr-tts-player,
+body.is-mobile:has(> .tmr-gloss-bar:not(.tmr-hidden)) .tmr-root .tmr-tts-player {
+	opacity: 0;
+	pointer-events: none;
+}
+
+/* Speed modal. Our label replaces Obsidian's own number, which is not in every version. */
+.tmr-tts-speed-modal .slider-value {
+	display: none;
+}
+
+.tmr-tts-speed-modal .tmr-tts-speed-value {
+	min-width: 3.5em;
+	text-align: right;
+	font-variant-numeric: tabular-nums;
+}
 /* ── reader-aloud: end ── */
 
 /* ── reader-aloud settings: begin ── */
+/* Read aloud settings page */
+.tmr-tts-settings .tmr-tts-settings-value {
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+	font-variant-numeric: tabular-nums;
+	min-width: 3.5em;
+	text-align: end;
+	overflow-wrap: anywhere;
+}
+.tmr-tts-settings .tmr-tts-settings-strong {
+	color: var(--text-normal);
+	overflow-wrap: anywhere;
+}
+.tmr-tts-settings .tmr-tts-settings-problem {
+	color: var(--text-error);
+	margin-top: var(--size-4-1);
+}
+.tmr-tts-settings .tmr-tts-settings-note .setting-item-name {
+	font-weight: var(--font-semibold);
+}
+.tmr-tts-settings input.tmr-tts-settings-wide {
+	width: 18em;
+	max-width: 100%;
+}
+/* Narrow pages: the control column wraps under the text, so nothing is cut off.
+   The container query covers a narrow settings pane on a wide screen (iPad, a small window). */
+.tmr-tts-settings {
+	container-type: inline-size;
+}
+@container (max-width: 520px) {
+	.tmr-tts-settings .setting-item {
+		flex-wrap: wrap;
+	}
+	.tmr-tts-settings .setting-item-control {
+		flex: 1 1 100%;
+		flex-wrap: wrap;
+		justify-content: flex-end;
+		min-width: 0;
+	}
+	.tmr-tts-settings input.tmr-tts-settings-wide {
+		width: 100%;
+	}
+}
+@media (max-width: 600px) {
+	.tmr-tts-settings .setting-item {
+		flex-wrap: wrap;
+	}
+	.tmr-tts-settings .setting-item-control {
+		flex: 1 1 100%;
+		flex-wrap: wrap;
+		justify-content: flex-end;
+		min-width: 0;
+	}
+	.tmr-tts-settings input.tmr-tts-settings-wide {
+		width: 100%;
+	}
+}
+
+/* Voice and model pickers */
+.tmr-tts-pick-row {
+	display: flex;
+	flex-direction: column;
+	gap: var(--size-2-1);
+}
+.tmr-tts-pick-group {
+	color: var(--text-faint);
+	font-size: var(--font-ui-smaller);
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+}
+.tmr-tts-pick-line {
+	display: flex;
+	align-items: center;
+	gap: var(--size-4-2);
+}
+.tmr-tts-pick-text {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+.tmr-tts-pick-name {
+	overflow-wrap: anywhere;
+}
+.tmr-tts-pick-detail {
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	overflow-wrap: anywhere;
+}
+.tmr-tts-pick-badges {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--size-2-2);
+	margin-top: var(--size-2-1);
+}
+.tmr-tts-badge {
+	font-size: var(--font-ui-smaller);
+	padding: 0 var(--size-4-1);
+	border-radius: var(--radius-s);
+	background-color: var(--background-modifier-hover);
+	color: var(--text-muted);
+}
+.tmr-tts-badge.mod-warning {
+	color: var(--text-warning);
+}
+.tmr-tts-pick-current {
+	display: inline-flex;
+	color: var(--interactive-accent);
+}
+.tmr-tts-pick-line button.tmr-tts-pick-sample {
+	flex: 0 0 auto;
+	min-width: var(--icon-size, 18px);
+	min-height: 32px;
+}
+.tmr-tts-pick-line button.tmr-tts-pick-sample.is-playing {
+	color: var(--interactive-accent);
+}
+@media (pointer: coarse) {
+	.tmr-tts-pick-line button.tmr-tts-pick-sample {
+		min-width: 44px;
+		min-height: 44px;
+	}
+}
+
+/* Set up a voice */
+.tmr-tts-setup p {
+	margin-top: 0;
+}
 /* ── reader-aloud settings: end ── */

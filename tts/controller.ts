@@ -5,18 +5,24 @@
 
 import { Component, Notice } from "obsidian";
 import type { EpubBook } from "../epub";
+import { cachedOpenRouterModels, findModel, hourlyCostLabel, resolveProfile } from "./catalog";
 import { resolveEngine as defaultResolveEngine, disposeEngines } from "./engines";
 import { blocksFor, firstRect, positionOf, rangeOf } from "./extract";
 import { HighlightPainter, disposeHighlightPainter, highlightPainter } from "./highlight";
 import { deviceStore, disposeDeviceStore, platformInfo } from "./device";
+import { MediaControls, type MediaInfo } from "./media";
+import { openSetupModal, openVoicePicker as defaultVoicePicker } from "./pickers";
 import { PlayerUi } from "./player-ui";
-import { buildChunks, chunkToPos, fingerprint, posToChunk, sentenceSpan, sentenceStarts, skipTarget } from "./text";
+import { onBeforeSample, stopSample } from "./sample";
+import {
+	buildChunks, chunkToPos, fingerprint, posToChunk, primaryLang, sentenceSpan, sentenceStarts, skipTarget, wordSpan,
+} from "./text";
 import {
 	CHARS_PER_SECOND, RATE_MAX, RATE_MIN,
 	type BlockDom, type BlockInfo, type DetachReason, type DeviceStore, type EngineEnv, type EngineKind,
 	type PlatformInfo, type PlayerActions, type PlayerState, type PlayerStatus, type ReadAloudHost,
-	type ReadAloudSettings, type ReadAloudViewHooks, type SleepChoice, type SpeakCallbacks, type SpeechChunk,
-	type TextPos, type TtsEngine, type TtsError,
+	type ReadAloudSettings, type ReadAloudViewHooks, type SetupReason, type SleepChoice, type SpeakCallbacks,
+	type SpeechChunk, type TextPos, type TtsEngine, type TtsError, type VoiceSource,
 } from "./types";
 
 /* ── Testing seam ─────────────────────────────────────────────────────────── */
@@ -36,6 +42,21 @@ export interface ControllerDeps {
 	ui(actions: PlayerActions): { mount(root: HTMLElement, shell: Component): void; update(state: PlayerState): void };
 	/** Clock for the age of a selection captured at pointerdown. */
 	now(): number;
+	/** The voice source is not set up. Default: the "Set up a voice" modal. */
+	setup(problem: SetupProblem): void;
+	/** Media Session, media-key holder and wake lock. Default: the window's one MediaControls. */
+	media: { update(info: MediaInfo): void };
+	/** Default: pickers.openVoicePicker. */
+	voicePicker(env: EngineEnv, lang: string, onChanged: () => void): void;
+	/** The platform can keep the screen on (navigator.wakeLock). */
+	wakeLock(): boolean;
+	/** Default: sample.stopSample. */
+	stopSample(): void;
+}
+
+export interface SetupProblem {
+	reason: SetupReason;
+	message: string;
 }
 
 export type PauseReason = "user" | "external" | "error" | "sleep";
@@ -113,6 +134,8 @@ interface Session {
 	backgrounded: boolean;
 	/** A move waiting for a spine item to load; a pause keeps it so P resumes there. */
 	pending: Pending | null;
+	/** The "English only" Notice for Ollama was shown in this session. */
+	ollamaNoticed: boolean;
 }
 
 interface SkipWindow {
@@ -141,9 +164,11 @@ const SAVE_EVERY_TICKS = 15;
 const AHEAD_WHEN_LEFT = 5;
 const PREFETCH_COUNT = 2;
 const OFF: SleepChoice = { kind: "off" };
+const SCREEN_LOCK_KEY = "notice:screen-lock";
+const IDLE_MEDIA: MediaInfo = { status: "idle", engine: null, title: "", chapter: "" };
 
 const TEXT = {
-	setup: "This voice source is not set up yet. Choose System voices in the read-aloud settings.",
+	setup: "Set up a voice in Read aloud settings.",
 	nothing: "Nothing to read on this page.",
 	finished: "Finished reading the book.",
 	sleepTime: "Sleep timer: reading paused.",
@@ -151,9 +176,14 @@ const TEXT = {
 	sleepSetChapter: "Reading will pause at the end of the chapter.",
 	background: "Paused while Obsidian was in the background.",
 	highlight: "Word highlighting needs iOS 17.2 or later. Reading carries on without it.",
-	voicePicker: "Voice choice arrives with the settings page.",
+	ollama: "This local model reads English only.",
+	screenLock: "System voices stop when the screen locks. Keep the screen on, or use a server voice.",
 	loadFailed: "Read aloud paused. This part of the book could not be loaded.",
 };
+
+function priceText(label: string): string {
+	return `OpenRouter voices cost money. This model: ${label}.`;
+}
 
 function sleepSetText(minutes: number): string {
 	return `Reading will pause in ${minutes} minutes.`;
@@ -164,15 +194,33 @@ function withMessage(base: string, message: string): string {
 }
 
 /** Fixed text for each error kind (ux-ui "Notices"); `message` is already safe to show. */
-function errorText(err: TtsError, mobile: boolean): string {
+/** host:port of the local server address, for messages; "" when it does not parse. */
+function serverHost(endpoint: string): string {
+	try {
+		return new URL(endpoint.trim()).host;
+	} catch {
+		return "";
+	}
+}
+
+function errorText(err: TtsError, mobile: boolean, source: VoiceSource, endpoint: string): string {
 	const retry = mobile ? "Tap play to try again." : "Press P to try again.";
 	const m = err.message.trim();
 	switch (err.kind) {
 		case "auth": return "Read aloud paused. The server refused the API key. Check it in Read aloud settings.";
-		case "credit": return "Read aloud paused. Your OpenRouter account is out of credit.";
+		case "credit": return source === "openrouter"
+			? "Read aloud paused. Your OpenRouter account is out of credit."
+			: "Read aloud paused. The voice server account is out of credit.";
 		case "rate": return `Read aloud paused. The voice server is busy. ${retry}`;
 		case "timeout": return `Read aloud paused. The voice server took too long to answer. ${retry}`;
-		case "network": return withMessage("Read aloud paused. Can't reach the voice server.", m);
+		// The engine's own text only repeats this for a network failure.
+		case "network": {
+			if (source === "openrouter") return "Read aloud paused. Can't reach OpenRouter. Check your internet connection.";
+			const host = source === "local" ? serverHost(endpoint) : "";
+			return host
+				? `Read aloud paused. Can't reach the voice server at ${host}. Check that it is running and that the address is right.`
+				: "Read aloud paused. Can't reach the voice server.";
+		}
 		case "server": return withMessage("Read aloud paused. The voice server returned an error:", m || "unknown error.");
 		case "blocked": return "Read aloud paused. The voice server refused to read this text.";
 		case "request": case "capability": case "routing":
@@ -234,6 +282,10 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	private suspended: { pos: TextPos; playing: boolean; reason: PauseReason | null } | null = null;
 	private showing = false;
 	private deviceKey: string;
+	private settingsKey: string;
+	private setupSeq = 0;
+	/** This view last told the media controls about a session. */
+	private mediaShown = false;
 
 	private tickTimer: number | null = null;
 	private ticks = 0;
@@ -257,6 +309,14 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			firstRect: deps.firstRect ?? firstRect,
 			ui: deps.ui ?? ((actions) => new PlayerUi(actions, host.app)),
 			now: deps.now ?? (() => performance.now()),
+			setup: deps.setup ?? ((problem) => openSetupModal(this.env, problem, {
+				openSettings: () => this.host.openSettings(),
+				useSystemVoices: () => this.deps.device.update({ source: "system" }),
+			})),
+			media: deps.media ?? { update: (info) => windowMedia(this.env).update(info) },
+			voicePicker: deps.voicePicker ?? defaultVoicePicker,
+			wakeLock: deps.wakeLock ?? hasWakeLock,
+			stopSample: deps.stopSample ?? stopSample,
 		};
 		this.env = {
 			app: host.app,
@@ -265,6 +325,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			platform: this.deps.platform,
 		};
 		this.deviceKey = this.deviceSignature();
+		this.settingsKey = this.settingsSignature();
 		this.callbacks = this.makeCallbacks();
 		this.ui = this.deps.ui({
 			captureSelection: () => this.captureSelection(),
@@ -512,7 +573,15 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	}
 
 	openVoicePicker(): void {
-		this.deps.notify(TEXT.voicePicker);
+		const owner = activeSession ?? this;
+		const s = owner.session;
+		const chunk = s ? s.plan.chunks[s.status === "paused" && s.point ? s.point.index : s.index] : null;
+		const lang = chunk ? chunk.lang : this.host.bookLanguage() ?? "und";
+		// Device choices reach the session through onDeviceChange; synced ones through settingsChanged.
+		this.deps.voicePicker(this.env, lang, () => {
+			this.host.persistSettings();
+			readAloudSettingsChanged();
+		});
 	}
 
 	private captureSelection(): void {
@@ -527,7 +596,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		if (!book) return;
 		const engine = this.deps.resolveEngine(this.env);
 		if (!engine) {
-			this.deps.notify(TEXT.setup);
+			this.setupFailed(null, null);
 			return;
 		}
 		engine.prime();
@@ -537,6 +606,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const plan = pos && blocks ? this.makePlan(pos.spine, blocks, engine, pos) : null;
 		const at = pos && plan ? posToChunk(plan.chunks, pos) : null;
 		if (!plan || !at) {
+			// A primed server engine holds an element in the playing state.
+			engine.stop();
 			this.deps.notify(TEXT.nothing);
 			return;
 		}
@@ -552,11 +623,12 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			plan, index: at.index, fromChar: at.char, char: at.char, word: null,
 			wordPos: chunkToPos(chunk, at.char), token: 0, point: null,
 			following: true, resyncDue: true, stalled: false, away: false, ahead: null, backgrounded: false,
-			pending: null,
+			pending: null, ollamaNoticed: false,
 		};
 		this.session = s;
 		setActiveSession(this);
 		const settings = this.host.settings();
+		this.settingsKey = this.settingsSignature();
 		this.deps.painter.setMode(settings.highlight);
 		if (this.root) this.deps.painter.setColours(this.root);
 		this.highlightNotice(settings);
@@ -566,9 +638,59 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			s.point = { index: at.index, char: at.char, resumable: false };
 			this.paint(s, chunk, at.char, null);
 		} else {
+			this.deps.stopSample();
+			this.playNotices(s, chunk.lang);
 			this.speakCurrent(s, at.char);
 		}
 		this.render();
+	}
+
+	/** One-time Notices before sound starts: the price of a paid voice, and screen lock on phones. */
+	private playNotices(s: Session, lang: string): void {
+		const d = this.deps.device.get();
+		if (s.engine.kind === "server" && d.source === "openrouter" && !d.priceNoticeShown) {
+			const res = resolveProfile(this.env, lang);
+			if (res.ok && res.profile.paid) {
+				const model = findModel(cachedOpenRouterModels(this.deps.device), res.profile.model);
+				this.deps.device.update({ priceNoticeShown: true });
+				this.deps.notify(priceText(hourlyCostLabel(model)));
+			}
+		}
+		if (this.deps.platform.mobile && s.engine.kind === "system"
+			&& !(this.host.settings().keepAwake && this.deps.wakeLock())
+			&& !this.deps.device.readCache<boolean>(SCREEN_LOCK_KEY, Number.MAX_SAFE_INTEGER)) {
+			this.deps.device.writeCache(SCREEN_LOCK_KEY, true);
+			this.deps.notify(TEXT.screenLock);
+		}
+	}
+
+	/** Ollama's phonon model is English only: say so once per session, and keep reading. */
+	private ollamaNotice(s: Session, chunk: SpeechChunk): void {
+		if (s.ollamaNoticed || s.engine.kind !== "server") return;
+		const d = this.deps.device.get();
+		if (d.source !== "local" || d.local.preset !== "ollama") return;
+		const lang = primaryLang(chunk.lang);
+		if (!lang || lang === "und" || lang === "en") return;
+		s.ollamaNoticed = true;
+		this.deps.notify(TEXT.ollama);
+	}
+
+	/** The voice source is not set up: end the session and show the setup modal (no Notice). */
+	private setupFailed(engine: TtsEngine | null, err: TtsError | null): void {
+		this.stopSession(false);
+		const seq = ++this.setupSeq;
+		const fallback: SetupProblem = { reason: "no-endpoint", message: (err ? err.message.trim() : "") || TEXT.setup };
+		const show = (problem: SetupProblem): void => {
+			if (seq === this.setupSeq) this.deps.setup(problem);
+		};
+		if (!engine) {
+			show({ reason: "unsupported", message: TEXT.setup });
+			return;
+		}
+		void engine.availability().then(
+			(a) => show(a.ok ? fallback : { reason: a.reason, message: a.message }),
+			() => show(fallback),
+		);
 	}
 
 	private highlightNotice(settings: ReadAloudSettings): void {
@@ -589,7 +711,12 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		for (const spine of this.host.mountedSpines()) {
 			const blocks = this.liveBlocks(spine);
 			const hit = blocks && this.deps.positionOf(blocks, range.startContainer, range.startOffset);
-			if (hit) return { spine, blockKey: hit.blockKey, char: hit.char };
+			if (!hit) continue;
+			// A selection that starts inside a word starts at that word.
+			const block = blocks.find((b) => b.key === hit.blockKey);
+			const word = block ? wordSpan(block.text, hit.char, block.lang) : null;
+			const char = word && word.start < hit.char && hit.char < word.end ? word.start : hit.char;
+			return { spine, blockKey: hit.blockKey, char };
 		}
 		return null;
 	}
@@ -674,6 +801,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		s.wordPos = chunkToPos(chunk, fromChar);
 		// This speak already uses the current rate and volume: a pending restart would repeat words.
 		this.clearTimer("restartTimer");
+		this.ollamaNotice(s, chunk);
 		const device = this.deps.device.get();
 		s.engine.speak({ chunk, fromChar, rate: this.clampRate(device.rate, s.engine), volume: device.volume, token }, this.callbacks);
 		// A callback inside speak() may already have moved on, failed or paused.
@@ -759,7 +887,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			onError: (token, err) => {
 				const s = byToken(token);
 				if (!s || s.status === "paused") return;
-				this.failSession(s, err);
+				if (err.kind === "setup") this.setupFailed(s.engine, err);
+				else this.failSession(s, err);
 			},
 		};
 	}
@@ -878,7 +1007,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const chunk = s.plan.chunks[s.index];
 		this.setPaused(s, "error", { index: s.index, char: sentenceSpan(chunk, s.char).start, resumable: false });
 		this.saveLastStop(s);
-		this.deps.notify(errorText(err, this.deps.platform.mobile));
+		const device = this.deps.device.get();
+		this.deps.notify(errorText(err, this.deps.platform.mobile, device.source, device.local.endpoint));
 		this.render();
 	}
 
@@ -898,6 +1028,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const engine = this.refreshEngine(s);
 		if (!engine) return;
 		engine.prime();
+		this.deps.stopSample();
 		const point = s.point ?? { index: s.index, char: s.char, resumable: false };
 		s.backgrounded = false;
 		const pending = s.pending;
@@ -924,6 +1055,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			return;
 		}
 		const pos = chunkToPos(s.plan.chunks[point.index], point.char);
+		this.playNotices(s, s.plan.chunks[point.index].lang);
 		if (s.plan.key !== this.planKey(engine)) {
 			this.restartAt(pos, { play: true });
 			return;
@@ -939,7 +1071,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	private refreshEngine(s: Session): TtsEngine | null {
 		const engine = this.deps.resolveEngine(this.env);
 		if (!engine) {
-			this.deps.notify(TEXT.setup);
+			this.setupFailed(null, null);
 			return null;
 		}
 		if (engine !== s.engine) {
@@ -973,6 +1105,14 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		s.stalled = false;
 	}
 
+	/** Like halt(), but a speak() follows at once: keep the audio path open (needed behind a locked screen). */
+	private hush(s: Session): void {
+		this.runId++;
+		if (s.engine.hush) s.engine.hush();
+		else s.engine.stop();
+		s.stalled = false;
+	}
+
 	/* ── Moving speech ───────────────────────────────────────────────────── */
 
 	/** The one way to move speech. Paused sessions only move the pause point. */
@@ -981,7 +1121,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		if (!s) return;
 		const play = opts.play ?? s.status !== "paused";
 		const seamless = !!opts.seamless && s.status === "playing";
-		this.halt(s);
+		if (play) this.hush(s);
+		else this.halt(s);
 		s.pending = null;
 		const plan = this.planFor(s, pos);
 		if (plan) {
@@ -1034,6 +1175,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 
 	/** Loading failed: keep the session, paused where it was. */
 	private setPausedHere(s: Session): void {
+		s.engine.stop();
 		this.setPaused(s, "user", { index: s.index, char: s.char, resumable: false });
 		this.render();
 	}
@@ -1214,13 +1356,31 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		this.render();
 	}
 
-	/** The parts of the device settings that choose the engine or the voice. */
 	/** A synced setting changed in the settings page or a picker. */
 	settingsChanged(): void {
 		this.deps.painter.setMode(this.host.settings().highlight);
+		const key = this.settingsSignature();
+		const changed = key !== this.settingsKey;
+		this.settingsKey = key;
+		const s = this.session;
+		// The OpenRouter model and voices are synced settings; they matter only while that source speaks.
+		if (s && changed && s.engine.kind === "server" && this.deps.device.get().source === "openrouter") {
+			if (s.status === "paused") this.staleSound(s);
+			else {
+				this.restartAt(s.wordPos);
+				return;
+			}
+		}
+		if (s) this.repaint(s);
 		this.render();
 	}
 
+	private settingsSignature(): string {
+		const r = this.host.settings();
+		return JSON.stringify([r.openrouterModel, r.openrouterVoices]);
+	}
+
+	/** The parts of the device settings that choose the engine or the voice. */
 	private deviceSignature(): string {
 		const d = this.deps.device.get();
 		return JSON.stringify([d.source, d.systemVoices, d.local, d.openrouterKeyId, d.useStream]);
@@ -1239,14 +1399,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const engine = this.deps.resolveEngine(this.env);
 		if (engine !== s.engine) s.engine.stop();
 		if (!engine) {
-			if (s.status !== "paused") {
-				this.runId++;
-				this.setPaused(s, "error", { index: s.index, char: s.char, resumable: false });
-				this.saveLastStop(s);
-			}
-			if (s.point) s.point.resumable = false;
-			this.deps.notify(TEXT.setup);
-			this.render();
+			this.saveLastStop(s);
+			this.setupFailed(null, null);
 			return;
 		}
 		s.engine = engine;
@@ -1367,7 +1521,9 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const visible = this.host.isShown() && this.host.mountedSpines().indexOf(chunk.spine) >= 0;
 		const sentence = sentenceSpan(chunk, char);
 		const sentenceRange = visible ? this.chunkRange(chunk, sentence.start, sentence.end) : null;
-		const wordRange = visible && word ? this.chunkRange(chunk, word.start, word.end) : null;
+		// Estimated word times drift from the sound: then the sentence alone is painted.
+		const exact = !!word && s.engine.caps().wordEvents === "exact";
+		const wordRange = visible && word && exact ? this.chunkRange(chunk, word.start, word.end) : null;
 		// Nothing paintable: drop the old marks rather than leave them on text that is not being read.
 		if (!sentenceRange && !wordRange) this.deps.painter.clear(this);
 		else this.deps.painter.paint(this, sentenceRange, wordRange);
@@ -1502,6 +1658,20 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		return { kind: "minutes", minutes: Math.max(1, Math.ceil(this.sleepLeftMs / 60_000)) };
 	}
 
+	/** The session owner keeps the window's media controls in step; the last owner clears them. */
+	private updateMedia(s: Session | null): void {
+		if (s && activeSession === this) {
+			this.mediaShown = true;
+			this.deps.media.update({
+				status: s.status, engine: s.engine.kind,
+				title: this.host.bookTitle(), chapter: this.host.chapterLabel(s.plan.spine),
+			});
+		} else if (this.mediaShown) {
+			this.mediaShown = false;
+			this.deps.media.update(IDLE_MEDIA);
+		}
+	}
+
 	private render(): void {
 		const s = this.session;
 		const range = this.rateRange(s ? s.engine : null);
@@ -1516,6 +1686,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			flash: this.flash,
 		};
 		this.ui.update(state);
+		this.updateMedia(s);
 		if (this.root) {
 			this.root.classList.toggle("tmr-tts-active", !!s);
 			this.root.classList.toggle("tmr-tts-away", state.away);
@@ -1539,6 +1710,32 @@ function defaultPainter(): ControllerDeps["painter"] {
 	};
 }
 
+let media: MediaControls | null = null;
+let mediaSettings: ReadAloudSettings | null = null;
+
+/** The window's one MediaControls. Its handlers act on whichever view owns the session. */
+function windowMedia(env: EngineEnv): MediaControls {
+	mediaSettings = env.settings();
+	if (!media) {
+		const fallback = mediaSettings;
+		media = new MediaControls(
+			{ app: env.app, device: env.device, platform: env.platform, settings: () => mediaSettings ?? fallback },
+			{ toggle: () => activeSession?.userToggle(), skip: (direction) => activeSession?.userSkip(direction) },
+		);
+	}
+	return media;
+}
+
+function hasWakeLock(): boolean {
+	return typeof navigator !== "undefined" && !!(navigator as Navigator & { wakeLock?: unknown }).wakeLock;
+}
+
+// A sample pauses the session that is speaking, so the two never talk over each other.
+onBeforeSample(() => {
+	const owner = activeSession;
+	if (owner && owner.busy) owner.userToggle();
+});
+
 /** The window's one session owner. */
 export function activeReadAloud(): ReadAloudController | null {
 	return activeSession;
@@ -1553,6 +1750,10 @@ export function readAloudSettingsChanged(): void {
 export function disposeReadAloud(): void {
 	activeSession?.detach("unload");
 	activeSession = null;
+	stopSample();
+	media?.dispose();
+	media = null;
+	mediaSettings = null;
 	disposeEngines();
 	disposeHighlightPainter();
 	disposeDeviceStore();

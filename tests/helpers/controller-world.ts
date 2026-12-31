@@ -3,7 +3,8 @@
 // a recording painter and player UI.
 
 import type { App, Component } from "obsidian";
-import type { ControllerDeps } from "../../tts/controller";
+import type { ControllerDeps, SetupProblem } from "../../tts/controller";
+import type { MediaInfo } from "../../tts/media";
 import {
 	DEFAULT_DEVICE, DEFAULT_READ_ALOUD,
 	type BlockDom, type ChunkPolicy, type DeviceSettings, type DeviceStore, type EngineAvailability, type EngineCaps,
@@ -183,13 +184,25 @@ export class FakeEngine implements TtsEngine {
 	/** Runs inside speak(), to fire callbacks synchronously. */
 	onSpeak: ((req: SpeakRequest, cb: SpeakCallbacks) => void) | null = null;
 	audio = new Set<string>();
+	hushes = 0;
+	/** Optional TtsEngine member: present only when the test asks for it (see withHush()). */
+	hush?: () => void;
+	availabilityValue: EngineAvailability = { ok: true };
 	private sounding = false;
 	private lastWord: number | null = null;
 
 	constructor(readonly kind: EngineKind = "system") {}
 
 	prime(): void { this.primes++; }
-	availability(): Promise<EngineAvailability> { return Promise.resolve({ ok: true }); }
+	availability(): Promise<EngineAvailability> { return Promise.resolve(this.availabilityValue); }
+	/** Give this engine hush(), as the server engine has. */
+	withHush(): this {
+		this.hush = () => {
+			this.hushes++;
+			this.sounding = false;
+		};
+		return this;
+	}
 	caps(): EngineCaps { return this.capsValue; }
 	policy(): ChunkPolicy { return this.policyValue; }
 	speak(req: SpeakRequest, cb: SpeakCallbacks): void {
@@ -276,8 +289,9 @@ export class FakeDevice implements DeviceStore {
 		this.stops.set(bookPath, stop);
 		this.stopWrites.push({ path: bookPath, stop });
 	}
-	readCache<T>(_key: string, _maxAgeMs: number): T | null { return null; }
-	writeCache<T>(_key: string, _value: T): void {}
+	cache = new Map<string, unknown>();
+	readCache<T>(key: string, _maxAgeMs: number): T | null { return this.cache.has(key) ? this.cache.get(key) as T : null; }
+	writeCache<T>(key: string, value: T): void { this.cache.set(key, value); }
 	onChange(listener: () => void): () => void {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
@@ -334,6 +348,16 @@ export interface Rig {
 	/** What deps.resolveEngine returns; null simulates a source that is not set up. */
 	engineRef: { current: TtsEngine | null };
 	deps: Partial<ControllerDeps>;
+	/** Problems sent to deps.setup (the setup modal). */
+	setups: SetupProblem[];
+	/** Every deps.media.update() call. */
+	media: MediaInfo[];
+	/** deps.voicePicker calls. */
+	pickers: Array<{ lang: string; onChanged: () => void }>;
+	/** What deps.wakeLock() returns. */
+	wake: { ok: boolean };
+	/** deps.stopSample() calls. */
+	sampleStops: { count: number };
 }
 
 export function makeRig(opts: {
@@ -353,6 +377,11 @@ export function makeRig(opts: {
 	const ui = new FakeUi();
 	const notes = opts.notes ?? [];
 	const engineRef: { current: TtsEngine | null } = { current: engine };
+	const setups: SetupProblem[] = [];
+	const media: MediaInfo[] = [];
+	const pickers: Array<{ lang: string; onChanged: () => void }> = [];
+	const wake = { ok: true };
+	const sampleStops = { count: 0 };
 	const deps: Partial<ControllerDeps> = {
 		resolveEngine: () => engineRef.current,
 		device,
@@ -364,8 +393,13 @@ export function makeRig(opts: {
 		positionOf: () => null,
 		firstRect: () => null,
 		ui: ui.make,
+		setup: (problem) => { setups.push(problem); },
+		media: { update: (info) => { media.push({ ...info }); } },
+		voicePicker: (_env, lang, onChanged) => { pickers.push({ lang, onChanged }); },
+		wakeLock: () => wake.ok,
+		stopSample: () => { sampleStops.count++; },
 	};
-	return { host, engine, device, painter, ui, notes, engineRef, deps };
+	return { host, engine, device, painter, ui, notes, engineRef, deps, setups, media, pickers, wake, sampleStops };
 }
 
 /* ── Keys ─────────────────────────────────────────────────────────────── */

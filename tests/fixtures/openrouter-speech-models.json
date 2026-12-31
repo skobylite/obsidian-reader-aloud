@@ -1,0 +1,1254 @@
+{
+ "data": [
+  {
+   "id": "hexgrad/kokoro-82m",
+   "name": "hexgrad: Kokoro 82M",
+   "description": "Kokoro 82M is a lightweight, open-weight text-to-speech mode",
+   "created": 1776983167,
+   "input_modalities": [
+    {
+     "type": "text"
+    }
+   ],
+   "output_modalities": [
+    {
+     "type": "speech",
+     "supported_parameters": {
+      "voice": {
+       "type": "enum",
+       "values": [
+        "af_alloy",
+        "af_aoede",
+        "af_bella",
+        "af_heart",
+        "af_jessica",
+        "af_kore",
+        "af_nicole",
+        "af_nova",
+        "af_river",
+        "af_sarah",
+        "af_sky",
+        "am_adam",
+        "am_echo",
+        "am_eric",
+        "am_fenrir",
+        "am_liam",
+        "am_michael",
+        "am_onyx",
+        "am_puck",
+        "am_santa",
+        "bf_alice",
+        "bf_emma",
+        "bf_isabella",
+        "bf_lily",
+        "bm_daniel",
+        "bm_fable",
+        "bm_george",
+        "bm_lewis",
+        "ef_dora",
+        "em_alex",
+        "em_santa",
+        "ff_siwis",
+        "hf_alpha",
+        "hf_beta",
+        "hm_omega",
+        "hm_psi",
+        "if_sara",
+        "im_nicola",
+        "jf_alpha",
+        "jf_gongitsune",
+        "jf_nezumi",
+        "jf_tebukuro",
+        "jm_kumo",
+        "pf_dora",
+        "pm_alex",
+        "pm_santa",
+        "zf_xiaobei",
+        "zf_xiaoni",
+        "zf_xiaoxiao",
+        "zf_xiaoyi",
+        "zm_yunjian",
+        "zm_yunxi",
+        "zm_yunxia",
+        "zm_yunyang"
+       ]
+      },
+      "response_format": {
+       "type": "enum",
+       "values": [
+        "mp3",
+        "pcm"
+       ]
+      },
+      "speed": {
+       "type": "range",
+       "min": 0.25,
+       "max": 4
+      },
+      "timestamp_granularities": {
+       "type": "enum",
+       "values": [
+        "word"
+       ]
+      },
+      "stream_format": {
+       "type": "enum",
+       "values": [
+        "audio"
+       ]
+      }
+     }
+    }
+   ],
+   "endpoints": [
+    {
+     "provider_name": "Together",
+     "provider_slug": "together",
+     "input_modalities": [
+      {
+       "type": "text"
+      }
+     ],
+     "output_modalities": [
+      {
+       "type": "speech",
+       "supported_parameters": {
+        "voice": {
+         "type": "enum",
+         "values": [
+          "af_alloy",
+          "af_aoede",
+          "af_bella",
+          "af_heart",
+          "af_jessica",
+          "af_kore",
+          "af_nicole",
+          "af_nova",
+          "af_river",
+          "af_sarah",
+          "af_sky",
+          "am_adam",
+          "am_echo",
+          "am_eric",
+          "am_fenrir",
+          "am_liam",
+          "am_michael",
+          "am_onyx",
+          "am_puck",
+          "am_santa",
+          "bf_alice",
+          "bf_emma",
+          "bf_isabella",
+          "bf_lily",
+          "bm_daniel",
+          "bm_fable",
+          "bm_george",
+          "bm_lewis",
+          "ef_dora",
+          "em_alex",
+          "em_santa",
+          "ff_siwis",
+          "hf_alpha",
+          "hf_beta",
+          "hm_omega",
+          "hm_psi",
+          "if_sara",
+          "im_nicola",
+          "jf_alpha",
+          "jf_gongitsune",
+          "jf_nezumi",
+          "jf_tebukuro",
+          "jm_kumo",
+          "pf_dora",
+          "pm_alex",
+          "pm_santa",
+          "zf_xiaobei",
+          "zf_xiaoni",
+          "zf_xiaoxiao",
+          "zf_xiaoyi",
+          "zm_yunjian",
+          "zm_yunxi",
+          "zm_yunxia",
+          "zm_yunyang"
+         ]
+        },
+        "response_format": {
+         "type": "enum",
+         "values": [
+          "mp3",
+          "pcm"
+         ]
+        },
+        "speed": {
+         "type": "range",
+         "min": 0.25,
+         "max": 4
+        },
+        "stream_format": {
+         "type": "enum",
+         "values": [
+          "audio"
+         ]
+        }
+       }
+      }
+     ]
+    },
+    {
+     "provider_name": "DeepInfra",
+     "provider_slug": "deepinfra/us",
+     "input_modalities": [
+      {
+       "type": "text",
+       "max_characters": 10000
+      }
+     ],
+     "output_modalities": [
+      {
+       "type": "speech",
+       "supported_parameters": {
+        "voice": {
+         "type": "enum",
+         "values": [
+          "af_alloy",
+          "af_aoede",
+          "af_bella",
+          "af_heart",
+          "af_jessica",
+          "af_kore",
+          "af_nicole",
+          "af_nova",
+          "af_river",
+          "af_sarah",
+          "af_sky",
+          "am_adam",
+          "am_echo",
+          "am_eric",
+          "am_fenrir",
+          "am_liam",
+          "am_michael",
+          "am_onyx",
+          "am_puck",
+          "am_santa",
+          "bf_alice",
+          "bf_emma",
+          "bf_isabella",
+          "bf_lily",
+          "bm_daniel",
+          "bm_fable",
+          "bm_george",
+          "bm_lewis",
+          "ef_dora",
+          "em_alex",
+          "em_santa",
+          "ff_siwis",
+          "hf_alpha",
+          "hf_beta",
+          "hm_omega",
+          "hm_psi",
+          "if_sara",
+          "im_nicola",
+          "jf_alpha",
+          "jf_gongitsune",
+          "jf_nezumi",
+          "jf_tebukuro",
+          "jm_kumo",
+          "pf_dora",
+          "pm_alex",
+          "pm_santa",
+          "zf_xiaobei",
+          "zf_xiaoni",
+          "zf_xiaoxiao",
+          "zf_xiaoyi",
+          "zm_yunjian",
+          "zm_yunxi",
+          "zm_yunxia",
+          "zm_yunyang"
+         ]
+        },
+        "response_format": {
+         "type": "enum",
+         "values": [
+          "mp3",
+          "pcm"
+         ]
+        },
+        "speed": {
+         "type": "range",
+         "min": 0.25,
+         "max": 4
+        },
+        "timestamp_granularities": {
+         "type": "enum",
+         "values": [
+          "word"
+         ]
+        },
+        "stream_format": {
+         "type": "enum",
+         "values": [
+          "audio"
+         ]
+        }
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "fish-audio/s3-pro",
+   "name": "Fish Audio: S3 Pro",
+   "description": "S3 Pro is Fish Audio's flagship text-to-speech model for low",
+   "created": 1796082674,
+   "input_modalities": [
+    {
+     "type": "text",
+     "turns": "optional"
+    },
+    {
+     "type": "audio",
+     "supported_inputs": {
+      "references": {
+       "type": "integer",
+       "min": 1,
+       "max": 1
+      }
+     }
+    }
+   ],
+   "output_modalities": [
+    {
+     "type": "speech",
+     "supported_parameters": {
+      "voice": {
+       "type": "unknown"
+      },
+      "response_format": {
+       "type": "enum",
+       "values": [
+        "mp3",
+        "pcm"
+       ]
+      },
+      "speed": {
+       "type": "range",
+       "min": 0.5,
+       "max": 2
+      },
+      "instructions": {
+       "type": "unknown"
+      },
+      "timestamp_granularities": {
+       "type": "enum",
+       "values": [
+        "word"
+       ]
+      },
+      "stream_format": {
+       "type": "enum",
+       "values": [
+        "audio"
+       ]
+      }
+     }
+    }
+   ],
+   "endpoints": [
+    {
+     "provider_name": "Fish Audio",
+     "provider_slug": "fish-audio",
+     "input_modalities": [
+      {
+       "type": "text",
+       "turns": "optional"
+      },
+      {
+       "type": "audio",
+       "supported_inputs": {
+        "references": {
+         "type": "integer",
+         "min": 1,
+         "max": 1
+        }
+       }
+      }
+     ],
+     "output_modalities": [
+      {
+       "type": "speech",
+       "supported_parameters": {
+        "voice": {
+         "type": "unknown"
+        },
+        "response_format": {
+         "type": "enum",
+         "values": [
+          "mp3",
+          "pcm"
+         ]
+        },
+        "speed": {
+         "type": "range",
+         "min": 0.5,
+         "max": 2
+        },
+        "instructions": {
+         "type": "unknown"
+        },
+        "timestamp_granularities": {
+         "type": "enum",
+         "values": [
+          "word"
+         ]
+        },
+        "stream_format": {
+         "type": "enum",
+         "values": [
+          "audio"
+         ]
+        }
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "fish-audio/s3-pro:free",
+   "name": "Fish Audio: S3 Pro (free)",
+   "description": "S3 Pro is Fish Audio's flagship text-to-speech model for low",
+   "created": 1796082674,
+   "input_modalities": [
+    {
+     "type": "text",
+     "turns": "optional"
+    },
+    {
+     "type": "audio",
+     "supported_inputs": {
+      "references": {
+       "type": "integer",
+       "min": 1,
+       "max": 1
+      }
+     }
+    }
+   ],
+   "output_modalities": [
+    {
+     "type": "speech",
+     "supported_parameters": {
+      "voice": {
+       "type": "unknown"
+      },
+      "response_format": {
+       "type": "enum",
+       "values": [
+        "mp3",
+        "pcm"
+       ]
+      },
+      "speed": {
+       "type": "range",
+       "min": 0.5,
+       "max": 2
+      },
+      "instructions": {
+       "type": "unknown"
+      },
+      "timestamp_granularities": {
+       "type": "enum",
+       "values": [
+        "word"
+       ]
+      },
+      "stream_format": {
+       "type": "enum",
+       "values": [
+        "audio"
+       ]
+      }
+     }
+    }
+   ],
+   "endpoints": [
+    {
+     "provider_name": "Fish Audio",
+     "provider_slug": "fish-audio",
+     "input_modalities": [
+      {
+       "type": "text",
+       "turns": "optional"
+      },
+      {
+       "type": "audio",
+       "supported_inputs": {
+        "references": {
+         "type": "integer",
+         "min": 1,
+         "max": 1
+        }
+       }
+      }
+     ],
+     "output_modalities": [
+      {
+       "type": "speech",
+       "supported_parameters": {
+        "voice": {
+         "type": "unknown"
+        },
+        "response_format": {
+         "type": "enum",
+         "values": [
+          "mp3",
+          "pcm"
+         ]
+        },
+        "speed": {
+         "type": "range",
+         "min": 0.5,
+         "max": 2
+        },
+        "instructions": {
+         "type": "unknown"
+        },
+        "timestamp_granularities": {
+         "type": "enum",
+         "values": [
+          "word"
+         ]
+        },
+        "stream_format": {
+         "type": "enum",
+         "values": [
+          "audio"
+         ]
+        }
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "heygen/heygen-voice-1-turbo",
+   "name": "HeyGen: HeyGen Voice Turbo",
+   "description": "HeyGen Voice Turbo is a lower-latency version of HeyGen Voic",
+   "created": 1793030422,
+   "input_modalities": [
+    {
+     "type": "text",
+     "max_characters": 10000
+    },
+    {
+     "type": "audio",
+     "supported_inputs": {
+      "references": {
+       "type": "integer",
+       "min": 1,
+       "max": 1
+      }
+     }
+    },
+    {
+     "type": "image",
+     "supported_inputs": {
+      "references": {
+       "type": "integer",
+       "min": 1,
+       "max": 1
+      },
+      "audio": "required"
+     }
+    }
+   ],
+   "output_modalities": [
+    {
+     "type": "speech",
+     "supported_parameters": {
+      "voice": {
+       "type": "enum",
+       "values": [
+        "nadine",
+        "tabitha",
+        "bram"
+       ],
+       "references": "excluded"
+      },
+      "response_format": {
+       "type": "enum",
+       "values": [
+        "pcm"
+       ]
+      },
+      "timestamp_granularities": {
+       "type": "enum",
+       "values": [
+        "word",
+        "character"
+       ]
+      },
+      "stream_format": {
+       "type": "enum",
+       "values": [
+        "audio"
+       ]
+      }
+     }
+    }
+   ],
+   "endpoints": [
+    {
+     "provider_name": "HeyGen",
+     "provider_slug": "heygen",
+     "input_modalities": [
+      {
+       "type": "text",
+       "max_characters": 10000
+      },
+      {
+       "type": "audio",
+       "supported_inputs": {
+        "references": {
+         "type": "integer",
+         "min": 1,
+         "max": 1
+        }
+       }
+      },
+      {
+       "type": "image",
+       "supported_inputs": {
+        "references": {
+         "type": "integer",
+         "min": 1,
+         "max": 1
+        },
+        "audio": "required"
+       }
+      }
+     ],
+     "output_modalities": [
+      {
+       "type": "speech",
+       "supported_parameters": {
+        "voice": {
+         "type": "enum",
+         "values": [
+          "nadine",
+          "tabitha",
+          "bram"
+         ],
+         "references": "excluded"
+        },
+        "response_format": {
+         "type": "enum",
+         "values": [
+          "pcm"
+         ]
+        },
+        "timestamp_granularities": {
+         "type": "enum",
+         "values": [
+          "word",
+          "character"
+         ]
+        },
+        "stream_format": {
+         "type": "enum",
+         "values": [
+          "audio"
+         ]
+        }
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "microsoft/mai-voice-2",
+   "name": "Microsoft AI: MAI-Voice-2",
+   "description": "MAI-Voice-2 is an expressive text-to-speech model from Micro",
+   "created": 1780425097,
+   "input_modalities": [
+    {
+     "type": "text"
+    }
+   ],
+   "output_modalities": [
+    {
+     "type": "speech",
+     "supported_parameters": {
+      "voice": {
+       "type": "enum",
+       "values": [
+        "en-US-Harper:MAI-Voice-2",
+        "es-MX-Valeria:MAI-Voice-2",
+        "fr-FR-Soleil:MAI-Voice-2",
+        "de-DE-Klaus:MAI-Voice-2"
+       ]
+      },
+      "response_format": {
+       "type": "enum",
+       "values": [
+        "mp3",
+        "pcm"
+       ]
+      },
+      "speed": {
+       "type": "range",
+       "min": 0.5,
+       "max": 2
+      },
+      "stream_format": {
+       "type": "enum",
+       "values": [
+        "audio"
+       ]
+      }
+     }
+    }
+   ],
+   "endpoints": [
+    {
+     "provider_name": "Azure",
+     "provider_slug": "azure",
+     "input_modalities": [
+      {
+       "type": "text"
+      }
+     ],
+     "output_modalities": [
+      {
+       "type": "speech",
+       "supported_parameters": {
+        "voice": {
+         "type": "enum",
+         "values": [
+          "en-US-Harper:MAI-Voice-2",
+          "es-MX-Valeria:MAI-Voice-2",
+          "fr-FR-Soleil:MAI-Voice-2",
+          "de-DE-Klaus:MAI-Voice-2"
+         ]
+        },
+        "response_format": {
+         "type": "enum",
+         "values": [
+          "mp3",
+          "pcm"
+         ]
+        },
+        "speed": {
+         "type": "range",
+         "min": 0.5,
+         "max": 2
+        },
+        "stream_format": {
+         "type": "enum",
+         "values": [
+          "audio"
+         ]
+        }
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sesame/csm-1b",
+   "name": "Sesame: CSM 1B",
+   "description": "CSM 1B is a conversational speech model from Sesame. It acce",
+   "created": 1776983168,
+   "input_modalities": [
+    {
+     "type": "text",
+     "max_characters": 200
+    }
+   ],
+   "output_modalities": [
+    {
+     "type": "speech",
+     "supported_parameters": {
+      "voice": {
+       "type": "enum",
+       "values": [
+        "conversational_a",
+        "conversational_b",
+        "read_speech_a",
+        "read_speech_b",
+        "read_speech_c",
+        "read_speech_d",
+        "none"
+       ]
+      },
+      "response_format": {
+       "type": "enum",
+       "values": [
+        "mp3",
+        "pcm"
+       ]
+      },
+      "speed": {
+       "type": "range",
+       "min": 0.25,
+       "max": 4
+      },
+      "stream_format": {
+       "type": "enum",
+       "values": [
+        "audio"
+       ]
+      }
+     }
+    }
+   ],
+   "endpoints": [
+    {
+     "provider_name": "DeepInfra",
+     "provider_slug": "deepinfra/us",
+     "input_modalities": [
+      {
+       "type": "text",
+       "max_characters": 200
+      }
+     ],
+     "output_modalities": [
+      {
+       "type": "speech",
+       "supported_parameters": {
+        "voice": {
+         "type": "enum",
+         "values": [
+          "conversational_a",
+          "conversational_b",
+          "read_speech_a",
+          "read_speech_b",
+          "read_speech_c",
+          "read_speech_d",
+          "none"
+         ]
+        },
+        "response_format": {
+         "type": "enum",
+         "values": [
+          "mp3",
+          "pcm"
+         ]
+        },
+        "speed": {
+         "type": "range",
+         "min": 0.25,
+         "max": 4
+        },
+        "stream_format": {
+         "type": "enum",
+         "values": [
+          "audio"
+         ]
+        }
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "google/gemini-3.8-flash-tts",
+   "name": "Google: Gemini 3.8 Flash TTS",
+   "description": "Gemini 3.8 Flash TTS is a text-to-speech model from Google a",
+   "created": 1790200266,
+   "input_modalities": [
+    {
+     "type": "text",
+     "turns": "optional"
+    }
+   ],
+   "output_modalities": [
+    {
+     "type": "speech",
+     "supported_parameters": {
+      "voice": {
+       "type": "enum",
+       "values": [
+        "Zephyr",
+        "Puck",
+        "Charon"
+       ]
+      },
+      "response_format": {
+       "type": "enum",
+       "values": [
+        "pcm",
+        "wav"
+       ]
+      },
+      "instructions": {
+       "type": "unknown"
+      },
+      "stream_format": {
+       "type": "enum",
+       "values": [
+        "audio",
+        "sse"
+       ]
+      }
+     }
+    }
+   ],
+   "endpoints": [
+    {
+     "provider_name": "Google AI Studio",
+     "provider_slug": "google-ai-studio",
+     "input_modalities": [
+      {
+       "type": "text",
+       "turns": "optional"
+      }
+     ],
+     "output_modalities": [
+      {
+       "type": "speech",
+       "supported_parameters": {
+        "voice": {
+         "type": "enum",
+         "values": [
+          "Zephyr",
+          "Puck",
+          "Charon"
+         ]
+        },
+        "response_format": {
+         "type": "enum",
+         "values": [
+          "pcm",
+          "wav"
+         ]
+        },
+        "instructions": {
+         "type": "unknown"
+        },
+        "stream_format": {
+         "type": "enum",
+         "values": [
+          "audio",
+          "sse"
+         ]
+        }
+       }
+      }
+     ]
+    },
+    {
+     "provider_name": "Google Vertex",
+     "provider_slug": "google-vertex/global",
+     "input_modalities": [
+      {
+       "type": "text",
+       "turns": "optional"
+      }
+     ],
+     "output_modalities": [
+      {
+       "type": "speech",
+       "supported_parameters": {
+        "voice": {
+         "type": "enum",
+         "values": [
+          "Zephyr",
+          "Puck",
+          "Charon"
+         ]
+        },
+        "response_format": {
+         "type": "enum",
+         "values": [
+          "pcm",
+          "wav"
+         ]
+        },
+        "instructions": {
+         "type": "unknown"
+        },
+        "stream_format": {
+         "type": "enum",
+         "values": [
+          "audio",
+          "sse"
+         ]
+        }
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "bytedance-seed/seed-audio-1-5",
+   "name": "ByteDance Seed: Seed Audio 1.5",
+   "description": "Seed Audio 1.5 is ByteDance Seed's audio generation model. F",
+   "created": 1796243905,
+   "input_modalities": [
+    {
+     "type": "text",
+     "max_characters": 10000
+    },
+    {
+     "type": "audio",
+     "supported_inputs": {
+      "references": {
+       "type": "integer",
+       "min": 1,
+       "max": 3
+      }
+     }
+    },
+    {
+     "type": "image",
+     "supported_inputs": {
+      "references": {
+       "type": "integer",
+       "min": 1,
+       "max": 1
+      },
+      "audio": "excluded"
+     }
+    },
+    {
+     "type": "video",
+     "supported_inputs": {
+      "references": {
+       "type": "integer",
+       "min": 1,
+       "max": 1
+      }
+     }
+    }
+   ],
+   "output_modalities": [
+    {
+     "type": "speech",
+     "supported_parameters": {
+      "voice": {
+       "type": "enum",
+       "values": [
+        "Stokie",
+        "Dacey",
+        "Tim"
+       ],
+       "references": "excluded"
+      },
+      "response_format": {
+       "type": "enum",
+       "values": [
+        "mp3",
+        "pcm"
+       ]
+      },
+      "speed": {
+       "type": "range",
+       "min": 0.5,
+       "max": 2
+      },
+      "separate_tracks": {
+       "type": "unknown"
+      },
+      "stream_format": {
+       "type": "enum",
+       "values": [
+        "audio"
+       ]
+      }
+     }
+    }
+   ],
+   "endpoints": [
+    {
+     "provider_name": "Seed",
+     "provider_slug": "seed",
+     "input_modalities": [
+      {
+       "type": "text",
+       "max_characters": 10000
+      },
+      {
+       "type": "audio",
+       "supported_inputs": {
+        "references": {
+         "type": "integer",
+         "min": 1,
+         "max": 3
+        }
+       }
+      },
+      {
+       "type": "image",
+       "supported_inputs": {
+        "references": {
+         "type": "integer",
+         "min": 1,
+         "max": 1
+        },
+        "audio": "excluded"
+       }
+      },
+      {
+       "type": "video",
+       "supported_inputs": {
+        "references": {
+         "type": "integer",
+         "min": 1,
+         "max": 1
+        }
+       }
+      }
+     ],
+     "output_modalities": [
+      {
+       "type": "speech",
+       "supported_parameters": {
+        "voice": {
+         "type": "enum",
+         "values": [
+          "Stokie",
+          "Dacey",
+          "Tim"
+         ],
+         "references": "excluded"
+        },
+        "response_format": {
+         "type": "enum",
+         "values": [
+          "mp3",
+          "pcm"
+         ]
+        },
+        "speed": {
+         "type": "range",
+         "min": 0.5,
+         "max": 2
+        },
+        "separate_tracks": {
+         "type": "unknown"
+        },
+        "stream_format": {
+         "type": "enum",
+         "values": [
+          "audio"
+         ]
+        }
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "qwen/qwen-audio-3.1-tts-next",
+   "name": "Qwen: Qwen-Audio-3.1-TTS Next",
+   "description": "Qwen-Audio-3.1-TTS Next is a prompt-driven text-to-speech mo",
+   "created": 1796672504,
+   "input_modalities": [
+    {
+     "type": "text",
+     "max_characters": 3000
+    },
+    {
+     "type": "audio",
+     "supported_inputs": {
+      "references": {
+       "type": "integer",
+       "min": 1,
+       "max": 3
+      }
+     }
+    }
+   ],
+   "output_modalities": [
+    {
+     "type": "speech",
+     "supported_parameters": {
+      "voice": {
+       "type": "unknown",
+       "references": "excluded"
+      },
+      "response_format": {
+       "type": "enum",
+       "values": [
+        "mp3",
+        "pcm",
+        "wav"
+       ]
+      },
+      "speed": {
+       "type": "range",
+       "min": 0.5,
+       "max": 2
+      },
+      "stream_format": {
+       "type": "enum",
+       "values": [
+        "audio"
+       ]
+      }
+     }
+    }
+   ],
+   "endpoints": [
+    {
+     "provider_name": "Alibaba Cloud Int.",
+     "provider_slug": "alibaba",
+     "input_modalities": [
+      {
+       "type": "text",
+       "max_characters": 3000
+      },
+      {
+       "type": "audio",
+       "supported_inputs": {
+        "references": {
+         "type": "integer",
+         "min": 1,
+         "max": 3
+        }
+       }
+      }
+     ],
+     "output_modalities": [
+      {
+       "type": "speech",
+       "supported_parameters": {
+        "voice": {
+         "type": "unknown",
+         "references": "excluded"
+        },
+        "response_format": {
+         "type": "enum",
+         "values": [
+          "mp3",
+          "pcm",
+          "wav"
+         ]
+        },
+        "speed": {
+         "type": "range",
+         "min": 0.5,
+         "max": 2
+        },
+        "stream_format": {
+         "type": "enum",
+         "values": [
+          "audio"
+         ]
+        }
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

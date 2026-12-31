@@ -181,6 +181,12 @@ class Fb2Translator {
 	private renderDoc(d: Fb2Doc): string {
 		const body = this.out.createElement("body");
 		for (const node of d.nodes) this.appendBlock(body, node, 0, d.href);
+		// reader-aloud: each section of a notes body is a note, so "Skip footnotes" can leave it out.
+		if (d.href === NOTES_DOC) {
+			for (const el of Array.from(body.children)) {
+				if (el.localName === "section") el.setAttribute("role", "doc-endnote");
+			}
+		}
 		return '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE html>\n'
 			+ `<html xmlns="http://www.w3.org/1999/xhtml"><head><meta charset="utf-8"/><title>${escapeXml(d.title)}</title></head>`
 			+ `<body>${new XMLSerializer().serializeToString(body).replace(/^<body[^>]*>|<\/body>$/g, "")}</body></html>`;

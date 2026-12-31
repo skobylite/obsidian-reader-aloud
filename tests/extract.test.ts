@@ -278,6 +278,19 @@ test("T31 FB2: notes document marked doc-endnotes, note links dropped", () => {
 	assert.deepEqual(texts('<p>Text<a role="doc-noteref" href="fb2-notes.xhtml#n1">[1]</a> more.</p>'), ["Text more."]);
 });
 
+test("a file of nothing but notes skips its title too", () => {
+	// Harden: the notes file of an EPUB 3 book read "Notes" alone at the end of the book.
+	const endnotes = extract(spine('<h1>Notes</h1><section data-tmr-epub-type="endnotes"><ol>'
+		+ '<li data-tmr-epub-type="endnote" id="en1"><p>One. <a href="ch3.xhtml#er1">↩</a></p></li></ol></section>'));
+	assert.deepEqual(endnotes.map((b) => [b.text, b.skipped]), [["Notes", "footnote"], ["One. ↩", "footnote"]]);
+	// The FB2 notes body as fb2.ts renders it: a title, then one section per note with role doc-endnote.
+	const fb2 = extract(spine('<h1>Notes</h1><section id="n1" role="doc-endnote"><h2>1</h2><p>First note.</p></section>'));
+	assert.ok(fb2.length === 3 && fb2.every((b) => b.skipped === "footnote"));
+	// A chapter with text keeps its heading.
+	const chapter = extract(spine('<h1>Two</h1><p>Body.</p><aside data-tmr-epub-type="footnote"><p>Note.</p></aside>'));
+	assert.deepEqual(chapter.map((b) => b.skipped), [null, null, "footnote"]);
+});
+
 test("T33 keys do not depend on footnote skipping and the cache is reused", () => {
 	const root = spine('<p>A one.</p><aside data-tmr-epub-type="footnote"><p>Note.</p></aside><p>* * *</p><p>B two.</p>');
 	const first = blocksFor(root, 3, "en");

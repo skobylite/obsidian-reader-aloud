@@ -543,13 +543,18 @@ class Extractor {
 	private markNotesItem(): void {
 		let total = 0;
 		let marked = 0;
+		let notes = 0;
 		this.blocks.forEach((b, i) => {
 			if (b.heading) return;
 			total++;
 			if (this.foreignLead[i]) marked++;
+			if (b.skipped) notes++;
 		});
-		if (total === 0 || marked / total < NOTES_ITEM_SHARE) return;
-		for (const b of this.blocks) b.skipped = "footnote";
+		if (total === 0) return;
+		// A notes file, or a file with nothing but notes: its title alone ("Notes") is not worth reading.
+		if (marked / total >= NOTES_ITEM_SHARE || notes === total) {
+			for (const b of this.blocks) b.skipped = "footnote";
+		}
 	}
 }
 /** The speakable blocks of one `.tmr-spine-item`, in document order. */
