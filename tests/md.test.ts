@@ -1015,3 +1015,20 @@ test("A7 an embedded note alone on its line is inlined, also inside a longer par
 	assert.deepEqual(shape(pic.root), [["p", ["br", "img", "br"]]], "a picture alone on its line stays in its paragraph");
 	assert.doesNotMatch((await run("Intro\n![[Bad]]\nOutro")).c.chapters[0].html, /<p>\s*<\/p>/);
 });
+
+test("A10 and A11 stay linear: 300,000-character notes of lists and outlines convert in well under a second", async () => {
+	const lines = (n: number, line: (i: number) => string): string => Array.from({ length: n }, (_, i) => line(i)).join("\n");
+	const notes = [
+		lines(30000, (i) => i % 2 ? `- item ${i}` : `text ${i}`),
+		lines(14000, (i) => `- item ${i} words here`),
+		lines(14000, (i) => "\t".repeat(1 + (i % 4)) + `- point ${i} of it`),
+		lines(22000, (i) => i % 3 ? `        - sub ${i}` : `para ${i}`),
+	];
+	for (const text of notes) assert.ok(text.length >= 300000, `${text.length} characters`);
+	const started = Date.now();
+	// The conversion alone: reading the pages back through the DOM is the test's own cost.
+	for (const text of notes) await markdownToEpubZip(text, "T", fakeSource(new Map()));
+	const ms = Date.now() - started;
+	assert.ok(ms < 1000, `${ms} ms for four notes`);
+	for (const text of notes.slice(0, 2)) assert.equal((await convert(text)).chapters.length, 1);
+});

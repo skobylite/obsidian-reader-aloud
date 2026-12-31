@@ -261,9 +261,22 @@ const LIST_LINE = /^(?:[-*+]|\d{1,9}[.)])[ \t]/;
 function untilListLine(rule: BlockRule): BlockRule {
 	return (state, startLine, endLine, silent) => {
 		if (silent) return rule(state, startLine, endLine, silent);
-		let end = startLine + 1;
-		while (end < endLine && !state.isEmpty(end) && !(state.sCount[end] - state.blkIndent >= 4 && LIST_LINE.test(lineText(state, end)))) end++;
-		return rule(state, startLine, end < endLine && !state.isEmpty(end) ? end : endLine, silent);
+		// The lines the text can take, as markdown-it's paragraph loop sees them: up to a blank line or a
+		// line that ends a paragraph. Stopping there keeps this linear in long lists.
+		const terminators = state.md.block.ruler.getRules("paragraph");
+		const parentType = state.parentType;
+		state.parentType = "paragraph";
+		let cut = endLine;
+		for (let line = startLine + 1; line < endLine && !state.isEmpty(line); line++) {
+			if (state.sCount[line] - state.blkIndent >= 4) {
+				if (!LIST_LINE.test(lineText(state, line))) continue;
+				cut = line;
+				break;
+			}
+			if (state.sCount[line] >= 0 && terminators.some((r) => r(state, line, endLine, true))) break;
+		}
+		state.parentType = parentType;
+		return rule(state, startLine, cut, silent);
 	};
 }
 
