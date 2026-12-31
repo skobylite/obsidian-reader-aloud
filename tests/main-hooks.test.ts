@@ -133,7 +133,7 @@ test("L-PHONE-2-07: in a note on a phone or tablet, table cells of up to four co
 	const aloud = css.slice(css.indexOf("reader-aloud: begin"), css.indexOf("reader-aloud: end"));
 	assert.match(aloud, /\.tmr-root\.tmr-note \.tmr-content \{\s*overflow-wrap: anywhere;\s*\}/, "text keeps anywhere, so nothing overflows");
 	// Measured in a browser at 390 and 320 px: 4 x (16vw + padding) fits the page, a 60-letter token still wraps.
-	assert.match(aloud, /body\.is-mobile \.tmr-root\.tmr-note \.tmr-content table:not\(:has\(tr > :nth-child\(5\)\)\) :is\(th, td\) \{\s*min-width: min\(3\.5em, 16vw\);\s*\}/);
+	assert.match(aloud, /\.tmr-root\.tmr-note \.tmr-content:is\(body\.is-mobile \*\) table:not\(:has\(tr > :nth-child\(5\)\)\) :is\(th, td\) \{\s*min-width: min\(3\.5em, 16vw\);\s*\}/);
 	assert.doesNotMatch(aloud, /overflow-wrap: break-word/, "break-word would let a long token widen the table");
 	assert.doesNotMatch(css.slice(0, css.indexOf("reader-aloud: begin")), /:is\(th, td\)/, "books are not touched");
 });
