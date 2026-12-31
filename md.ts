@@ -32,6 +32,8 @@ const UNPAIRED = /~~|==|\[\[|\]\]|%%|\[\^[^\]\s]+\]/g;
  *  marker, each with a task box or not, or a task box alone. Shown, not spoken. A number such as
  *  "2019." is never a marker here: it is a year, a date or an amount, and it is spoken. */
 const LINE_MARKER = /^(?:(?:#{1,6}|[-*+>])[ \t]+(?:\[[ xX]\](?:[ \t]+|$))?|\[[ xX]\](?:[ \t]+|$))/;
+/** Link text that is an address between `++`, as Readwise writes it: space before, address, space after. */
+const PLUS_ADDRESS = /^(\s*)\+\+(https?:\/\/[^\s<>"'`]+?)\+\+(\s*)$/i;
 /** In the text of raw HTML: an address (group 1) or an unpaired marker. */
 const HTML_TEXT_RULES = new RegExp(`(${ADDRESS.source})|${UNPAIRED.source}`, "gi");
 const WIKILINK = /(!?)\[\[([^[\]\n]+)\]\]/y;
@@ -507,6 +509,12 @@ function isBlank(t: Token): boolean {
 	return isBreak(t) || ((t.type === "text" || t.type === "html_inline") && !t.content.trim());
 }
 
+function unspokenToken(state: StateCore, content: string): Token {
+	const t = new state.Token("md_unspoken", "", 0);
+	t.content = content;
+	return t;
+}
+
 function textToken(state: StateCore, content: string): Token {
 	const t = new state.Token("text", "", 0);
 	t.content = content;
@@ -680,6 +688,12 @@ function htmlTag(name: string, closing: boolean, selfClosing: boolean, attrs: st
 function htmlText(text: string, state: HtmlState): string {
 	if (state.code) return text;
 	const inLink = state.anchors.some(Boolean);
+	const plus = inLink ? PLUS_ADDRESS.exec(text) : null;
+	const host = plus ? hostOf(plus[2]) : null;
+	if (plus && host) {
+		state.line = /\n[ \t]*$/.test(text);
+		return `${plus[1]}<span class="${UNSPOKEN}">++</span>${host}<span class="${UNSPOKEN}">++</span>${plus[3]}`;
+	}
 	const rules = (t: string): string => t.replace(HTML_TEXT_RULES, (found: string, web?: string) => {
 		if (!web) return `<span class="${UNSPOKEN}">${found}</span>`;
 		const { address, rest } = addressAt(found);
@@ -789,6 +803,14 @@ function addresses(state: StateCore, kids: Token[]): void {
 		if (t.type === "link_open" || t.type === "link_close") inLink += t.nesting;
 		else if (t.type === "html_inline") inLink += (t.content.match(/<a\s/g) ?? []).length - (t.content.match(/<\/a>/g) ?? []).length;
 		if ((t.type !== "text" && t.type !== "md_wikilink") || !/https?:\/\//i.test(t.content)) continue;
+		const plus = inLink > 0 && t.type === "text" ? PLUS_ADDRESS.exec(t.content) : null;
+		const host = plus ? hostOf(plus[2]) : null;
+		if (plus && host) {
+			// Readwise's `[++address++](address)`: the ++ are shown, not spoken.
+			t.content = plus[1];
+			out.push(unspokenToken(state, "++"), textToken(state, host), unspokenToken(state, "++"), textToken(state, plus[3]));
+			continue;
+		}
 		if (inLink > 0 || t.type === "md_wikilink") {
 			t.content = t.content.replace(ADDRESS, (found) => {
 				const { address, rest } = addressAt(found);

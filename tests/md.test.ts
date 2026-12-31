@@ -1110,8 +1110,21 @@ test("A12 an address is never spoken in full; host names lose a leading www.", a
 	assert.equal(html.root.querySelector('a[href="https://example.org/a/b/9"]')?.textContent, "example.org", "it becomes a link");
 
 	const inText = await page("**Label: [++https://example.org/a/b?x=1++](https://example.org/a/b?x=1)**");
-	assert.deepEqual(spoken(inText.c), ["Label: ++example.org++"], "V6: an address inside a link's text");
+	// L-PHONE-2-06 changed this on purpose: the ++ around an address are shown, not spoken ("plus plus").
+	assert.deepEqual(spoken(inText.c), ["Label: example.org"], "V6: an address inside a link's text");
 	assert.equal(inText.root.querySelector('a[href="https://example.org/a/b?x=1"]')?.textContent, "++example.org++");
+	for (const { place, c } of await everywhere("[++https://example.org/a/b?x=1++](https://example.org/a/b?x=1)")) {
+		assert.deepEqual(said(c), ["example.org"], place);
+	}
+	const cell = await page("| a |\n|---|\n| [++https://x.org/a++](https://x.org/a) |");
+	assert.deepEqual(spoken(cell.c), ["a", "x.org"], "in a table cell");
+	const plus = await page('<p>See <a href="https://x.org/a">++https://x.org/a++</a> now</p>');
+	assert.deepEqual(spoken(plus.c), ["See x.org now"], "raw HTML");
+	assert.match(plus.html, /\+\+/, "raw HTML: still shown");
+	for (const [text, said] of [["C++ and a ++ b", "C++ and a ++ b"], ["[++Plain words++](https://x.org)", "++Plain words++"],
+		["`[++https://x.org/a++](https://x.org/a)`", "[++https://x.org/a++](https://x.org/a)"]]) {
+		assert.deepEqual(spoken(await convert(text)), [said], text);
+	}
 	assert.deepEqual(spoken(await convert("See https://www.example.org/page now")), ["See example.org now"], "V6: www.");
 	// N-SPEECH-2-04: link text that is the address without its scheme is an address too.
 	for (const [link, href, said] of [["[www.example.com](https://www.example.com)", "https://www.example.com", "example.com"],
