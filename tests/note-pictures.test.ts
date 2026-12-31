@@ -51,11 +51,14 @@ test("A16 a note's pictures are listed in the book and drawn by their vault addr
 	assert.deepEqual(book.images, {}, "the zip holds no picture, so parsing finds none");
 	assert.equal(book.imageSource, undefined, "no hook before showNotePictures");
 
-	assert.equal(showNotePictures(book, note.pictures, address), book);
+	const asked: string[] = [];
+	assert.equal(showNotePictures(book, note.pictures, (path) => { asked.push(path); return address(path); }), book);
+	assert.deepEqual(asked, [], "no address is asked before a page is drawn");
 	assert.deepEqual(book.images, { "images/img-0.png": "image/png", "images/img-1.jpg": "image/jpeg" }, "media types from the manifest");
 	assert.equal(await imageUrl(book, "images/img-0.png"), "app://local/vault/Notes/a.png?1");
 	assert.equal(await imageUrl(book, "images/img-1.jpg"), "app://local/vault/Notes/b%20c.jpg?2");
 	assert.equal(await imageUrl(book, "images/img-9.png"), null, "an href the note does not have");
+	assert.deepEqual(asked, ["Notes/a.png", "Notes/b c.jpg"], "only the note's own pictures are looked up, each once");
 
 	const page = body(`<p><img ${IMAGE_ATTR}="images/img-0.png" alt=""/> <img ${IMAGE_ATTR}="images/img-1.jpg" alt="x"/></p>`);
 	await attachImages(book, page);
