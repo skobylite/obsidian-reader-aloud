@@ -4142,3 +4142,130 @@ describe("fallback: review r4 repairs, batch 2", () => {
 		stopClean(r);
 	});
 });
+
+describe("fallback: review g1 repairs, batch 1", () => {
+	/** A probe finds the server voice after 60 s of listening; it reads again at the end of the system sentence. */
+	async function returnNow(r: FbRig): Promise<void> {
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+	}
+
+	/** A new model in the settings while the server voice reads. */
+	function model(r: FbRig, config: string, name: string): void {
+		r.fb.config = config;
+		r.host.settingsValue.openrouterModel = name;
+		r.c.settingsChanged();
+		r.server.start();
+	}
+
+	// g1-CODE-1, g1-CODE-U3: after a return, a key changed and changed back forgets the texts, as during a fallback.
+	t("g1-CODE-1 network Notice, a return, the key to another id and back, the same failure: its text shows again", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		await returnNow(r);
+		r.fb.config = "key-2";
+		r.device.update({ openrouterKeyId: "another-key" });
+		r.server.start();
+		r.fb.config = "key-1";
+		r.device.update({ openrouterKeyId: "" });
+		r.server.start();
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	// g1-TEST-1: the same through a model changed and changed back.
+	t("g1-TEST-1 network Notice, a return, another model and back, the same failure: its text shows again", async () => {
+		const r = fbRig();
+		const first = r.host.settingsValue.openrouterModel;
+		fallBackNetwork(r);
+		await returnNow(r);
+		model(r, "key-1-other-model", "other/model");
+		model(r, "key-1", first);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	// g1-CODE-U1: a change after a return, then a failure that waits for the page: the tap shows the text.
+	t("g1-CODE-U1 a phone: network Notice, a return, a model change, the same failure on a hidden page; the tap shows its text", async () => {
+		const r = fbRig({ mobile: true });
+		fallBackNetwork(r);
+		await returnNow(r);
+		model(r, "key-1-other-model", "other/model");
+		hide(true);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().fallbackPending, true);
+		assert.deepEqual(r.notes, [NOTICE_NETWORK], "no Notice while the system voice cannot start");
+		hide(false);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(r.notes.filter((n) => n.endsWith("system voice.")), [NOTICE_NETWORK, NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	// g1-CODE-U2: a change after a return, then a reload in place: the reload keeps that the texts were forgotten.
+	t("g1-CODE-U2 network Notice, a return, a model change, a reload in place, the same failure: its text shows again", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		await returnNow(r);
+		model(r, "key-1-other-model", "other/model");
+		r.c.suspend();
+		r.c.resume();
+		await flush();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	// g1-TEST-U1: a reload in place, then the secret pasted again under the same id (no settings event): the
+	// failure's own config check is the only one that sees it.
+	t("g1-TEST-U1 network Notice, a reload in place, the secret pasted again, the same failure: its text shows again", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		r.c.suspend();
+		r.c.resume();
+		await flush();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		r.fb.config = "key-1-pasted-again";
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	// g1-TEST-2: the reset reached from resumePlayback alone. Offline at the tap, the probe's config check does
+	// not run, so only the resume's check sees the pasted key: the refused fallback ends, and the offline tap
+	// falls back again with the network text.
+	t("g1-TEST-2 auth, pause, the key pasted under the same id, offline, play: the network text shows", () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("auth");
+		r.system.start();
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().status, "paused");
+		r.fb.config = "key-1-corrected";
+		r.fb.onlineValue = false;
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_KEY, NOTICE_NETWORK]);
+		r.fb.onlineValue = true;
+		stopClean(r);
+	});
+});

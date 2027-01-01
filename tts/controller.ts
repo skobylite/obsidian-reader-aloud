@@ -1489,12 +1489,6 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		// A key or model changed since the last fallback: its memory no longer applies.
 		this.checkConfig(s, false);
 		const f = s.fb;
-		if (!f.pending && !f.noReturn) {
-			const key = this.deps.fallback.configKey(this.env);
-			// M2: a key, secret or model changed after a return (no reset ran) forgets the texts shown too.
-			if (key !== this.fbConfig) f.noticed = [];
-			this.fbConfig = key;
-		}
 		const cause = fallbackCause(err);
 		// A failure, one that waits for the page too, starts the hold of L1 again.
 		f.stableMs = 0;
@@ -1682,8 +1676,15 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	 *  voice again. `restart`: move a playing fallback to the chosen voice here. True: the memory was reset. */
 	private checkConfig(s: Session, restart: boolean): boolean {
 		const f = s.fb;
-		if ((!f.on && !f.pending && !f.noReturn) || !hasFallback(this.deps.device.get().source)) return false;
+		if (!hasFallback(this.deps.device.get().source)) return false;
 		const key = this.deps.fallback.configKey(this.env);
+		if (!f.on && !f.pending && !f.noReturn) {
+			// M2 outside a fallback (after a return, or before the first): every change forgets the texts shown,
+			// also one that is changed back before the next failure.
+			if (key !== this.fbConfig) f.noticed = [];
+			this.fbConfig = key;
+			return false;
+		}
 		if (key === this.fbConfig) return false;
 		this.fbConfig = key;
 		const wasOn = !!f.on;
