@@ -2207,3 +2207,142 @@ describe("fallback: review r2 repairs, batch 2", () => {
 		stopClean(r);
 	});
 });
+
+describe("fallback: review r2 repairs, batch 3", () => {
+	/** A phone: the server voice fails while the page is hidden, then the page is shown again. */
+	function waitForPage(r: FbRig, fail: () => void): void {
+		play(r);
+		hide(true);
+		fail();
+		assert.equal(r.c.snapshot().fallbackPending, true);
+		hide(false);
+	}
+
+	function configReads(r: FbRig): number {
+		return r.fb.calls.filter((c) => c === "configKey").length;
+	}
+
+	t("r2-LIFE-U9 two windows: reading in another view cancels the L3 probe of the tap in the first view", async () => {
+		const r = fbRig({ mobile: true });
+		const other = controller(r);
+		waitForPage(r, () => r.server.error("network"));
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "system");
+		const probe = r.fb.lastProbe;
+		assert.equal(probe.settled, false, "the L3 probe is in flight");
+		other.userReadFromHere();
+		assert.equal(probe.cancelled, true);
+		assert.equal(r.c.snapshot().status, "idle");
+		assert.equal(activeReadAloud(), other);
+		probe.resolve("ok");
+		await flush();
+		assert.equal(r.fb.probes.length, 1, "the other view starts no probe of its own");
+		other.userStop();
+		assert.equal(clock.pending, 0, "no timer may outlive the session");
+		assert.equal(r.fb.openProbes, 0);
+	});
+
+	t("r2-SAFE-U2 L3 keeps the 15 s gap: a tap 5 s after a probe started (cancelled by the lock-screen play) starts none; the tick probes 60 s later", () => {
+		const r = fbRig({ mobile: true });
+		fallBackNetwork(r);
+		listen(60_000);
+		assert.equal(r.fb.probes.length, 1, "the tick probe at 60 s");
+		hide(true);
+		r.c.userToggle();
+		assert.equal(r.fb.lastProbe.cancelled, true, "the lock-screen play parks the fallback and cancels that probe");
+		r.server.error("network");
+		assert.equal(r.c.snapshot().fallbackPending, true);
+		listen(5000);
+		hide(false);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "system");
+		assert.equal(r.fb.probes.length, 1, "5 s after the last probe started: the gap holds");
+		r.system.start();
+		listen(59_000);
+		assert.equal(r.fb.probes.length, 1);
+		listen(1000);
+		assert.equal(r.fb.probes.length, 2, "the tick probe after 60 s of listening");
+		stopClean(r);
+	});
+
+	t("r2-SAFE-U5 a play tap while a voice sample sounds: the unlock is asked for before the sample is stopped", () => {
+		const r = fbRig({ mobile: true, os: "ios" });
+		let stopsAtUnlock = -1;
+		const hooks = r.deps.fallback;
+		if (!hooks) throw new Error("no fallback hooks");
+		const unlock = hooks.unlockSystem.bind(hooks);
+		hooks.unlockSystem = (env): void => {
+			stopsAtUnlock = r.sampleStops.count;
+			unlock(env);
+		};
+		r.c.userToggle();
+		assert.equal(r.fb.unlocks, 1);
+		assert.equal(stopsAtUnlock, 0, "the unlock comes first; SystemEngine.unlock() skips while the sample speaks");
+		assert.equal(r.sampleStops.count, 1, "then the sample is stopped");
+		stopClean(r);
+	});
+
+	t("r2-SAFE-U6 iPhone offline with the first chunk's audio at hand: no unlock, the server voice reads it; the next chunk's fallback outside a tap asks for a tap", () => {
+		const r = fbRig({ mobile: true, os: "ios" });
+		r.server.audio.add(chunkId(0, 0, "a"));
+		r.fb.onlineValue = false;
+		r.c.userToggle();
+		assert.equal(r.fb.unlocks, 0, "R1: offline, no unlock");
+		assert.equal(r.c.snapshot().engine, "server", "the audio at hand plays: no reroute inside the tap");
+		assert.equal(r.system.speaks.length, 0);
+		r.server.start();
+		r.server.end();
+		assert.equal(r.c.snapshot().engine, "system", "the next chunk has no audio: the system voice, outside a tap");
+		assert.equal(r.system.speaks.length, 1);
+		// A phone that ignores speech outside a tap: the safety net of 5.5 asks for one.
+		r.system.error("engine", "System speech did not start.");
+		assert.deepEqual(r.notes, ["Read aloud paused. Tap play to try again."]);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "system");
+		assert.equal(r.system.speaks.length, 2, "the tap reads with the system voice");
+		stopClean(r);
+	});
+
+	t("r2-SAFE-U7 how often the secret is read: once by a fallback, twice by a resume, once by the L3 tap", () => {
+		const r = fbRig({ mobile: true });
+		play(r);
+		const start = configReads(r);
+		r.server.error("network");
+		r.system.start();
+		assert.equal(configReads(r) - start, 1, "a first fallback");
+		r.c.userToggle();
+		const paused = configReads(r);
+		listen(20_000);
+		r.c.userToggle();
+		assert.equal(configReads(r) - paused, 2, "a resume during the fallback: its config check, and the probe's check (at most once per 15 s)");
+		r.c.userToggle();
+		hide(true);
+		const locked = configReads(r);
+		r.c.userToggle();
+		r.server.error("network");
+		assert.equal(r.c.snapshot().fallbackPending, true);
+		assert.equal(configReads(r) - locked, 2, "a lock-screen play, then a fallback that waits for the page");
+		hide(false);
+		const shown = configReads(r);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "system");
+		assert.equal(configReads(r) - shown, 1, "the tap on the shown page");
+		stopClean(r);
+	});
+
+	t("r2-SAFE-U8 online events every second for an hour of listening: at most one probe every 15 s", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		for (let i = 0; i < 3600; i++) {
+			listen(1000);
+			r.fb.goOnline();
+			const p = r.fb.probes[r.fb.probes.length - 1];
+			if (p && !p.settled) p.resolve("down");
+			await flush();
+		}
+		assert.equal(r.c.snapshot().engine, "system");
+		assert.equal(r.fb.probes.length, 240, "3600 s / 15 s");
+		for (let i = 1; i < r.fb.probes.length; i++) assert.equal(r.fb.probes[i].cancelled, false);
+		stopClean(r);
+	});
+});
