@@ -1882,3 +1882,154 @@ describe("fallback: lead rulings 3", () => {
 		stopClean(r);
 	});
 });
+
+describe("fallback: review r2 repairs", () => {
+	t("r2-LIFE-2 L1 a failure that waited for the page starts the hold again: 9 min, a pending failure, then 1 min do not clear", async () => {
+		const r = fbRig({ mobile: true });
+		fallBackNetwork(r);
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		listen(540_000);
+		// The phone locks and the link fails: the fallback waits for the page, and the wait doubles to 120 s.
+		hide(true);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().fallbackPending, true);
+		// Play on the lock screen: the server voice works again and clears the pending fallback.
+		r.c.userToggle();
+		r.server.start();
+		assert.equal(r.c.snapshot().fallbackPending, false);
+		hide(false);
+		listen(61_000);
+		r.server.error("network");
+		r.system.start();
+		const probes = r.fb.probes.length;
+		listen(239_000);
+		assert.equal(r.fb.probes.length, probes, "a failure a minute ago: the memory holds, the wait doubled twice to 240 s");
+		listen(1000);
+		assert.equal(r.fb.probes.length, probes + 1);
+		stopClean(r);
+	});
+
+	t("r2-LIFE-3 a lock-screen play during a fallback sends no probe; the tap on the shown page 5 s later starts exactly one", () => {
+		const r = fbRig({ mobile: true });
+		fallBackNetwork(r);
+		listen(30_000);
+		hide(true);
+		assert.equal(r.c.snapshot().status, "paused");
+		const before = r.fb.probes.length;
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server", "the page is hidden: the server voice is tried");
+		assert.equal(r.fb.probes.length, before, "no probe that the park would cancel at once");
+		r.server.error("network");
+		assert.equal(r.c.snapshot().fallbackPending, true);
+		hide(false);
+		listen(5000);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "system");
+		assert.equal(r.fb.probes.length, before + 1, "L3: one probe from the tap");
+		assert.equal(r.fb.lastProbe.cancelled, false);
+		stopClean(r);
+	});
+
+	t("r2-TEST-1 L1 the clear resets a doubled wait: after a down probe and a held return the next fallback probes at 60 s", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(60_000);
+		assert.equal(r.fb.probes.length, 1);
+		r.fb.lastProbe.resolve("down");
+		await flush();
+		listen(120_000);
+		assert.equal(r.fb.probes.length, 2);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		listen(600_000);
+		r.server.error("network");
+		r.system.start();
+		listen(59_000);
+		assert.equal(r.fb.probes.length, 2);
+		listen(1000);
+		assert.equal(r.fb.probes.length, 3, "the wait is 60 s again after a return that held");
+		stopClean(r);
+	});
+
+	t("r2-TEST-2 L1 a return starts the hold again: 9 min, a failure, a return, then 1 min do not clear", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		r.server.start();
+		listen(540_000);
+		r.server.error("network");
+		r.system.start();
+		listen(120_000);
+		assert.equal(r.fb.probes.length, 2);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		listen(60_000);
+		r.server.error("network");
+		r.system.start();
+		listen(239_000);
+		assert.equal(r.fb.probes.length, 2, "two returns and no held return: the wait doubled to 240 s");
+		listen(1000);
+		assert.equal(r.fb.probes.length, 3);
+		stopClean(r);
+	});
+
+	t("r2-TEST-3 L2 a play tap while the server voice reads grants nothing: after the limit a later fallback gets no probe", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		for (let i = 0; i < 3; i++) {
+			listen(60_000 * 2 ** i);
+			r.fb.lastProbe.resolve("ok");
+			await flush();
+			r.system.end();
+			assert.equal(r.c.snapshot().engine, "server", `return ${i + 1}`);
+			r.server.start();
+			if (i < 2) {
+				r.server.error("network");
+				r.system.start();
+			}
+		}
+		// Three counted returns and the server voice reads: pause and play.
+		r.c.userToggle();
+		r.c.userToggle();
+		r.server.start();
+		r.server.error("network");
+		r.system.start();
+		listen(1_800_000);
+		assert.equal(r.fb.probes.length, 3, "the limit holds: the tap came while no fallback was on");
+		stopClean(r);
+	});
+
+	t("r2-TEST-5 a key pasted again while offline is not tried until the device is online", () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("auth");
+		r.system.start();
+		const serverSpeaks = r.server.speaks.length;
+		const systemSpeaks = r.system.speaks.length;
+		r.fb.onlineValue = false;
+		r.fb.config = "key-1-pasted-again";
+		listen(120_000);
+		assert.equal(r.c.snapshot().engine, "system");
+		assert.equal(r.server.speaks.length, serverSpeaks, "no switch to the server voice while offline");
+		assert.equal(r.system.speaks.length, systemSpeaks, "the system sentence does not restart");
+		r.fb.onlineValue = true;
+		listen(15_000);
+		assert.equal(r.c.snapshot().engine, "server", "online again: the pasted key is tried");
+		assert.equal(r.server.speaks.length, serverSpeaks + 1);
+		stopClean(r);
+	});
+});

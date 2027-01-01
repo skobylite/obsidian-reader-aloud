@@ -1325,10 +1325,11 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			if (s.fb.on && s.fb.on.returnDue) this.endFallback(s);
 			// A play tap asks for the chosen voice once more, past the limit of returns.
 			if (s.fb.countedReturns >= MAX_RETURNS) s.fb.countedReturns = MAX_RETURNS - 1;
-			this.startProbe(s);
 		}
 		const engine = this.refreshEngine(s);
 		if (!engine) return;
+		// After refreshEngine: a fallback parked for a hidden page gets no probe that the park would drop at once.
+		this.startProbe(s);
 		// A fallback that waited for the page starts now; its real utterance inside this tap is the unlock.
 		const waiting = s.fb.pending && this.systemNow() && this.canFallBack(s) ? s.fb.pending : null;
 		if (!waiting) this.unlockSystem(engine);
@@ -1475,6 +1476,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const f = s.fb;
 		if (!f.pending && !f.noReturn) this.fbConfig = this.deps.fallback.configKey(this.env);
 		const cause = fallbackCause(err);
+		// A failure, one that waits for the page too, starts the hold of L1 again.
+		f.stableMs = 0;
 		// A failed return doubles the wait.
 		if (f.returns > 0) f.waitMs = Math.min(2 * f.waitMs, WAIT_MAX_MS);
 		if (cause === "refused" || err.kind === "engine") f.noReturn = true;

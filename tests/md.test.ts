@@ -1657,13 +1657,24 @@ test("R-SEC-06 a '<' followed by words and no '>' inside an HTML block stays lin
 });
 
 test("R-SEC-07 long paragraphs of note links, of tags with emphasis, and after an unclosed inline <script> stay linear", async () => {
-	const notes = ["x " + "[a](b) ".repeat(50000), "x <script> " + "*a* ".repeat(87500), "x " + "#a *b* ".repeat(50000)];
-	for (const text of notes) {
+	// Growth, not a wall-clock limit: a busy machine slows both sizes alike. The best of three runs damps a spike.
+	const best = async (text: string): Promise<number> => {
+		let least = Infinity;
+		for (let i = 0; i < 3; i++) {
+			const started = Date.now();
+			await markdownToEpubZip(text, "T", fakeSource(new Map()));
+			least = Math.min(least, Date.now() - started);
+		}
+		return least;
+	};
+	const notes: Array<[string, string, number]> = [["x ", "[a](b) ", 50000], ["x <script> ", "*a* ", 87500], ["x ", "#a *b* ", 50000]];
+	for (const [head, unit, count] of notes) {
+		const text = head + unit.repeat(count);
 		assert.ok(text.length >= 350000, `${text.length}`);
-		const started = Date.now();
-		await markdownToEpubZip(text, "T", fakeSource(new Map()));
-		const ms = Date.now() - started;
-		assert.ok(ms < 1000, `${ms} ms for ${text.slice(0, 12)}`);
+		const quarter = await best(head + unit.repeat(count / 4));
+		const full = await best(text);
+		// Linear: about 4 times the quarter. Quadratic: about 16 times.
+		assert.ok(full < 8 * Math.max(quarter, 20), `${full} ms for ${text.slice(0, 12)}, ${quarter} ms for a quarter of it`);
 	}
 	assert.deepEqual(spoken(await convert("See [Plan.md](Plan.md), [x](https://a.org/x), <https://b.org/y> and [m](mailto:a@b.org) and #tag [#in](https://c.org).")),
 		["See Plan, x, b.org and m and tag #in."]);
