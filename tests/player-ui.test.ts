@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { Component, Menu } from "obsidian";
+import { Component, Menu, Modal, Setting } from "obsidian";
 import { PlayerUi, sleepTitle } from "../tts/player-ui";
 import { endpointHint, existingOpenRouterKeyId, onThisPage, voiceLabel } from "../tts/settings-page";
 import { voiceGroupHeading } from "../tts/pickers";
@@ -480,4 +480,107 @@ test("F2-TST-12: opening the Speed menu over the More menu resets More's aria-ex
 	assert.equal(shownMenus.length, 2);
 	assert.equal(more.getAttribute("aria-expanded"), "false");
 	assert.equal(speed.getAttribute("aria-expanded"), "true");
+});
+
+/* ── The "More speeds…" slider ───────────────────────────────────────────── */
+
+/** The stub Modal and Setting build no DOM: give the speed modal what it uses, and record the slider. */
+function watchSpeedModal(root: HTMLElement): {
+	slider: () => { el: HTMLInputElement; limits: number[]; value: number };
+	reset: () => void;
+	restore: () => void;
+} {
+	const modalProto = Modal.prototype as unknown as Record<string, unknown>;
+	const settingProto = Setting.prototype as unknown as Record<string, unknown>;
+	const saved = { open: modalProto.open, addSlider: settingProto.addSlider, addButton: settingProto.addButton };
+	const g = globalThis as unknown as Record<string, unknown>;
+	const savedCreateDiv = g.createDiv;
+	let slider: { el: HTMLInputElement; limits: number[]; value: number } | null = null;
+	let resetClick: (() => void) | null = null;
+	g.createDiv = (o?: { cls?: string; text?: string }): HTMLElement => root.createDiv(o);
+	modalProto.open = function (this: Record<string, unknown> & { onOpen(): void }): void {
+		this.modalEl = root.createDiv();
+		this.titleEl = root.createDiv();
+		this.contentEl = root.createDiv();
+		this.onOpen();
+	};
+	settingProto.addSlider = function (this: Record<string, unknown>, build: (c: unknown) => void): unknown {
+		this.controlEl = root.createDiv();
+		const el = root.createEl("input");
+		const rec = { el, limits: [] as number[], value: Number.NaN };
+		slider = rec;
+		const component = {
+			sliderEl: el,
+			setLimits(min: number, max: number, step: number) { rec.limits = [min, max, step]; return component; },
+			setValue(value: number) { rec.value = value; el.value = String(value); return component; },
+		};
+		build(component);
+		return this;
+	};
+	settingProto.addButton = function (this: unknown, build: (c: unknown) => void): unknown {
+		const component = {
+			setButtonText() { return component; },
+			onClick(cb: () => void) { resetClick = cb; return component; },
+		};
+		build(component);
+		return this;
+	};
+	return {
+		slider: () => { assert.ok(slider, "the speed modal opened"); return slider; },
+		reset: () => { assert.ok(resetClick); resetClick(); },
+		restore: () => {
+			modalProto.open = saved.open;
+			settingProto.addSlider = saved.addSlider;
+			settingProto.addButton = saved.addButton;
+			g.createDiv = savedCreateDiv;
+		},
+	};
+}
+
+test("d2-TEST-U3 More speeds during a fallback: the slider opens at the heard speed within the narrowed range, and a drag to the heard maximum chooses it", () => {
+	const { ui, root, q, calls } = mountPill();
+	const modal = watchSpeedModal(root);
+	try {
+		// What the controller shows while a system voice that stops at 2 stands in for a saved 2.5 (d1-CODE-U5).
+		ui.update(state({ status: "playing", rate: 2, rateRange: { min: 0.5, max: 2 } }));
+		shownMenus.length = 0;
+		click(q("tmr-tts-speed"));
+		const more = itemsOf(shownMenus[0]).find((i) => i.title === "More speeds…");
+		assert.ok(more?.click);
+		more.click();
+		const s = modal.slider();
+		assert.deepEqual(s.limits, [0.5, 2, 0.05], "the slider offers only the speeds the system voice reads at");
+		assert.equal(s.value, 2, "it opens at the heard speed");
+		assert.ok(root.querySelector(".tmr-tts-speed-value")?.textContent === "2×", "the value label shows the heard speed");
+		assert.deepEqual(calls, [], "opening chooses nothing");
+		const drag = (value: number): void => {
+			s.el.value = String(value);
+			s.el.dispatchEvent(new (s.el.win as unknown as { Event: typeof Event }).Event("input"));
+		};
+		drag(1.5);
+		drag(2);
+		// The controller saves the 2 that is heard with no restart (d2-CODE-U6).
+		assert.deepEqual(calls, ["rate 1.5", "rate 2"], "a drag that ends on the heard maximum chooses 2, never more");
+		drag(2.5);
+		assert.equal(calls[calls.length - 1], "rate 2", "a value past the narrowed range is held at its edge");
+		modal.reset();
+		assert.equal(calls[calls.length - 1], "rate 1");
+	} finally {
+		modal.restore();
+	}
+});
+
+test("d2-TEST-U3 More speeds: a shown speed above the range opens the slider at the range's edge", () => {
+	const { ui, root, q, calls } = mountPill();
+	const modal = watchSpeedModal(root);
+	try {
+		ui.update(state({ status: "playing", rate: 2.5, rateRange: { min: 0.5, max: 2 } }));
+		shownMenus.length = 0;
+		click(q("tmr-tts-speed"));
+		itemsOf(shownMenus[0]).find((i) => i.title === "More speeds…")?.click?.();
+		assert.equal(modal.slider().value, 2);
+		assert.deepEqual(calls, []);
+	} finally {
+		modal.restore();
+	}
 });

@@ -3206,3 +3206,60 @@ describe("fallback: review d2 repairs, batch 1", () => {
 		stopClean(r);
 	});
 });
+
+describe("fallback: review d2 repairs, batch 2", () => {
+	/** A computer at 0.5x whose system voice reads at 0.7 at the slowest. */
+	function slowAt05(): FbRig {
+		const r = fbRig();
+		r.device.data.rate = 0.5;
+		r.system.capsValue = { ...r.system.capsValue, rate: { min: 0.7, max: 3 } };
+		return r;
+	}
+
+	/** A probe that answers ok and the end of the system sentence: the OpenRouter voice returns. */
+	async function returnNow(r: FbRig): Promise<void> {
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+	}
+
+	t("d2-TEST-U2 at 0.5x with a system voice that reads at 0.7 at the slowest: the pill shows 0.7 and Slow down keeps the saved 0.5 for the return", async () => {
+		const r = slowAt05();
+		fallBackNetwork(r);
+		assert.equal(r.system.last.req.rate, 0.7, "the system voice reads at its slowest");
+		assert.equal(r.ui.state?.rate, 0.7, "the pill shows the speed the listener hears");
+		assert.deepEqual(r.ui.state?.rateRange, { min: 0.7, max: 3 });
+		const speaks = r.system.speaks.length;
+		r.c.userNudgeRate(-1);
+		listen(250);
+		assert.equal(r.device.data.rate, 0.5, "Slow down below what the system voice can read keeps the saved 0.5");
+		assert.equal(r.ui.state?.rate, 0.7);
+		assert.deepEqual(r.system.rates, []);
+		assert.equal(r.system.speaks.length, speaks, "no restart for nothing");
+		r.ui.act.setRate(0.6);
+		listen(250);
+		assert.equal(r.device.data.rate, 0.5, "a slider choice the system voice cannot read keeps the saved speed");
+		assert.deepEqual(r.system.rates, []);
+		await returnNow(r);
+		assert.equal(r.server.last.req.rate, 0.5, "the OpenRouter voice comes back at 0.5");
+		stopClean(r);
+	});
+
+	t("d2-TEST-U2 at 0.5x with a system voice that reads at 0.7 at the slowest: Speed up steps from the heard 0.7 to 0.8, and the return reads at 0.8", async () => {
+		const r = slowAt05();
+		fallBackNetwork(r);
+		const speaks = r.system.speaks.length;
+		r.c.userNudgeRate(1);
+		listen(250);
+		assert.equal(r.device.data.rate, 0.8, "the first Speed up steps up from the heard 0.7, not from the saved 0.5");
+		assert.equal(r.ui.state?.rate, 0.8);
+		assert.deepEqual(r.system.rates, [0.8]);
+		assert.equal(r.system.speaks.length, speaks + 1, "the system voice restarts at 0.8");
+		r.system.start();
+		await returnNow(r);
+		assert.equal(r.server.last.req.rate, 0.8, "the OpenRouter voice comes back at the speed the listener chose");
+		stopClean(r);
+	});
+});
