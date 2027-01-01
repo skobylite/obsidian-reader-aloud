@@ -213,7 +213,7 @@ test("wake lock: never without keep awake, and never on a desktop", () => {
 	assert.equal(lockRequests.length, 0);
 });
 
-test("r2-OWNER-U16 a fallback on a Mac: the keys stay on through the holder, then the server voice keeps them after the return", () => {
+test("r2-OWNER-U16 MediaControls on a Mac: while playing, the holder and the keys follow engine-kind changes server, system, server (the controller side of a fallback is F25)", () => {
 	const { m, calls } = controls(MAC);
 	m.update(info("playing", "server"));
 	assert.equal(holders.length, 0, "no holder for the OpenRouter voice");

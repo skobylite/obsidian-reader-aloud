@@ -2044,7 +2044,7 @@ describe("fallback: review r2 repairs, batch 2", () => {
 		hide(false);
 	}
 
-	t("r2-OWNER-3 iPhone at 2.5x: Speed up and Slow down while the system voice stands in change the saved speed from 2.5", async () => {
+	t("r2-OWNER-3 iPhone at 2.5x: while the system voice stands in at 2, Speed up keeps the saved 2.5 and Slow down is heard at 1.9", async () => {
 		const r = fbRig({ mobile: true, os: "ios" });
 		r.device.data.rate = 2.5;
 		r.system.capsValue = { ...r.system.capsValue, rate: { min: 0.5, max: 2 } };
@@ -2053,20 +2053,24 @@ describe("fallback: review r2 repairs, batch 2", () => {
 		const speaks = r.system.speaks.length;
 		r.c.userNudgeRate(1);
 		listen(250);
-		assert.equal(r.device.data.rate, 2.6, "Speed up saves 2.6, not 2");
-		assert.equal(r.ui.state?.rate, 2.6, "the pill shows the chosen voice's speed");
+		assert.equal(r.device.data.rate, 2.5, "Speed up past what the system voice can read keeps the saved 2.5");
+		assert.equal(r.ui.state?.rate, 2, "the pill shows the speed the listener hears");
 		assert.equal(r.system.speaks.length, speaks, "the system voice still reads at 2: no restart for nothing");
-		r.c.userNudgeRate(-1);
+		assert.deepEqual(r.system.rates, []);
 		r.c.userNudgeRate(-1);
 		listen(250);
-		assert.equal(r.device.data.rate, 2.4, "Slow down from 2.5 saves 2.4, not 2");
-		assert.equal(r.system.speaks.length, speaks);
+		assert.equal(r.device.data.rate, 1.9, "the first Slow down steps down from the heard 2");
+		assert.equal(r.ui.state?.rate, 1.9);
+		assert.deepEqual(r.system.rates, [1.9]);
+		assert.equal(r.system.speaks.length, speaks + 1, "the system voice restarts at 1.9");
+		assert.equal(r.system.last.req.rate, 1.9);
+		r.system.start();
 		listen(60_000);
 		r.fb.lastProbe.resolve("ok");
 		await flush();
 		r.system.end();
 		assert.equal(r.c.snapshot().engine, "server");
-		assert.equal(r.server.last.req.rate, 2.4, "the OpenRouter voice comes back at the listener's speed");
+		assert.equal(r.server.last.req.rate, 1.9, "the OpenRouter voice comes back at the speed the listener chose");
 		stopClean(r);
 	});
 
@@ -2735,13 +2739,14 @@ describe("fallback: review r2 repairs, batch 6", () => {
 		stopClean(r);
 	});
 
-	t("r2-OWNER-U13 iPhone at 2.5x: while the system voice stands in at its most, 2, the pill shows the saved 2.5; the return reads at 2.5", async () => {
+	t("r2-OWNER-U13 iPhone at 2.5x: while the system voice stands in at its most, 2, the pill shows the 2 it hears and the saved 2.5 is kept; the return reads at 2.5", async () => {
 		const r = fbRig({ mobile: true, os: "ios" });
 		r.device.data.rate = 2.5;
 		r.system.capsValue = { ...r.system.capsValue, rate: { min: 0.5, max: 2 } };
 		fallBackNetwork(r);
 		assert.equal(r.system.last.req.rate, 2, "the iOS system voice reads at its most");
-		assert.equal(r.ui.state?.rate, 2.5, "the pill shows the listener's speed, not the system voice's 2");
+		assert.equal(r.ui.state?.rate, 2, "the pill shows the speed the listener hears");
+		assert.deepEqual(r.ui.state?.rateRange, { min: 0.5, max: 2 }, "the speed menu offers what the system voice can read");
 		assert.equal(r.device.data.rate, 2.5, "the saved speed is kept");
 		listen(60_000);
 		r.fb.lastProbe.resolve("ok");
@@ -2750,6 +2755,7 @@ describe("fallback: review r2 repairs, batch 6", () => {
 		assert.equal(r.c.snapshot().engine, "server");
 		assert.equal(r.server.last.req.rate, 2.5);
 		assert.equal(r.ui.state?.rate, 2.5);
+		assert.deepEqual(r.ui.state?.rateRange, { min: 0.5, max: 3 });
 		stopClean(r);
 	});
 
@@ -2795,6 +2801,177 @@ describe("fallback: review r2 repairs, batch 6", () => {
 		await flush();
 		r.system.end();
 		assert.equal(r.c.snapshot().engine, "server", "the return at the end of that sentence");
+		stopClean(r);
+	});
+});
+
+describe("fallback: review d1 repairs, batch 1", () => {
+	/** An iPhone at 2.5x whose system voice reads at 2 at most. */
+	function iphoneAt25(): FbRig {
+		const r = fbRig({ mobile: true, os: "ios" });
+		r.device.data.rate = 2.5;
+		r.system.capsValue = { ...r.system.capsValue, rate: { min: 0.5, max: 2 } };
+		return r;
+	}
+
+	t("d1-CODE-1 iPhone at 2.5x: while the system voice stands in, the pill shows the 2 it hears and one Slow down is heard", () => {
+		const r = iphoneAt25();
+		fallBackNetwork(r);
+		assert.equal(r.ui.state?.rate, r.system.last.req.rate, "the pill shows the speed the listener hears");
+		const speaks = r.system.speaks.length;
+		r.c.userNudgeRate(-1);
+		listen(250);
+		assert.deepEqual(r.system.rates, [1.9], "one Slow down press reaches the system voice");
+		assert.equal(r.system.speaks.length, speaks + 1, "and restarts its sentence at 1.9");
+		stopClean(r);
+	});
+
+	t("d1-CODE-U5 iPhone at 2.5x: while the system voice stands in, the speed menu offers up to 2; a speed above it changes neither the pill nor the sound, 1.5 is heard", async () => {
+		const r = iphoneAt25();
+		fallBackNetwork(r);
+		assert.deepEqual(r.ui.state?.rateRange, { min: 0.5, max: 2 }, "the presets above 2 are not offered");
+		const speaks = r.system.speaks.length;
+		r.ui.act.setRate(3);
+		listen(250);
+		assert.equal(r.ui.state?.rate, 2, "the pill still shows what is heard");
+		assert.equal(r.device.data.rate, 2.5, "the saved speed is kept for the return");
+		assert.deepEqual(r.system.rates, []);
+		assert.equal(r.system.speaks.length, speaks);
+		r.ui.act.setRate(1.5);
+		listen(250);
+		assert.equal(r.device.data.rate, 1.5);
+		assert.equal(r.ui.state?.rate, 1.5);
+		assert.equal(r.system.last.req.rate, 1.5, "the system voice restarts at 1.5");
+		r.system.start();
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.server.last.req.rate, 1.5, "the OpenRouter voice comes back at 1.5");
+		stopClean(r);
+	});
+
+	t("d1-CODE-U1 iPhone at 2.5x: a speed change while a fallback waits for the page follows the OpenRouter voice; the tap reads at 2, the return at the new speed", async () => {
+		const r = iphoneAt25();
+		play(r);
+		hide(true);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().fallbackPending, true);
+		hide(false);
+		r.c.userNudgeRate(1);
+		assert.equal(r.device.data.rate, 2.6, "paused on the OpenRouter voice: its range, not the system voice's 2");
+		assert.equal(r.ui.state?.rate, 2.6);
+		const speaks = r.system.speaks.length;
+		r.c.userToggle();
+		assert.equal(r.system.speaks.length, speaks + 1, "the tap starts the system voice");
+		assert.equal(r.system.last.req.rate, 2, "at its most");
+		r.system.start();
+		assert.equal(r.ui.state?.rate, 2, "the pill shows what is heard");
+		assert.equal(r.device.data.rate, 2.6);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(r.server.last.req.rate, 2.6, "the OpenRouter voice comes back at 2.6");
+		stopClean(r);
+	});
+
+	t("d1-CODE-U2 iPhone at 2.5x: a Slow down during a rate hold is heard at once, lasts through the 60 s hold and comes back with the OpenRouter voice", async () => {
+		const r = iphoneAt25();
+		play(r);
+		r.server.fail({ kind: "rate", message: "", status: 429 });
+		r.system.start();
+		assert.equal(r.system.last.req.rate, 2);
+		r.c.userNudgeRate(-1);
+		listen(250);
+		assert.equal(r.system.last.req.rate, 1.9);
+		r.system.start();
+		listen(30_000);
+		r.system.end();
+		assert.equal(r.system.last.req.rate, 1.9, "the next sentence of the hold reads at 1.9");
+		r.system.start();
+		listen(30_000);
+		assert.equal(r.fb.probes.length, 1, "the probe after the hold");
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(r.server.last.req.rate, 1.9);
+		assert.equal(r.device.data.rate, 1.9);
+		stopClean(r);
+	});
+
+	t("d1-CODE-U3 L2 at the limit a play tap that ends a due rate return keeps its extra try: a later network failure gets a probe and a return", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		for (let i = 0; i < 3; i++) {
+			listen(600_000);
+			r.fb.lastProbe.resolve("ok");
+			await flush();
+			r.system.end();
+			assert.equal(r.c.snapshot().engine, "server", `return ${i + 1}`);
+			if (i < 2) {
+				r.server.error("network");
+				r.system.start();
+			}
+		}
+		// The limit of three counted returns is reached. A rate limit still holds, probes and returns.
+		r.server.start();
+		r.server.fail({ kind: "rate", message: "", status: 429 });
+		r.system.start();
+		listen(480_000);
+		const probes = r.fb.probes.length;
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		// Pause and play: the tap ends the due rate return, which is not counted.
+		r.c.userToggle();
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		r.server.error("network");
+		r.system.start();
+		listen(480_000);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, probes + 1, "the tap's extra try passes to this network failure");
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server", "and it returns");
+		r.server.start();
+		r.server.error("network");
+		r.system.start();
+		listen(1_800_000);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, probes + 1, "that return used the extra try: no further probe");
+		stopClean(r);
+	});
+
+	t("d1-CODE-U4 phone: a page-wait failure that a lock-screen play clears on the OpenRouter voice still doubles the wait; the next failure waits 240 s", async () => {
+		const r = fbRig({ mobile: true });
+		fallBackNetwork(r);
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		r.server.start();
+		listen(540_000);
+		hide(true);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().fallbackPending, true);
+		// A lock-screen play: the OpenRouter voice reads again and the wait for the page ends.
+		r.c.userToggle();
+		r.server.start();
+		assert.equal(r.c.snapshot().fallbackPending, false);
+		assert.equal(r.c.snapshot().engine, "server");
+		listen(120_000);
+		hide(false);
+		r.server.error("network");
+		r.system.start();
+		const probes = r.fb.probes.length;
+		listen(239_000);
+		assert.equal(r.fb.probes.length, probes, "60 s doubled for the page-wait failure and again for this one");
+		listen(1000);
+		assert.equal(r.fb.probes.length, probes + 1, "the probe at 240 s");
 		stopClean(r);
 	});
 });

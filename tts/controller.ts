@@ -725,7 +725,14 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 
 	userNudgeRate(direction: 1 | -1): void {
 		const owner = activeSession ?? this;
-		owner.applyRate(owner.deps.device.get().rate + direction * 0.1);
+		const s = owner.session;
+		let rate = owner.deps.device.get().rate;
+		if (s && s.fb.on) {
+			// While the system voice stands in, a press steps from the speed the listener hears.
+			const range = owner.shownRange(s);
+			rate = clamp(rate, range.min, range.max);
+		}
+		owner.applyRate(rate + direction * 0.1);
 	}
 
 	userReturn(): void {
@@ -1884,6 +1891,14 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		return s.engine;
 	}
 
+	/** The speeds the pill offers: the chosen voice's, narrowed to the system voice's while it stands in. */
+	private shownRange(s: Session | null): { min: number; max: number } {
+		const chosen = this.rateRange(this.rateEngine(s));
+		if (!s) return chosen;
+		const now = this.rateRange(s.engine);
+		return { min: Math.max(chosen.min, now.min), max: Math.min(chosen.max, now.max) };
+	}
+
 	private applyRate(raw: number): void {
 		const s = this.session;
 		const chosen = this.rateEngine(s);
@@ -1892,11 +1907,14 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		if (rate !== old) {
 			// The engine reading now gets its own clamp of the saved speed (the system voice of a fallback).
 			const heard = this.clampRate(rate, s ? s.engine : null);
-			// onDeviceChange runs inside update(): it must not apply the same rate a second time.
-			if (s) this.appliedRate = heard;
-			this.deps.device.update({ rate });
-			const changed = !s || chosen === s.engine || heard !== this.clampRate(old, s.engine);
-			if (s && changed && s.engine.setRate(heard) === "restart") this.needRestart(s);
+			// A speed the system voice cannot read at keeps the saved speed for the return.
+			const unheard = !!s && chosen !== s.engine && heard === this.clampRate(old, s.engine);
+			if (!unheard) {
+				// onDeviceChange runs inside update(): it must not apply the same rate a second time.
+				if (s) this.appliedRate = heard;
+				this.deps.device.update({ rate });
+				if (s && s.engine.setRate(heard) === "restart") this.needRestart(s);
+			}
 		}
 		this.render();
 	}
@@ -2436,7 +2454,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 
 	private render(): void {
 		const s = this.session;
-		const range = this.rateRange(this.rateEngine(s));
+		const range = this.shownRange(s);
 		const state: PlayerState = {
 			status: s ? s.status : "idle",
 			stalled: !!s && s.stalled,
