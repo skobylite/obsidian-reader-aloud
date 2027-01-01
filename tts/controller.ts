@@ -203,6 +203,8 @@ interface FallbackState {
 	sysTries: number;
 	/** The system voice cannot be used this session. */
 	noSystem: boolean;
+	/** Listening time on the chosen voice since the last return. */
+	stableMs: number;
 }
 
 /** What a reload in place keeps of the fallback. */
@@ -212,14 +214,18 @@ const WAIT_MS = 60_000;
 const WAIT_MAX_MS = 480_000;
 const MAX_RETURNS = 3;
 const STALL_FALLBACK_MS = 9_000;
+/** The stall limit grows with the text awaited: a long clip takes longer to arrive on a weak link. */
+const STALL_PER_CHAR_MS = 10;
 const PROBE_GAP_MS = 15_000;
+/** A return that holds this long (listening time on the chosen voice) clears the memory of failures. */
+const STABLE_MS = 600_000;
 /** With estimated word times, a failure this close to a sentence start restarts at the sentence before. */
 const NEAR_START_CHARS = 15;
 
 function freshFallback(memory: FallbackMemory | null = null): FallbackState {
 	return {
 		on: null, pending: null, returns: 0, countedReturns: 0, noReturn: false, waitMs: WAIT_MS, leftMs: WAIT_MS,
-		lastProbeAt: -Infinity, noticed: false, noticeDue: false, sysTries: 0, noSystem: false,
+		lastProbeAt: -Infinity, noticed: false, noticeDue: false, sysTries: 0, noSystem: false, stableMs: 0,
 		...(memory ?? {}),
 	};
 }
@@ -1304,6 +1310,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			// A key or model changed behind the same setting, or a probe found the chosen voice again.
 			this.checkConfig(s, false);
 			if (s.fb.on && s.fb.on.returnDue) this.endFallback(s);
+			// A play tap asks for the chosen voice once more, past the limit of returns.
+			if (s.fb.countedReturns >= MAX_RETURNS) s.fb.countedReturns = MAX_RETURNS - 1;
 			this.startProbe(s);
 		}
 		const engine = this.refreshEngine(s);
@@ -1319,6 +1327,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		if (waiting) {
 			// The fallback that waited for the page: the system voice starts inside this tap.
 			this.enterFallback(s, waiting.cause, waiting.err, chunkToPos(s.plan.chunks[point.index], point.char));
+			// The network fault may be long over: check now, not after a minute of listening.
+			this.startProbe(s);
 			return;
 		}
 		const pending = s.pending;
@@ -1529,6 +1539,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		f.returns++;
 		if (on.cause !== "rate") f.countedReturns++;
 		f.leftMs = f.waitMs;
+		f.stableMs = 0;
 		this.cancelProbe();
 		this.clearTimer("stallTimer");
 		if (main !== s.engine) {
@@ -1578,11 +1589,13 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 
 	private armStall(s: Session, token: number): void {
 		this.clearTimer("stallTimer");
+		const chunk = s.plan.chunks[s.index];
+		const limit = STALL_FALLBACK_MS + STALL_PER_CHAR_MS * (chunk ? chunk.text.length : 0);
 		this.stallTimer = window.setTimeout(() => {
 			this.stallTimer = null;
 			if (s.token !== token || !this.alive(s) || s.status === "paused" || !s.stalled) return;
 			this.fallBack(s, { kind: "timeout", message: "" });
-		}, STALL_FALLBACK_MS);
+		}, limit);
 	}
 
 	/** A reachability check for a return; it costs no speech request. */
@@ -2311,10 +2324,21 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 				if (record) this.recordLeftMs = RECORD_EVERY_MS;
 				this.saveLastStop(s, !record);
 			}
-			const on = s.fb.on;
+			const f = s.fb;
+			const on = f.on;
 			if (on && !on.returnDue) {
-				s.fb.leftMs -= dt;
-				if (s.fb.leftMs <= 0) this.startProbe(s);
+				f.leftMs -= dt;
+				if (f.leftMs <= 0) this.startProbe(s);
+			} else if (!on && !f.pending && f.returns > 0) {
+				// A return that held for STABLE_MS of listening clears the memory of failures.
+				f.stableMs += dt;
+				if (f.stableMs >= STABLE_MS) {
+					f.returns = 0;
+					f.countedReturns = 0;
+					f.waitMs = WAIT_MS;
+					f.leftMs = WAIT_MS;
+					f.stableMs = 0;
+				}
 			}
 			if (this.sleep.kind !== "minutes") return;
 			const minutesBefore = Math.ceil(this.sleepLeftMs / 60_000);
