@@ -3450,3 +3450,100 @@ describe("speed presses: M3 Speed up and Slow down step from the speed that is h
 		stopClean(r);
 	});
 });
+
+/* ── Review r3 repairs, batch 1 ───────────────────────────────────────── */
+
+describe("fallback: review r3 repairs, batch 1", () => {
+	/** A phone: play on the shown page, hide it, and let the server voice wait for its second chunk. */
+	function hiddenStall(): FbRig {
+		const r = fbRig({ mobile: true });
+		play(r);
+		hide(true);
+		r.server.end();
+		r.server.stall(true);
+		return r;
+	}
+
+	t("r3-TEST-2 M1 no re-arm: a stall past the limit on a hidden phone, the page shown, one more full limit: still waiting on the server voice", () => {
+		const r = hiddenStall();
+		const limit = stallLimit(r);
+		listen(limit + 1000);
+		hide(false);
+		const stops = r.server.stops;
+		listen(limit + 5000);
+		const snap = r.c.snapshot();
+		assert.equal(snap.status, "playing");
+		assert.equal(snap.engine, "server");
+		assert.equal(snap.stalled, true, "the spinner stays");
+		assert.equal(snap.fallback, false);
+		assert.equal(snap.fallbackPending, false);
+		assert.equal(r.system.speaks.length, 0, "no watchdog was armed again");
+		assert.equal(r.server.stops, stops, "the waiting request is not stopped");
+		assert.equal(r.server.hushes, 0);
+		stopClean(r);
+	});
+
+	t("r3-CODE-U1 M1 a phone whose page is hidden when the stall starts and shown before the limit falls back at the limit", () => {
+		const r = hiddenStall();
+		const limit = stallLimit(r);
+		listen(limit - 1000);
+		hide(false);
+		listen(999);
+		assert.equal(r.system.speaks.length, 0, "not before the limit");
+		listen(1);
+		assert.equal(r.system.speaks.length, 1, "the page is shown at the limit: the system voice reads");
+		assert.equal(r.c.snapshot().fallback, true);
+		assert.equal(r.c.snapshot().fallbackPending, false);
+		r.system.start();
+		assert.equal(r.c.snapshot().status, "playing");
+		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	t("r3-TEST-4 F1 source system on an iPhone that reads 0.5 to 2, saved 2.5, no fallback: choosing 2 sets 2 on the engine and restarts", () => {
+		const r = fbRig({ source: "system", mobile: true, os: "ios" });
+		const engine = new FakeEngine("system");
+		engine.capsValue = { ...engine.capsValue, rate: { min: 0.5, max: 2 } };
+		r.engineRef.current = r.engine = engine;
+		r.device.data.rate = 2.5;
+		r.c.userToggle();
+		engine.start();
+		assert.equal(engine.last.req.rate, 2);
+		const speaks = engine.speaks.length;
+		r.ui.act.setRate(2);
+		listen(250);
+		assert.equal(r.device.data.rate, 2, "2 is saved");
+		assert.deepEqual(engine.rates, [2], "the engine gets the chosen speed, as before the fallback existed");
+		assert.equal(engine.speaks.length, speaks + 1, "the sentence restarts");
+		assert.equal(r.c.snapshot().fallback, false);
+		stopClean(r);
+	});
+
+	t("r3-TEST-5 M3 with no play session the old line stays: Speed up from 1.0 saves 1.1, Slow down from 1.0 saves 0.9", () => {
+		const r = fbRig();
+		assert.equal(r.c.snapshot().status, "idle");
+		r.device.data.rate = 1;
+		r.c.userNudgeRate(1);
+		assert.equal(r.device.data.rate, 1.1);
+		r.device.data.rate = 1;
+		r.c.userNudgeRate(-1);
+		assert.equal(r.device.data.rate, 0.9);
+		assert.equal(r.c.snapshot().status, "idle", "a press starts nothing");
+		assert.deepEqual(r.server.rates, []);
+		assert.equal(r.server.speaks.length, 0);
+	});
+
+	t("r3-TEST-6 M3 Slow down during a fallback steps inside both ranges: a chosen voice of 0.5 to 2, a system voice of 0.5 to 3, saved 2.5, saves 1.9", () => {
+		// The real engines never give the system voice a wider range than the OpenRouter voice; fakes pin the intersection.
+		const r = fbRig();
+		r.server.capsValue = { ...r.server.capsValue, rate: { min: 0.5, max: 2 } };
+		r.device.data.rate = 2.5;
+		fallBackNetwork(r);
+		assert.equal(r.c.snapshot().engine, "system");
+		r.c.userNudgeRate(-1);
+		listen(250);
+		assert.equal(r.device.data.rate, 1.9, "the step starts at the top of the shown range, 2");
+		assert.deepEqual(r.system.rates, [1.9]);
+		stopClean(r);
+	});
+});
