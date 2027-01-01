@@ -687,3 +687,44 @@ describe("fallback with the real engines: review r2 repairs, batch 6", () => {
 		await stopClean(w);
 	});
 });
+
+/* ── Review r3 repairs, batch 3 ───────────────────────────────────────── */
+
+describe("speed presses with the real system engine (review r3, batch 3)", () => {
+	/** Source system on an iPhone, the real SystemEngine reading the first sentence at a saved 2.5. */
+	async function systemAt25(): Promise<World> {
+		const w = world({ source: "system", ios: true });
+		w.rig.engineRef.current = w.sys;
+		w.rig.device.data.rate = 2.5;
+		w.c.userToggle();
+		await settle();
+		assert.equal(w.c.snapshot().engine, "system");
+		assert.equal(w.synth.last.text, SENTENCES[0]);
+		w.synth.start();
+		return w;
+	}
+
+	t("r3-OWNER-U4 M3 the real SystemEngine on an iPhone reads 0.5 to 2, saved 2.5: Speed up saves nothing; one Slow down saves 1.9, heard at 1.9", async () => {
+		const w = await systemAt25();
+		assert.deepEqual(w.sys.caps().rate, { min: 0.5, max: 2 });
+		assert.equal(w.synth.last.rate, 2, "the saved 2.5 is read at 2");
+		const spoken = w.synth.spoken.length;
+		w.c.userNudgeRate(1);
+		clock.tick(250);
+		await settle();
+		assert.equal(w.rig.device.data.rate, 2.5, "Speed up at the heard top saves nothing");
+		assert.equal(w.synth.spoken.length, spoken, "and restarts nothing");
+		assert.equal(w.synth.cancels, 0);
+		w.c.userNudgeRate(-1);
+		clock.tick(250);
+		await settle();
+		// The restart cancels the utterance; the real engine speaks again once the cancel has settled.
+		clock.tick(300);
+		await settle();
+		assert.equal(w.rig.device.data.rate, 1.9, "the first Slow down steps down from the heard 2");
+		assert.equal(w.synth.last.rate, 1.9, "the sentence is read again at 1.9");
+		assert.equal(w.synth.last.text, SENTENCES[0]);
+		assert.equal(w.c.snapshot().fallback, false);
+		await stopClean(w);
+	});
+});

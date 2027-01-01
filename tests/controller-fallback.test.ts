@@ -3652,3 +3652,29 @@ describe("fallback: review r3 repairs, batch 2", () => {
 		stopClean(r);
 	});
 });
+
+/* ── Review r3 repairs, batch 3 ───────────────────────────────────────── */
+
+describe("speed presses: review r3 repairs, batch 3", () => {
+	t("r3-OWNER-U3 M3 source system on an iPhone that reads 0.5 to 2, paused at a saved 2.5: Speed up saves nothing and play reads at 2", () => {
+		const r = fbRig({ source: "system", mobile: true, os: "ios" });
+		const engine = new FakeEngine("system");
+		engine.capsValue = { ...engine.capsValue, rate: { min: 0.5, max: 2 } };
+		r.engineRef.current = r.engine = engine;
+		r.device.data.rate = 2.5;
+		r.c.userToggle();
+		engine.start();
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().status, "paused");
+		r.c.userNudgeRate(1);
+		listen(250);
+		assert.equal(r.device.data.rate, 2.5, "the saved speed stays");
+		assert.deepEqual(engine.rates, []);
+		assert.equal(r.c.snapshot().status, "paused", "a press does not start a paused session");
+		r.c.userToggle();
+		engine.start();
+		assert.equal(r.c.snapshot().status, "playing");
+		assert.equal(engine.last.req.rate, 2, "play reads the saved 2.5 at 2, as before the press");
+		stopClean(r);
+	});
+});
