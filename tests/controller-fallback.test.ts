@@ -2346,3 +2346,188 @@ describe("fallback: review r2 repairs, batch 3", () => {
 		stopClean(r);
 	});
 });
+
+describe("fallback: review r2 repairs, batch 4", () => {
+	/** A return to the server voice after a probe found it; the server voice then speaks. */
+	async function returnNow(r: FbRig): Promise<void> {
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+	}
+
+	/** Three counted returns, then a fourth network fallback that gets no probe in 30 minutes. */
+	async function atTheLimit(r: FbRig): Promise<void> {
+		fallBackNetwork(r);
+		for (let i = 0; i < 3; i++) {
+			listen(600_000);
+			r.fb.lastProbe.resolve("ok");
+			await flush();
+			r.system.end();
+			assert.equal(r.c.snapshot().engine, "server", `return ${i + 1}`);
+			r.server.error("network");
+			r.system.start();
+		}
+		listen(1_800_000);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 3, "the limit: no probe in 30 minutes");
+	}
+
+	t("r2-TEST-U3 L1 a clear keeps noSystem: a system voice that failed is not tried again after 10 minutes on the server voice", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(60_000);
+		await returnNow(r);
+		r.server.error("network");
+		r.system.start();
+		r.system.error("setup", "No system voices.");
+		await flush();
+		assert.equal(r.c.snapshot().status, "paused");
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		listen(600_000);
+		const speaks = r.system.speaks.length;
+		r.server.error("network");
+		assert.equal(r.c.snapshot().status, "paused", "no system voice this session, a clear or not");
+		assert.equal(r.system.speaks.length, speaks);
+		stopClean(r);
+	});
+
+	t("r2-TEST-U3 L1 a clear keeps noReturn: after a refused key, 10 minutes on the server voice and a network failure, no probe", async () => {
+		const r = fbRig({ mobile: true });
+		fallBackNetwork(r);
+		listen(60_000);
+		await returnNow(r);
+		r.server.error("auth");
+		r.system.start();
+		// The phone hides; P on the lock screen parks the refused fallback and the server voice reads.
+		hide(true);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		assert.equal(r.c.snapshot().fallbackPending, false);
+		hide(false);
+		listen(600_000);
+		r.server.error("network");
+		r.system.start();
+		assert.equal(r.c.snapshot().engine, "system");
+		const probes = r.fb.probes.length;
+		listen(600_000);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, probes, "noReturn outlives the clear");
+		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	t("r2-TEST-U4 L1 a reload in place does not keep the hold: 9 min, a reload, then 1 min do not clear", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(60_000);
+		await returnNow(r);
+		listen(540_000);
+		r.c.suspend();
+		r.c.resume();
+		await flush();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		listen(60_000);
+		r.server.error("network");
+		r.system.start();
+		listen(119_000);
+		assert.equal(r.fb.probes.length, 1, "the hold starts again after a reload: the wait doubled to 120 s");
+		listen(1000);
+		assert.equal(r.fb.probes.length, 2);
+		stopClean(r);
+	});
+
+	t("r2-TEST-U7 L2 read from here past the limit gives no extra try; a play tap still does", async () => {
+		const r = fbRig();
+		await atTheLimit(r);
+		r.host.page = 2;
+		r.c.userReadFromHere();
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.equal(r.fb.probes.length, 3, "read from here starts no probe");
+		listen(1_800_000);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 3, "and the tick or the online event starts none after it");
+		r.c.userToggle();
+		r.c.userToggle();
+		assert.equal(r.fb.probes.length, 4, "the play tap gives its one more try");
+		stopClean(r);
+	});
+
+	t("r2-TEST-U8 L2 the probe of that tap finds nothing: the tick probes on after the doubled wait, and a return then counts", async () => {
+		const r = fbRig();
+		await atTheLimit(r);
+		r.c.userToggle();
+		r.c.userToggle();
+		assert.equal(r.fb.probes.length, 4);
+		r.system.start();
+		r.fb.lastProbe.resolve("down");
+		await flush();
+		listen(479_000);
+		assert.equal(r.fb.probes.length, 4, "the wait is 480 s, its cap");
+		listen(1000);
+		assert.equal(r.fb.probes.length, 5, "the tick probes on: the tap lowered the count by one");
+		await returnNow(r);
+		r.server.error("network");
+		r.system.start();
+		listen(1_800_000);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 5, "that return counted: the limit again");
+		stopClean(r);
+	});
+
+	t("r2-TEST-U9 L2 a tap that ends the third return counts it: a later fallback gets no tick probe", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		for (let i = 0; i < 2; i++) {
+			listen(600_000);
+			await returnNow(r);
+			r.server.error("network");
+			r.system.start();
+		}
+		listen(600_000);
+		assert.equal(r.fb.probes.length, 3);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		// The third return is due at the chunk end; the listener pauses and plays first.
+		r.c.userToggle();
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server", "the tap ends the fallback");
+		r.server.start();
+		r.server.error("network");
+		r.system.start();
+		listen(1_800_000);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 3, "three counted returns: the limit");
+		r.c.userToggle();
+		r.c.userToggle();
+		assert.equal(r.fb.probes.length, 4, "a play tap past the limit gives one more");
+		stopClean(r);
+	});
+
+	t("r2-TEST-U9 L2 a tap that ends the return granted by a tap counts it: a later fallback gets no tick probe", async () => {
+		const r = fbRig();
+		await atTheLimit(r);
+		r.c.userToggle();
+		r.c.userToggle();
+		assert.equal(r.fb.probes.length, 4);
+		r.system.start();
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.c.userToggle();
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server", "the tap ends the fallback");
+		r.server.start();
+		r.server.error("network");
+		r.system.start();
+		listen(1_800_000);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 4, "the granted return counted: no tick probe");
+		stopClean(r);
+	});
+});

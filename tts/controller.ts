@@ -1322,9 +1322,10 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		if (s.fb.on || s.fb.pending || s.fb.noReturn) {
 			// A key or model changed behind the same setting, or a probe found the chosen voice again.
 			this.checkConfig(s, false);
-			if (s.fb.on && s.fb.on.returnDue) this.endFallback(s);
-			// A play tap asks for the chosen voice once more, past the limit of returns.
+			// A play tap asks for the chosen voice once more, past the limit of returns. Before a due return
+			// ends here: that return counts.
 			if (s.fb.countedReturns >= MAX_RETURNS) s.fb.countedReturns = MAX_RETURNS - 1;
+			if (s.fb.on && s.fb.on.returnDue) this.endFallback(s);
 		}
 		const engine = this.refreshEngine(s);
 		if (!engine) return;
