@@ -2552,3 +2552,186 @@ describe("fallback: review r2 repairs, batch 5", () => {
 		stopClean(r);
 	});
 });
+
+describe("fallback: review r2 repairs, batch 6", () => {
+	/** The system voice reads the sentences of spine 0 to its end, one chunk each. */
+	async function systemToSpineEnd(r: FbRig): Promise<void> {
+		for (let i = 0; i < 7; i++) {
+			r.system.end();
+			await flush();
+			r.system.start();
+		}
+		r.system.end();
+		await flush();
+	}
+
+	t("r2-OWNER-U4 an online event 5 s after a failed probe sends none; one 15 s after it does, and it can return", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(60_000);
+		assert.equal(r.fb.probes.length, 1);
+		r.fb.lastProbe.resolve("down");
+		await flush();
+		listen(5000);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 1, "within 15 s of the failed probe: none");
+		listen(9999);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 1, "14,999 ms after it: still none");
+		listen(1);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 2, "15 s after it: one");
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		stopClean(r);
+	});
+
+	for (const kind of ["credit", "auth"] as const) {
+		t(`r2-OWNER-U5 network, a return, then ${kind}: the system voice reads, no second Notice, and no probe after it`, async () => {
+			const r = fbRig();
+			fallBackNetwork(r);
+			listen(60_000);
+			r.fb.lastProbe.resolve("ok");
+			await flush();
+			r.system.end();
+			assert.equal(r.c.snapshot().engine, "server");
+			r.server.start();
+			r.server.error(kind);
+			const snap = r.c.snapshot();
+			assert.equal(snap.engine, "system");
+			assert.equal(snap.fallback, true);
+			r.system.start();
+			assert.deepEqual(r.notes, [NOTICE_NETWORK], "one Notice for the session: the first cause's");
+			listen(1_800_000);
+			r.fb.goOnline();
+			assert.equal(r.fb.probes.length, 1, `${kind}: no return this session`);
+			stopClean(r);
+		});
+	}
+
+	t("r2-OWNER-U7 the sleep timer while the system voice stands in: it pauses on time; the next day a tap reads on with it and probes once", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		r.ui.act.setSleep({ kind: "minutes", minutes: 5 });
+		listen(60_000);
+		r.fb.lastProbe.resolve("down");
+		await flush();
+		listen(120_000);
+		r.fb.lastProbe.resolve("down");
+		await flush();
+		listen(119_000);
+		assert.equal(r.c.snapshot().status, "playing");
+		listen(1000);
+		let snap = r.c.snapshot();
+		assert.equal(snap.status, "paused");
+		assert.equal(snap.pauseReason, "sleep");
+		assert.equal(snap.engine, "system");
+		assert.equal(snap.fallback, true);
+		assert.equal(r.notes[r.notes.length - 1], "Sleep timer: reading paused.");
+		assert.equal(r.fb.probes.length, 2, "probes at 60 s and 180 s of listening");
+		assert.equal(clock.pending, 0, "no timer runs while the sleep pause lasts");
+		clock.tick(86_400_000);
+		const speaks = r.system.speaks.length;
+		r.c.userToggle();
+		snap = r.c.snapshot();
+		assert.equal(snap.engine, "system", "the next day the tap reads on with the system voice");
+		assert.equal(r.system.speaks.length, speaks + 1);
+		assert.equal(r.server.speaks.length, 1, "no speech request before a probe finds OpenRouter");
+		assert.equal(r.fb.probes.length, 3, "the tap probes at once");
+		r.system.start();
+		assert.deepEqual(r.notes.filter((n) => n === NOTICE_NETWORK), [NOTICE_NETWORK], "no second Notice");
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server", "the return at the end of that sentence");
+		stopClean(r);
+	});
+
+	t("r2-OWNER-U7 a chapter sleep while the system voice stands in: it pauses at the next chapter; the tap reads that chapter with it", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		r.ui.act.setSleep({ kind: "chapter" });
+		await systemToSpineEnd(r);
+		const snap = r.c.snapshot();
+		assert.equal(snap.status, "paused");
+		assert.equal(snap.pauseReason, "sleep");
+		assert.equal(snap.planSpine, 1);
+		assert.equal(snap.engine, "system");
+		assert.equal(snap.fallback, true);
+		assert.equal(r.notes[r.notes.length - 1], "Paused at the end of the chapter.");
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "system");
+		assert.equal(r.system.last.req.chunk.id, chunkId(1, 0, "a"), "the tap reads the next chapter");
+		assert.equal(r.fb.probes.length, 1, "and probes");
+		stopClean(r);
+	});
+
+	t("r2-OWNER-U10 iPhone: while the system voice stands in, the controller reports the system engine to Now Playing, also after a resume primes the server voice", () => {
+		const r = fbRig({ mobile: true, os: "ios" });
+		play(r);
+		assert.equal(r.media[r.media.length - 1].engine, "server");
+		r.server.error("network");
+		r.system.start();
+		const from = r.media.length;
+		r.c.userToggle();
+		const primes = r.server.primes;
+		r.c.userToggle();
+		assert.equal(r.server.primes, primes + 1, "primeReturn primes the server voice");
+		r.system.start();
+		const after = r.media.slice(from);
+		assert.ok(after.length > 0);
+		for (const m of after) assert.equal(m.engine, "system", "the media controls never see the server engine during the fallback");
+		assert.equal(after[after.length - 1].status, "playing");
+		stopClean(r);
+	});
+
+	t("r2-OWNER-U11 a locked iPhone whose link failed: paused with the fallback pending, the server voice stays in Now Playing as paused; a lock-screen play an hour later asks OpenRouter", () => {
+		const r = fbRig({ mobile: true, os: "ios" });
+		play(r);
+		hide(true);
+		r.server.error("network");
+		let snap = r.c.snapshot();
+		assert.equal(snap.status, "paused");
+		assert.equal(snap.fallbackPending, true);
+		const m = r.media[r.media.length - 1];
+		assert.equal(m.engine, "server", "the entry keeps the server voice, which iOS lets own Now Playing");
+		assert.equal(m.status, "paused", "with a Play button");
+		clock.tick(3_600_000);
+		assert.equal(r.media[r.media.length - 1], m, "nothing changes the entry while paused");
+		const speaks = r.server.speaks.length;
+		r.c.userToggle();
+		snap = r.c.snapshot();
+		assert.equal(snap.engine, "server");
+		assert.equal(r.server.speaks.length, speaks + 1, "the lock-screen play asks the OpenRouter voice");
+		assert.equal(r.system.speaks.length, 0, "no system speech behind a locked phone");
+		stopClean(r);
+	});
+
+	t("r2-OWNER-U12 iPhone: the phone locks while the system voice stands in: it pauses; on unlock the background Notice; one tap reads on with it", () => {
+		const r = fbRig({ mobile: true, os: "ios" });
+		fallBackNetwork(r);
+		r.system.end();
+		r.system.start();
+		const id = r.system.last.req.chunk.id;
+		hide(true);
+		let snap = r.c.snapshot();
+		assert.equal(snap.status, "paused");
+		assert.equal(snap.pauseReason, "external");
+		assert.equal(r.media[r.media.length - 1].engine, "system", "no Now Playing entry for iOS system speech");
+		hide(false);
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, "Paused while Obsidian was in the background."]);
+		const speaks = r.system.speaks.length;
+		r.c.userToggle();
+		snap = r.c.snapshot();
+		assert.equal(snap.engine, "system");
+		assert.equal(snap.fallback, true);
+		assert.equal(r.system.speaks.length, speaks + 1, "one tap reads on");
+		assert.equal(r.system.last.req.chunk.id, id, "from the sentence it paused in");
+		r.system.start();
+		assert.equal(r.c.snapshot().status, "playing");
+		assert.equal(r.notes.length, 2, "no further Notice");
+		stopClean(r);
+	});
+});

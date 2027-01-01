@@ -527,3 +527,122 @@ describe("fallback with the real engines: review r2 repairs, batch 5", () => {
 		await stopClean(w);
 	});
 });
+
+describe("fallback with the real engines: review r2 repairs, batch 6", () => {
+	/** Utterances with text: the silent unlock of R1 is not one. */
+	function heard(w: World): string[] {
+		return w.synth.spoken.map((u) => u.text).filter((text) => text !== "");
+	}
+
+	/** The clip of the first chunk asked for plays (the clips after it are prefetched). */
+	async function firstClipPlays(w: World): Promise<FakeSink> {
+		await settle();
+		const sink = w.sinks[w.sinks.length - 1];
+		sink.pos = { clipId: sink.clips[0].id, time: 0.2 };
+		sink.events.onTick();
+		await settle();
+		return sink;
+	}
+
+	/** The default unlockSystem hook: unlock the shared real SystemEngine. */
+	function realUnlock(w: World): { asked: number; requestsBefore: number } {
+		const hooks = w.rig.deps.fallback;
+		if (!hooks) throw new Error("no fallback hooks");
+		const count = { asked: 0, requestsBefore: -1 };
+		hooks.unlockSystem = (): void => {
+			count.asked++;
+			if (count.requestsBefore < 0) count.requestsBefore = speechCalls(w).length;
+			w.sys.unlock();
+		};
+		return count;
+	}
+
+	t("r2-OWNER-U6 a reload in place during a fallback: the new session asks the real HttpEngine first; still down, the system voice with no second Notice; back up, the server voice", async () => {
+		let offline = true;
+		const w = world({ answer: (req) => (offline ? Promise.reject(new Error("offline")) : Promise.resolve(speech(req))) });
+		w.c.userToggle();
+		await settle();
+		assert.equal(heard(w).length, 1);
+		w.synth.start();
+		assert.deepEqual(w.rig.notes, [NOTICE_NETWORK]);
+		let asked = speechCalls(w).length;
+		w.c.suspend();
+		w.c.resume();
+		await settle();
+		clock.tick(500);
+		await settle();
+		assert.equal(speechCalls(w).length, asked + 1, "the reloaded session asks the OpenRouter voice first");
+		assert.equal(w.c.snapshot().engine, "system", "the link is still down: the system voice");
+		assert.equal(heard(w).length, 2);
+		w.synth.start();
+		assert.deepEqual(w.rig.notes, [NOTICE_NETWORK], "no second Notice after the reload");
+		offline = false;
+		asked = speechCalls(w).length;
+		w.c.suspend();
+		w.c.resume();
+		await settle();
+		assert.ok(speechCalls(w).length > asked);
+		const sink = await firstClipPlays(w);
+		assert.ok(sink.clips[0].id.startsWith("0:b0:0:"), "the reload reads on from the sentence it stood in");
+		const snap = w.c.snapshot();
+		assert.equal(snap.engine, "server", "the link is back: the reloaded session reads with the server voice");
+		assert.equal(snap.fallback, false);
+		assert.equal(snap.status, "playing");
+		await stopClean(w);
+	});
+
+	t("r2-OWNER-U8 iPhone, first play after Obsidian opens: one silent unlock before the OpenRouter clip, which plays on; Now Playing shows the OpenRouter voice", async () => {
+		const w = world({ ios: true });
+		const count = realUnlock(w);
+		w.c.userToggle();
+		assert.equal(count.asked, 1);
+		assert.equal(count.requestsBefore, 0, "the unlock comes before the OpenRouter request");
+		const silent = w.synth.spoken.filter((u) => u.text === "");
+		assert.equal(silent.length, 1, "one empty utterance inside the tap");
+		assert.equal(silent[0].volume, 0);
+		const sink = await firstClipPlays(w);
+		const from = sink.calls.length;
+		// The silent utterance starts and ends while the clip plays: it reaches no session.
+		silent[0].onstart?.({});
+		w.synth.end(silent[0]);
+		await settle();
+		clock.tick(2000);
+		await settle();
+		assert.deepEqual(sink.calls.slice(from).filter((c) => c === "pause" || c === "reset"), [], "nothing stops the OpenRouter audio");
+		const snap = w.c.snapshot();
+		assert.equal(snap.engine, "server");
+		assert.equal(snap.status, "playing");
+		assert.equal(snap.fallback, false);
+		assert.deepEqual(heard(w), []);
+		assert.deepEqual(w.rig.notes, []);
+		const m = w.rig.media[w.rig.media.length - 1];
+		assert.equal(m.engine, "server", "Now Playing shows the OpenRouter voice");
+		assert.equal(m.status, "playing");
+		await stopClean(w);
+	});
+
+	t("r2-OWNER-U9 iPhone, mobile data drops while onLine still says true: the next request fails and the system voice reads the next sentence at once, outside the tap", async () => {
+		let n = 0;
+		const w = world({
+			ios: true,
+			answer: (req) => (++n === 1 ? Promise.resolve(speech(req)) : Promise.reject(new Error("The network connection was lost."))),
+		});
+		realUnlock(w);
+		w.c.userToggle();
+		await serverPlays(w);
+		assert.equal(w.c.snapshot().engine, "server");
+		const sink = w.sinks[w.sinks.length - 1];
+		const start = clock.now;
+		sink.events.onClipEnd(sink.clips[0].id);
+		await settle();
+		assert.equal(clock.now, start, "no wait: a rejected request falls back at once");
+		assert.deepEqual(heard(w), [SENTENCES[1]], "the system voice reads the next sentence without a tap");
+		w.synth.start();
+		assert.deepEqual(w.rig.notes, [NOTICE_NETWORK]);
+		const snap = w.c.snapshot();
+		assert.equal(snap.engine, "system");
+		assert.equal(snap.status, "playing");
+		assert.equal(snap.fallback, true);
+		await stopClean(w);
+	});
+});
