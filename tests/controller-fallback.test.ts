@@ -6,7 +6,7 @@ import { defaultFallbackHooks } from "../tts/engines";
 import { playSample } from "../tts/sample";
 import { clock, fakeDocument } from "./helpers/controller-env";
 import {
-	FakeEngine, FakeUi, chunkId, flush, makeRig, makeSpines, type Rig,
+	FakeEngine, FakeUi, chunkId, flush, keyEvent, makeRig, makeSpines, type Rig,
 } from "./helpers/controller-world";
 import type { TtsError, TtsErrorKind, VoiceSource } from "../tts/types";
 
@@ -3544,6 +3544,111 @@ describe("fallback: review r3 repairs, batch 1", () => {
 		listen(250);
 		assert.equal(r.device.data.rate, 1.9, "the step starts at the top of the shown range, 2");
 		assert.deepEqual(r.system.rates, [1.9]);
+		stopClean(r);
+	});
+});
+
+/* ── Review r3 repairs, batch 2 ───────────────────────────────────────── */
+
+describe("fallback: review r3 repairs, batch 2", () => {
+	/** A phone: play on the shown page, hide it, and let the server voice wait for its second chunk. */
+	function hiddenStall(): FbRig {
+		const r = fbRig({ mobile: true });
+		play(r);
+		hide(true);
+		r.server.end();
+		r.server.stall(true);
+		return r;
+	}
+
+	/** A play session on an engine of the given source and speed range, at a saved speed. */
+	function reading(source: VoiceSource, rate: number, range: { min: number; max: number }, opts: { mobile?: boolean; os?: "mac" | "ios" } = {}): FbRig & { engine: FakeEngine } {
+		const r = fbRig({ source, ...opts });
+		const engine = source === "system" ? new FakeEngine("system") : r.server;
+		engine.capsValue = { ...engine.capsValue, rate: range };
+		r.engineRef.current = r.engine = engine;
+		r.device.data.rate = rate;
+		r.c.userToggle();
+		engine.start();
+		return { ...r, engine };
+	}
+
+	t("r3-CODE-U2 M1 hidden phone: after a watchdog that did nothing, pause and play on the lock screen; the new stall waits too, not pending", () => {
+		const r = hiddenStall();
+		listen(stallLimit(r) + 1000);
+		assert.equal(r.c.snapshot().fallbackPending, false);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().status, "paused");
+		const speaks = r.server.speaks.length;
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server", "play on the lock screen asks the server voice");
+		assert.equal(r.server.speaks.length, speaks + 1);
+		r.server.stall(true);
+		const stops = r.server.stops;
+		listen(stallLimit(r) + 5000);
+		const snap = r.c.snapshot();
+		assert.equal(snap.status, "loading", "still waiting for the first clip after play, not paused");
+		assert.equal(snap.stalled, true, "the spinner stays");
+		assert.equal(snap.fallbackPending, false, "the new watchdog does nothing behind the hidden page too");
+		assert.equal(snap.fallback, false);
+		assert.equal(r.system.speaks.length, 0);
+		assert.equal(r.server.stops, stops, "the waiting request is not stopped");
+		r.server.start();
+		assert.equal(r.c.snapshot().status, "playing");
+		assert.equal(r.c.snapshot().stalled, false);
+		assert.equal(r.c.snapshot().engine, "server", "the late clip reads on");
+		assert.deepEqual(r.notes, []);
+		stopClean(r);
+	});
+
+	t("r3-CODE-U3 M3 source system on an iPhone that reads 0.5 to 2, paused at a saved 2.5: Slow down saves 1.9 and play reads at 1.9", () => {
+		const r = reading("system", 2.5, { min: 0.5, max: 2 }, { mobile: true, os: "ios" });
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().status, "paused");
+		r.c.userNudgeRate(-1);
+		listen(250);
+		assert.equal(r.device.data.rate, 1.9, "the first Slow down steps down from the heard 2");
+		assert.equal(r.c.snapshot().status, "paused", "a press does not start a paused session");
+		r.c.userToggle();
+		r.engine.start();
+		assert.equal(r.c.snapshot().status, "playing");
+		assert.equal(r.engine.last.req.rate, 1.9, "play reads at the new speed");
+		stopClean(r);
+	});
+
+	t("r3-CODE-U4 M3 source local, an engine that reads 0.5 to 2, saved 2.5: Slow down saves 1.9 and is heard at 1.9; Speed up from 2.5 saves nothing", () => {
+		const r = reading("local", 2.5, { min: 0.5, max: 2 });
+		assert.equal(r.engine.last.req.rate, 2, "the engine reads the saved 2.5 at 2");
+		const speaks = r.engine.speaks.length;
+		r.c.userNudgeRate(1);
+		listen(250);
+		assert.equal(r.device.data.rate, 2.5, "Speed up at the top of the heard range saves nothing");
+		assert.deepEqual(r.engine.rates, []);
+		assert.equal(r.engine.speaks.length, speaks, "and restarts nothing");
+		r.c.userNudgeRate(-1);
+		listen(250);
+		assert.equal(r.device.data.rate, 1.9);
+		assert.deepEqual(r.engine.rates, [1.9]);
+		assert.equal(r.engine.speaks.length, speaks + 1, "the sentence restarts at 1.9");
+		assert.equal(r.engine.last.req.rate, 1.9);
+		assert.equal(r.c.snapshot().fallback, false);
+		stopClean(r);
+	});
+
+	t("r3-CODE-U5 M3 the comma and period keys on an iPhone whose system voice reads 0.5 to 2, saved 2.5: period saves nothing; comma saves 1.9, heard at 1.9", () => {
+		const r = reading("system", 2.5, { min: 0.5, max: 2 }, { mobile: true, os: "ios" });
+		const speaks = r.engine.speaks.length;
+		assert.equal(r.c.handleKey(keyEvent("."), false), true);
+		listen(250);
+		assert.equal(r.device.data.rate, 2.5, "Speed up at the heard top saves nothing");
+		assert.deepEqual(r.engine.rates, []);
+		assert.equal(r.engine.speaks.length, speaks);
+		assert.equal(r.c.handleKey(keyEvent(","), false), true);
+		listen(250);
+		assert.equal(r.device.data.rate, 1.9);
+		assert.deepEqual(r.engine.rates, [1.9]);
+		assert.equal(r.engine.speaks.length, speaks + 1);
+		assert.equal(r.engine.last.req.rate, 1.9);
 		stopClean(r);
 	});
 });
