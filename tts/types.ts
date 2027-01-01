@@ -113,6 +113,8 @@ export interface TtsError {
 	/** Plain text that is safe to show. Never holds a key, a header or the request text. */
 	message: string;
 	status?: number;
+	/** A daily free limit: it does not clear within this play session. */
+	daily?: true;
 }
 
 export type SetupReason = "unsupported" | "no-voices" | "no-key" | "no-endpoint" | "bad-endpoint" | "no-model";
@@ -422,6 +424,36 @@ export interface EngineEnv {
 	settings(): ReadAloudSettings;
 	device: DeviceStore;
 	platform: PlatformInfo;
+}
+
+/* ── Fallback to the system voice ─────────────────────────────────────────── */
+
+/** ok: the service answered (any HTTP status). down: no answer arrived. */
+export type ProbeResult = "ok" | "down";
+
+/** A reachability check that costs no speech request. `done` never rejects. */
+export interface SourceProbe {
+	done: Promise<ProbeResult>;
+	/** Resolves `done` with "down" at once; a late answer is dropped. */
+	cancel(): void;
+}
+
+/** What the controller needs to fall back to the system voice. Default: engines.defaultFallbackHooks(). */
+export interface FallbackHooks {
+	/** False only when the platform says the device is offline. */
+	online(): boolean;
+	/** Calls `fn` on the window's "online" event. Returns the function that removes the listener. */
+	onOnline(fn: () => void): () => void;
+	/** The device has speech synthesis. */
+	systemUsable(): boolean;
+	/** The shared system engine of the window; null without speech synthesis. */
+	system(env: EngineEnv): TtsEngine | null;
+	/** Null when the current voice source has no fallback. */
+	probe(env: EngineEnv): SourceProbe | null;
+	/** Changes when the key, the secret behind it or the model changes. Never holds the key. */
+	configKey(env: EngineEnv): string;
+	/** Lets the system voice speak later outside a tap (iPhone, iPad). Call inside the play gesture. */
+	unlockSystem(env: EngineEnv): void;
 }
 
 /* ── Reader view ↔ controller ─────────────────────────────────────────────── */

@@ -916,7 +916,7 @@ export class HttpEngine implements TtsEngine {
 				continue;
 			}
 			if (status === 429) {
-				if (dailyLimit(message)) return { error: makeError("rate", message, texts, status, MSG_DAILY, secrets) };
+				if (dailyLimit(message)) return { error: { ...makeError("rate", message, texts, status, MSG_DAILY, secrets), daily: true } };
 				if (!triedRate) {
 					triedRate = true;
 					if (!live()) return { abandoned: true };

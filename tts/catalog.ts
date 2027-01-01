@@ -13,6 +13,8 @@ import type {
 const SPEECH_MODELS_URL = "https://openrouter.ai/api/v1/audio/speech/models";
 const MODELS_URL = "https://openrouter.ai/api/v1/models?output_modalities=speech";
 const OPENROUTER_SPEECH_URL = "https://openrouter.ai/api/v1/audio/speech";
+/** Answers without a key (401), so a request with no key shows that the service can be reached. */
+export const OPENROUTER_PROBE_URL = "https://openrouter.ai/api/v1/key";
 const CACHE_KEY = "openrouter-models";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 15000;

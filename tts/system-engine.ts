@@ -4,7 +4,7 @@
 import { Notice } from "obsidian";
 import {
 	CHARS_PER_SECOND,
-	type ChunkPolicy, type EngineAvailability, type EngineCaps, type EngineEnv, type PausePoint,
+	type ChunkPolicy, type EngineAvailability, type EngineCaps, type EngineEnv, type PausePoint, type PlatformInfo,
 	type SpeakCallbacks, type SpeakRequest, type TtsEngine, type TtsError,
 } from "./types";
 import { chooseSystemVoice, primaryLanguage, toVoiceInfo, type SystemVoiceInfo } from "./voices";
@@ -43,6 +43,14 @@ const START_TRIES = 3;
 const VOICE_WAIT_MS = 2000;
 // An utterance of ours that ended this recently explains synth.speaking on its own.
 const OWN_END_GRACE_MS = 250;
+
+/** iPhone and iPad: one silent utterance inside the play tap lets a later fallback speak outside a tap. */
+const IOS_FALLBACK_UNLOCK = true;
+
+/** The platform gate of SystemEngine.unlock(): only iOS, and only while the feature is on. */
+export function unlockWanted(enabled: boolean, os: PlatformInfo["os"]): boolean {
+	return enabled && os === "ios";
+}
 
 const MSG_NO_START = "System speech did not start. Check that Obsidian is not muted.";
 const MSG_STOPPED = "System speech stopped responding.";
@@ -107,6 +115,8 @@ export class SystemEngine implements TtsEngine {
 	private longWait = true;
 	private lastOwnEnd = -Infinity;
 	private disposed = false;
+	/** unlock() has spoken its silent utterance in this window. */
+	private unlocked = false;
 	private latestToken = -1;
 	private voiceWaiters: (() => void)[] = [];
 	/** When each primary language without a voice was last mentioned. */
@@ -124,6 +134,23 @@ export class SystemEngine implements TtsEngine {
 
 	prime(): void {
 		// Speaking synchronously inside the gesture is what iOS needs; no prime utterance (MOB M4).
+	}
+
+	/** WebKit lets speechSynthesis speak outside a gesture only after one speak() inside a gesture.
+	 *  Speaks one silent, empty utterance, at most once for this engine. No callbacks, no timers. */
+	unlock(): void {
+		const backend = this.backend;
+		if (!backend || this.disposed || this.unlocked || this.cur) return;
+		if (!unlockWanted(IOS_FALLBACK_UNLOCK, this.env.platform.os)) return;
+		try {
+			if (backend.synth.speaking || backend.synth.paused) return;
+			const utt = backend.createUtterance("");
+			utt.volume = 0;
+			backend.synth.speak(utt);
+			this.unlocked = true;
+		} catch {
+			// The unlock is a best effort; reading still works inside a tap.
+		}
 	}
 
 	async availability(): Promise<EngineAvailability> {

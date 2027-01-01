@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SystemEngine, type SpeechBackend } from "../tts/system-engine";
+import { SystemEngine, unlockWanted, type SpeechBackend } from "../tts/system-engine";
 import type { DeviceSettings, DeviceStore, EngineEnv, PlatformInfo, SpeakCallbacks, SpeechChunk, TtsError } from "../tts/types";
 import { DEFAULT_DEVICE, DEFAULT_READ_ALOUD } from "../tts/types";
 
@@ -727,4 +727,93 @@ test("no voices: a synthesis error reports setup, not engine", () => {
 	engine.speak({ chunk: chunk(TEXT), fromChar: 0, rate: 1, volume: 0, token: 91 }, r.cb);
 	synth.error("synthesis-failed");
 	assert.deepEqual(r.events[r.events.length - 1].slice(0, 3), ["error", 91, "setup"]);
+});
+
+/* ── R1: unlock for the fallback on iPhone and iPad ───────────────────── */
+
+const IOS: PlatformInfo = { os: "ios", mobile: true, phone: true };
+
+test("R1: unlock on iOS speaks one silent empty utterance with no callbacks and sets no timer", () => {
+	const { synth, engine, clock } = setup(IOS);
+	engine.unlock();
+	assert.equal(synth.spoken.length, 1);
+	const u = synth.last;
+	assert.equal(u.text, "");
+	assert.equal(u.volume, 0);
+	assert.equal(u.onstart, null);
+	assert.equal(u.onend, null);
+	assert.equal(u.onerror, null);
+	assert.equal(u.onboundary, null);
+	assert.equal(synth.cancels, 0);
+	assert.equal(clock.timers.size, 0);
+});
+
+test("R1: a second unlock does nothing", () => {
+	const { synth, engine } = setup(IOS);
+	engine.unlock();
+	synth.end();
+	engine.unlock();
+	assert.equal(synth.spoken.length, 1);
+});
+
+test("R1: unlock does nothing on macOS, Windows, Linux or Android", () => {
+	for (const os of ["mac", "win", "linux", "android"] as const) {
+		const { synth, engine } = setup({ os, mobile: os === "android", phone: os === "android" });
+		engine.unlock();
+		assert.equal(synth.spoken.length, 0, os);
+	}
+});
+
+test("R1: the gate needs the feature on and iOS", () => {
+	assert.equal(unlockWanted(true, "ios"), true);
+	assert.equal(unlockWanted(false, "ios"), false);
+	for (const os of ["mac", "win", "linux", "android"] as const) assert.equal(unlockWanted(true, os), false, os);
+});
+
+test("R1: unlock does nothing while an utterance is current or the synth is speaking or paused", () => {
+	const a = setup(IOS);
+	a.engine.speak({ chunk: chunk(TEXT), fromChar: 0, rate: 1, volume: 1, token: 1 }, recorder().cb);
+	a.engine.unlock();
+	assert.equal(a.synth.spoken.length, 1);
+	assert.equal(a.synth.last.text, TEXT);
+
+	const b = setup(IOS);
+	b.synth.speaking = true;
+	b.engine.unlock();
+	assert.equal(b.synth.spoken.length, 0);
+	b.synth.speaking = false;
+	b.synth.paused = true;
+	b.engine.unlock();
+	assert.equal(b.synth.spoken.length, 0);
+	b.synth.paused = false;
+	b.engine.unlock();
+	assert.equal(b.synth.spoken.length, 1);
+});
+
+test("R1: unlock does nothing after dispose, and a synth that throws is ignored", () => {
+	const a = setup(IOS);
+	a.engine.dispose();
+	a.engine.unlock();
+	assert.equal(a.synth.spoken.length, 0);
+
+	const b = setup(IOS);
+	b.synth.speak = () => { throw new Error("refused"); };
+	assert.doesNotThrow(() => b.engine.unlock());
+});
+
+test("R1: speak right after an unlock speaks normally", () => {
+	for (const ended of [true, false]) {
+		const { synth, engine } = setup(IOS);
+		engine.unlock();
+		if (ended) synth.end();
+		const { cb, events } = recorder();
+		engine.speak({ chunk: chunk(TEXT), fromChar: 0, rate: 1, volume: 1, token: 3 }, cb);
+		assert.equal(synth.spoken.length, 2);
+		assert.equal(synth.last.text, TEXT);
+		assert.equal(synth.cancels, ended ? 0 : 1);
+		synth.start();
+		synth.word(0, 6);
+		synth.end();
+		assert.deepEqual(events, [["start", 3], ["word", 3, 0, 6], ["end", 3]]);
+	}
 });

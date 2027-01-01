@@ -1821,3 +1821,22 @@ test("RC2-LOGIC-4: a short Chinese chunk inside the server's message is removed"
 	const m = d.errors[0]?.message ?? "";
 	assert.ok(!m.includes("第一章"), m);
 });
+
+test("F4: a daily free limit marks its error daily; a per-minute limit that stays refused does not", async () => {
+	const daily = world({ answer: () => json({ error: { message: "Rate limit exceeded: free-models-per-day." } }, 429) });
+	const a = await oneClip(daily);
+	assert.equal(a.d.errors[0].kind, "rate");
+	assert.equal(a.d.errors[0].daily, true);
+
+	const minute = world({ answer: () => json({ error: { message: "Rate limit exceeded: free-models-per-min." } }, 429, { "Retry-After": "2" }) });
+	const d = new Driver(minute, CHUNKS);
+	d.speak(0, 0, false);
+	await flush();
+	minute.clock.advance(2000);
+	await flush();
+	assert.equal(minute.calls.length, 2);
+	assert.equal(d.errors.length, 1);
+	assert.equal(d.errors[0].kind, "rate");
+	assert.equal(d.errors[0].daily, undefined);
+	assert.equal("daily" in d.errors[0], false);
+});

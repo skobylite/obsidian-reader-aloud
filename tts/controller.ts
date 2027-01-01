@@ -6,7 +6,7 @@
 import { Component, Notice } from "obsidian";
 import type { EpubBook } from "../epub";
 import { cachedOpenRouterModels, findModel, hourlyCostLabel, resolveProfile } from "./catalog";
-import { resolveEngine as defaultResolveEngine, disposeEngines } from "./engines";
+import { defaultFallbackHooks, resolveEngine as defaultResolveEngine, disposeEngines } from "./engines";
 import { blocksFor, firstRect, positionOf, rangeOf } from "./extract";
 import { HighlightPainter, disposeHighlightPainter, highlightPainter } from "./highlight";
 import { deviceStore, disposeDeviceStore, platformInfo } from "./device";
@@ -20,7 +20,7 @@ import {
 import {
 	CHARS_PER_SECOND, RATE_MAX, RATE_MIN,
 	type BlockDom, type BlockInfo, type DetachReason, type DeviceStore, type EngineEnv, type EngineKind,
-	type PlatformInfo, type PlayerActions, type PlayerState, type PlayerStatus, type ReadAloudHost,
+	type FallbackHooks, type PlatformInfo, type PlayerActions, type PlayerState, type PlayerStatus, type ReadAloudHost,
 	type ReadAloudSettings, type ReadAloudViewHooks, type SetupReason, type SleepChoice, type SpeakCallbacks,
 	type SpeechChunk, type TextPos, type TtsEngine, type TtsError, type VoiceSource,
 } from "./types";
@@ -57,6 +57,8 @@ export interface ControllerDeps {
 	wakeLock(): boolean;
 	/** Default: sample.stopSample. */
 	stopSample(): void;
+	/** Fallback to the system voice. Default: engines.defaultFallbackHooks(). */
+	fallback: FallbackHooks;
 }
 
 export interface SetupProblem {
@@ -354,6 +356,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			voicePicker: deps.voicePicker ?? defaultVoicePicker,
 			wakeLock: deps.wakeLock ?? hasWakeLock,
 			stopSample: deps.stopSample ?? stopSample,
+			fallback: deps.fallback ?? defaultFallbackHooks(),
 		};
 		this.env = {
 			app: host.app,
