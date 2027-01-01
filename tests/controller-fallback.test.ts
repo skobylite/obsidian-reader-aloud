@@ -4609,3 +4609,63 @@ describe("h1 the fallback resets that a key or source change makes", () => {
 		stopClean(r);
 	});
 });
+
+describe("h1 batch 2: a secret changed and changed back outside a fallback", () => {
+	/** A probe finds the server voice after 60 s of listening; it reads again at the end of the system sentence. */
+	async function returnNow(r: FbRig): Promise<void> {
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+	}
+
+	// h1-OWNER-U2: the secret alone changes under the same secret id, which sends no event. A setting outside
+	// the config key that the listener changes while the new secret holds makes the controller read it; the
+	// secret pasted back before the next failure then still counts as a change (O1).
+	t("h1-OWNER-U2 network Notice, a return, the secret pasted under the same id, a system voice change, the secret back, the same failure: its text shows again", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		await returnNow(r);
+		r.fb.config = "key-1-pasted-again";
+		r.device.update({ systemVoices: { en: { name: "Daniel", lang: "en-GB" } } });
+		assert.equal(r.c.snapshot().engine, "server");
+		r.fb.config = "key-1";
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	t("h1-OWNER-U2 network Notice, a return, the secret pasted under the same id, a voices change, the secret back, the same failure: its text shows again", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		await returnNow(r);
+		r.fb.config = "key-1-pasted-again";
+		r.host.settingsValue.openrouterVoices = { ...(r.host.settingsValue.openrouterVoices ?? {}), en: "x" };
+		r.c.settingsChanged();
+		r.server.start();
+		r.fb.config = "key-1";
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	// The control: the system voice change alone is not part of the config key and forgets nothing (O2).
+	t("h1-OWNER-U2 network Notice, a return, a system voice change alone, the same failure: nothing more", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		await returnNow(r);
+		r.device.update({ systemVoices: { en: { name: "Daniel", lang: "en-GB" } } });
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+		stopClean(r);
+	});
+});
