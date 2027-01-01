@@ -4096,3 +4096,49 @@ describe("fallback: review r4 repairs, batch 1", () => {
 		stopClean(r);
 	});
 });
+
+describe("fallback: review r4 repairs, batch 2", () => {
+	/** The server voice has sent its clip and the next one does not come: the watchdog falls back. */
+	function stallFallBack(r: FbRig): void {
+		r.server.stall(true);
+		listen(stallLimit(r));
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+	}
+
+	/** A probe finds the server voice after 60 s of listening; it reads again at the end of the system sentence. */
+	async function returnNow(r: FbRig): Promise<void> {
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+	}
+
+	// r4-CODE-U3: the stall watchdog as the trigger of a second fallback with the same text in one session.
+	t("r4-CODE-U3 the watchdog twice with a return between, nothing changed: one Notice", async () => {
+		const r = fbRig();
+		play(r);
+		r.server.end();
+		stallFallBack(r);
+		await returnNow(r);
+		stallFallBack(r);
+		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	t("r4-CODE-U3 the watchdog, a return, a model change, the watchdog again: its text shows again", async () => {
+		const r = fbRig();
+		play(r);
+		r.server.end();
+		stallFallBack(r);
+		await returnNow(r);
+		r.fb.config = "key-1-other-model";
+		r.host.settingsValue.openrouterModel = "other/model";
+		r.c.settingsChanged();
+		r.server.start();
+		stallFallBack(r);
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_NETWORK]);
+		stopClean(r);
+	});
+});
