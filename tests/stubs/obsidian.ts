@@ -145,8 +145,12 @@ export class Modal {
 	close(): void {}
 }
 
+/** Every request handed to requestUrl, so a test can check what Obsidian's transport would send. */
+export const requestUrlLog: unknown[] = [];
+
 /** Tests that need HTTP inject their own transport; this default always fails. */
-export function requestUrl(_request: unknown): Promise<never> {
+export function requestUrl(request: unknown): Promise<never> {
+	requestUrlLog.push(request);
 	return Promise.reject(new Error("requestUrl is not available in unit tests"));
 }
 

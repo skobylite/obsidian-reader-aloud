@@ -11,6 +11,7 @@ import type {
 	DeviceSettings, DeviceStore, EngineEnv, HttpRequest, HttpResponse, PlatformInfo, ReadAloudSettings, Transport, VoiceSource,
 } from "../tts/types";
 import { DEFAULT_DEVICE, DEFAULT_READ_ALOUD } from "../tts/types";
+import { requestUrlLog } from "./stubs/obsidian";
 
 const TEST_KEY = "test-key-not-real";
 const g = globalThis as unknown as Record<string, unknown>;
@@ -149,21 +150,24 @@ test("online is false only when navigator.onLine is false", () => {
 
 interface FakeUtt { text: string; volume: number }
 
-function installSpeech(): { spoken: FakeUtt[]; remove(): void } {
+function installSpeech(): { spoken: FakeUtt[]; listeners: string[]; remove(): void } {
 	const spoken: FakeUtt[] = [];
+	/** A new SystemEngine listens for voiceschanged: one entry for each engine made. */
+	const listeners: string[] = [];
 	const synth = {
 		speaking: false,
 		paused: false,
 		speak: (u: FakeUtt) => { spoken.push(u); },
 		cancel: () => undefined,
 		getVoices: () => [],
-		addEventListener: () => undefined,
+		addEventListener: (type: string) => { listeners.push(type); },
 		removeEventListener: () => undefined,
 	};
 	g.speechSynthesis = synth;
 	g.SpeechSynthesisUtterance = function (this: FakeUtt, text: string) { this.text = text; this.volume = 1; };
 	return {
 		spoken,
+		listeners,
 		remove: () => {
 			delete g.speechSynthesis;
 			delete g.SpeechSynthesisUtterance;
@@ -217,6 +221,25 @@ test("R1: unlockSystem speaks nothing on a computer", () => {
 	try {
 		defaultFallbackHooks().unlockSystem(env({ source: "openrouter" }).env);
 		assert.equal(speech.spoken.length, 0);
+	} finally {
+		speech.remove();
+	}
+});
+
+test("SAFE-U2: unlockSystem makes no system engine on a computer or Android; on iOS it makes the shared one", () => {
+	const speech = installSpeech();
+	try {
+		const hooks = defaultFallbackHooks();
+		for (const platform of [
+			{ os: "mac", mobile: false, phone: false }, { os: "win", mobile: false, phone: false },
+			{ os: "linux", mobile: false, phone: false }, { os: "android", mobile: true, phone: true },
+		] as const) {
+			hooks.unlockSystem(env({ source: "openrouter", platform }).env);
+			assert.deepEqual(speech.listeners, [], platform.os);
+		}
+		hooks.unlockSystem(env({ source: "openrouter", platform: { os: "ios", mobile: true, phone: true } }).env);
+		assert.deepEqual(speech.listeners, ["voiceschanged"]);
+		assert.equal(speech.spoken.length, 1);
 	} finally {
 		speech.remove();
 	}
@@ -282,6 +305,17 @@ test("F2: the probe hook is null for sources without a fallback", async () => {
 	const probe = hooks.probe(env({ source: "openrouter", keyId: "or", secrets: { or: TEST_KEY } }).env);
 	assert.ok(probe);
 	assert.equal(await probe.done, "down");
+});
+
+test("SAFE-U3: through Obsidian's own transport the probe hands requestUrl a bare GET: no header, no body, no key", async () => {
+	requestUrlLog.splice(0);
+	const probe = defaultFallbackHooks().probe(env({ source: "openrouter", keyId: "or", secrets: { or: TEST_KEY } }).env);
+	assert.ok(probe);
+	assert.equal(await probe.done, "down");
+	assert.deepEqual(requestUrlLog, [
+		{ url: OPENROUTER_PROBE_URL, method: "GET", headers: undefined, body: undefined, contentType: undefined, throw: false },
+	]);
+	assert.equal(JSON.stringify(requestUrlLog).indexOf(TEST_KEY), -1);
 });
 
 /* ── F3: the config key ───────────────────────────────────────────────── */

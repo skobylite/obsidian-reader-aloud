@@ -1433,6 +1433,32 @@ describe("fallback: review repairs", () => {
 		stopClean(r);
 	});
 
+	t("LIFE-U3 a stall, then a skip that waits for its spine item to load: the watchdog leaves the move alone", async () => {
+		const r = fbRig();
+		r.host.settingsValue.skipSeconds = 3;
+		toSecondChunk(r);
+		r.server.stall(true);
+		listen(5000);
+		// The pane no longer shows spine 0: a skip to a place without audio must load it first.
+		let release: (() => void) | null = null;
+		r.host.mounted = [];
+		r.host.spineRoot = (spine) => new Promise((resolve) => { release = () => resolve(r.host.root(spine)); });
+		const speaks = r.server.speaks.length;
+		const was = r.server.last.req.chunk.id;
+		r.c.userSkip(1);
+		listen(350);
+		assert.ok(release, "the skip waits for its spine item");
+		assert.equal(r.server.speaks.length, speaks);
+		listen(20_000);
+		assert.equal(r.system.speaks.length, 0, "no fallback while the move loads");
+		assert.equal(r.c.snapshot().fallback, false);
+		(release as () => void)();
+		await flush();
+		assert.equal(r.server.speaks.length, speaks + 1, "the server voice reads at the skip target");
+		assert.notEqual(placeOf(r.server.last.req.chunk.id), placeOf(was));
+		stopClean(r);
+	});
+
 	t("TEST-6 parking a fallback on a hidden phone cancels the probe in flight", () => {
 		const r = fbRig({ mobile: true });
 		fallBackNetwork(r);

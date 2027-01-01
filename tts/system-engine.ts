@@ -140,7 +140,8 @@ export class SystemEngine implements TtsEngine {
 	 *  Speaks one silent, empty utterance, at most once for this engine. No callbacks, no timers. */
 	unlock(): void {
 		const backend = this.backend;
-		if (!backend || this.disposed || this.unlocked || this.cur) return;
+		// Not in the settle wait after our own cancel: a speak() that soon may never start.
+		if (!backend || this.disposed || this.unlocked || this.cur || this.settle) return;
 		if (!unlockWanted(IOS_FALLBACK_UNLOCK, this.env.platform.os)) return;
 		try {
 			if (backend.synth.speaking || backend.synth.paused) return;

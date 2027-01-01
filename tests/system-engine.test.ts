@@ -828,3 +828,43 @@ test("R1: unlock does nothing while an utterance is current and the synth is idl
 	engine.unlock();
 	assert.equal(synth.spoken.length, spoken, "no empty utterance over the settle wait");
 });
+
+test("SAFE-U1: unlock does nothing while the settle wait after a stop is open, and unlocks once it has ended", () => {
+	const { synth, engine, clock } = setup(IOS);
+	synth.asyncCancel = true;
+	engine.speak({ chunk: chunk(TEXT), fromChar: 0, rate: 1, volume: 1, token: 1 }, recorder().cb);
+	synth.start();
+	engine.stop();
+	assert.equal(synth.speaking, false, "our cancel left the synth idle");
+	engine.unlock();
+	assert.equal(synth.spoken.length, 1, "no empty utterance right after our cancel");
+	clock.advance(300);
+	engine.unlock();
+	assert.equal(synth.spoken.length, 2);
+	assert.equal(synth.last.text, "");
+});
+
+test("LIFE-U2: after stop(), the stopped utterance's late end, words and errors give no callback", async () => {
+	for (const late of ["end", "error", "word", "cancel"] as const) {
+		const { clock, synth, engine } = setup();
+		synth.asyncCancel = true;
+		const { cb, events } = recorder();
+		engine.speak({ chunk: chunk(TEXT), fromChar: 0, rate: 1, volume: 1, token: 8 }, cb);
+		const u = synth.last;
+		synth.start();
+		engine.stop();
+		if (late === "end") u.onend?.({});
+		else if (late === "error") u.onerror?.({ error: "network" });
+		else if (late === "word") u.onboundary?.({ name: "word", charIndex: 7, charLength: 4 });
+		else synth.deliverLate();
+		clock.advance(20000);
+		assert.deepEqual(events, [["start", 8]], late);
+	}
+	// A chunk with nothing audible reports its end outside speak(): a stop before that drops it too.
+	const { engine } = setup();
+	const { cb, events } = recorder();
+	engine.speak({ chunk: chunk("Hi.  "), fromChar: 3, rate: 1, volume: 1, token: 9 }, cb);
+	engine.stop();
+	await Promise.resolve();
+	assert.deepEqual(events, []);
+});

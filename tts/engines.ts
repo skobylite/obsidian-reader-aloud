@@ -140,7 +140,8 @@ export function defaultFallbackHooks(): FallbackHooks {
 			return [id, secretPrint(env, id), env.settings().openrouterModel].join("\n");
 		},
 		unlockSystem: (env) => {
-			fallbackSystem(env)?.unlock();
+			// Only iOS needs the unlock: elsewhere no system engine is made for it.
+			if (env.platform.os === "ios") fallbackSystem(env)?.unlock();
 		},
 	};
 }
