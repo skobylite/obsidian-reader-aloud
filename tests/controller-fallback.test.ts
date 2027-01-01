@@ -6,7 +6,7 @@ import { defaultFallbackHooks } from "../tts/engines";
 import { playSample } from "../tts/sample";
 import { clock, fakeDocument } from "./helpers/controller-env";
 import {
-	FakeEngine, chunkId, flush, makeRig, makeSpines, type Rig,
+	FakeEngine, FakeUi, chunkId, flush, makeRig, makeSpines, type Rig,
 } from "./helpers/controller-world";
 import type { TtsError, TtsErrorKind, VoiceSource } from "../tts/types";
 
@@ -3050,5 +3050,159 @@ describe("fallback: review d1 repairs, batch 2", () => {
 		const heard = skipTargetInFallback(2, 2);
 		assert.notEqual(skipTargetInFallback(2.5, 3), heard, "at 2.5 the same presses land further on");
 		assert.equal(skipTargetInFallback(2.5, 2), heard, "the saved 2.5 is read at 2, so the skip covers 2 s at 2");
+	});
+});
+
+describe("fallback: review d2 repairs, batch 1", () => {
+	/** An iPhone at `rate` whose system voice reads at 2 at most. */
+	function iphoneAt(rate: number): FbRig {
+		const r = fbRig({ mobile: true, os: "ios" });
+		r.device.data.rate = rate;
+		r.system.capsValue = { ...r.system.capsValue, rate: { min: 0.5, max: 2 } };
+		return r;
+	}
+
+	/** A probe that answers ok and the end of the system sentence: the OpenRouter voice returns. */
+	async function returnNow(r: FbRig): Promise<void> {
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+	}
+
+	/** The saved speed after these choices from a speed slider opened on the OpenRouter voice (0.5 to 3). */
+	function afterChoices(saved: number, choices: number[]): number {
+		const r = iphoneAt(saved);
+		fallBackNetwork(r);
+		for (const rate of choices) {
+			r.ui.act.setRate(rate);
+			listen(250);
+		}
+		const rate = r.device.data.rate;
+		stopClean(r);
+		return rate;
+	}
+
+	t("d2-CODE-1 iPhone at 1.5x: speeds above 2 from a slider opened before the fallback keep the saved speed in any order", () => {
+		assert.equal(afterChoices(1.5, [2.8]), 1.5, "2.8 directly");
+		assert.equal(afterChoices(1.5, [2.5, 2.8]), 1.5, "2.5 and then 2.8");
+		assert.equal(afterChoices(1.5, [2.5]), 1.5, "2.5 alone");
+	});
+
+	t("d2-CODE-1 iPhone at 1.5x: a choice of 3 during the fallback changes neither the pill, the sound nor the return speed", async () => {
+		const r = iphoneAt(1.5);
+		fallBackNetwork(r);
+		const speaks = r.system.speaks.length;
+		r.ui.act.setRate(3);
+		listen(250);
+		assert.equal(r.device.data.rate, 1.5, "the saved speed is kept");
+		assert.equal(r.ui.state?.rate, 1.5, "the pill shows what is heard");
+		assert.deepEqual(r.system.rates, []);
+		assert.equal(r.system.speaks.length, speaks, "no restart");
+		await returnNow(r);
+		assert.equal(r.server.last.req.rate, 1.5, "the OpenRouter voice comes back at 1.5");
+		stopClean(r);
+	});
+
+	t("d2-CODE-U1 a slider opened on the OpenRouter voice and used during the fallback: a speed the system voice reads at is saved and heard", async () => {
+		const r = iphoneAt(1.5);
+		fallBackNetwork(r);
+		r.ui.act.setRate(2.8);
+		listen(250);
+		r.ui.act.setRate(1.8);
+		listen(250);
+		assert.equal(r.device.data.rate, 1.8);
+		assert.equal(r.ui.state?.rate, 1.8);
+		assert.equal(r.system.last.req.rate, 1.8, "the system voice restarts at 1.8");
+		r.system.start();
+		await returnNow(r);
+		assert.equal(r.server.last.req.rate, 1.8);
+		stopClean(r);
+	});
+
+	t("d2-CODE-U2 after the return, a speed above 2 is saved and heard again, and the speed menu offers up to 3", async () => {
+		const r = iphoneAt(1.5);
+		fallBackNetwork(r);
+		assert.deepEqual(r.ui.state?.rateRange, { min: 0.5, max: 2 });
+		await returnNow(r);
+		assert.deepEqual(r.ui.state?.rateRange, { min: 0.5, max: 3 }, "a menu opened now offers the OpenRouter voice's speeds");
+		r.server.start();
+		r.ui.act.setRate(2.5);
+		listen(250);
+		assert.equal(r.device.data.rate, 2.5);
+		assert.equal(r.ui.state?.rate, 2.5);
+		assert.deepEqual(r.server.rates, [2.5]);
+		stopClean(r);
+	});
+
+	t("d2-CODE-U3 iPhone at 1.95x: Speed up during the fallback stops at the 2 the system voice reads at, and the return reads at 2", async () => {
+		const r = iphoneAt(1.95);
+		fallBackNetwork(r);
+		r.c.userNudgeRate(1);
+		listen(250);
+		assert.equal(r.device.data.rate, 2, "the saved speed follows what is heard, not 2.05");
+		assert.equal(r.ui.state?.rate, 2);
+		assert.equal(r.system.last.req.rate, 2);
+		r.system.start();
+		const speaks = r.system.speaks.length;
+		r.c.userNudgeRate(1);
+		listen(250);
+		assert.equal(r.device.data.rate, 2, "a second press at the edge changes nothing");
+		assert.equal(r.system.speaks.length, speaks);
+		await returnNow(r);
+		assert.equal(r.server.last.req.rate, 2);
+		stopClean(r);
+	});
+
+	t("d2-CODE-U4 two reader views during a fallback: the reading view shows the heard speed, the other one the saved speed", () => {
+		const r = iphoneAt(2.5);
+		const ui2 = new FakeUi();
+		const other = new ReadAloudController(r.host, { ...r.deps, ui: ui2.make });
+		other.load();
+		made.push(other);
+		fallBackNetwork(r);
+		// A volume change re-renders both pills.
+		r.device.update({ volume: 0.5 });
+		assert.equal(r.ui.state?.rate, 2, "the view that reads shows what the system voice reads at");
+		assert.deepEqual(r.ui.state?.rateRange, { min: 0.5, max: 2 });
+		assert.equal(ui2.state?.rate, 2.5, "the other view has no session: it shows the saved speed");
+		assert.deepEqual(ui2.state?.rateRange, { min: 0.5, max: 3 });
+		stopClean(r);
+	});
+
+	t("d2-CODE-U5 a fallback with no system engine at hand: a press steps the saved speed in the OpenRouter voice's range", () => {
+		const r = fbRig({ mobile: true, os: "ios" });
+		r.device.data.rate = 2.5;
+		r.system.capsValue = { ...r.system.capsValue, rate: { min: 0.5, max: 2 } };
+		// The system voice counts as usable, but none is made when the fallback starts.
+		const hooks = r.deps.fallback;
+		assert.ok(hooks);
+		hooks.system = () => null;
+		play(r);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().fallback, true);
+		assert.equal(r.c.snapshot().engine, "server");
+		r.c.userNudgeRate(1);
+		listen(250);
+		assert.equal(r.device.data.rate, 2.6, "the server voice still reads: its range, not the system voice's 2");
+		assert.equal(r.ui.state?.rate, 2.6);
+		assert.deepEqual(r.server.rates, [2.6]);
+		stopClean(r);
+	});
+
+	t("d2-CODE-U6 d2-TEST-U1 iPhone at 2.5x: choosing the 2 that is heard during the fallback saves 2 with no restart; the return reads at 2", async () => {
+		const r = iphoneAt(2.5);
+		fallBackNetwork(r);
+		const speaks = r.system.speaks.length;
+		r.ui.act.setRate(2);
+		listen(250);
+		assert.equal(r.device.data.rate, 2, "the listener chose 2");
+		assert.equal(r.ui.state?.rate, 2);
+		assert.deepEqual(r.system.rates, [], "the system voice already reads at 2");
+		assert.equal(r.system.speaks.length, speaks, "no restart for nothing");
+		await returnNow(r);
+		assert.equal(r.server.last.req.rate, 2, "the OpenRouter voice comes back at the 2 the listener chose");
+		stopClean(r);
 	});
 });

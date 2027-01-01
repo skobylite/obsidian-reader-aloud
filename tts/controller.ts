@@ -728,9 +728,16 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const s = owner.session;
 		let rate = owner.deps.device.get().rate;
 		if (s && s.fb.on) {
-			// While the system voice stands in, a press steps from the speed the listener hears.
+			// While the system voice stands in, a press steps from the speed the listener hears and stops at its edge.
 			const range = owner.shownRange(s);
 			rate = clamp(rate, range.min, range.max);
+			const next = clamp(rate + direction * 0.1, range.min, range.max);
+			if (next === rate) {
+				owner.render();
+				return;
+			}
+			owner.applyRate(next);
+			return;
 		}
 		owner.applyRate(rate + direction * 0.1);
 	}
@@ -1907,13 +1914,15 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		if (rate !== old) {
 			// The engine reading now gets its own clamp of the saved speed (the system voice of a fallback).
 			const heard = this.clampRate(rate, s ? s.engine : null);
-			// A speed the system voice cannot read at keeps the saved speed for the return.
-			const unheard = !!s && chosen !== s.engine && heard === this.clampRate(old, s.engine);
-			if (!unheard) {
+			const standIn = !!s && chosen !== s.engine;
+			// A speed the system voice cannot read at keeps the saved speed for the return, whatever was chosen before.
+			if (!standIn || heard === rate) {
 				// onDeviceChange runs inside update(): it must not apply the same rate a second time.
 				if (s) this.appliedRate = heard;
 				this.deps.device.update({ rate });
-				if (s && s.engine.setRate(heard) === "restart") this.needRestart(s);
+				// A speed the system voice already reads at needs no restart.
+				const same = standIn && !!s && heard === this.clampRate(old, s.engine);
+				if (s && !same && s.engine.setRate(heard) === "restart") this.needRestart(s);
 			}
 		}
 		this.render();
