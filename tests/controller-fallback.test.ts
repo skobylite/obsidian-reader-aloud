@@ -4669,3 +4669,46 @@ describe("h1 batch 2: a secret changed and changed back outside a fallback", () 
 		stopClean(r);
 	});
 });
+
+describe("h2 a key change during a fallback clears the counted returns", () => {
+	/** A probe finds the server voice after `waitMs` of listening; the server voice reads again, then fails once more. */
+	async function returnAndFailAgain(r: FbRig, waitMs: number): Promise<void> {
+		const probes = r.fb.probes.length;
+		listen(waitMs);
+		assert.equal(r.fb.probes.length, probes + 1, "a probe after the wait");
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		r.server.error("network");
+		r.system.start();
+		assert.equal(r.c.snapshot().engine, "system");
+	}
+
+	t("h2-TEST-1 three network returns, a key change during the fourth fallback, then a network failure: a probe after 60 s and the server voice reads", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		await returnAndFailAgain(r, 60_000);
+		await returnAndFailAgain(r, 120_000);
+		await returnAndFailAgain(r, 240_000);
+		const capped = r.fb.probes.length;
+		listen(480_000);
+		assert.equal(r.fb.probes.length, capped, "three counted returns: no more probes");
+		r.fb.config = "key-2";
+		r.device.update({ openrouterKeyId: "another-key" });
+		assert.equal(r.c.snapshot().engine, "server", "a changed key tries the chosen voice");
+		r.server.start();
+		r.server.error("network");
+		r.system.start();
+		assert.equal(r.c.snapshot().engine, "system");
+		const probes = r.fb.probes.length;
+		listen(60_000);
+		assert.equal(r.fb.probes.length, probes + 1, "the key change cleared the counted returns");
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server", "the chosen voice comes back");
+		stopClean(r);
+	});
+});
