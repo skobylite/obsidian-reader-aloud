@@ -1,6 +1,6 @@
 // reader-aloud: fakes for tests/controller.test.ts. A book of fake blocks, a fake reader view
 // (ReadAloudHost), a fake engine whose callbacks the test fires by hand, a fake device store,
-// a recording painter and player UI.
+// a recording painter and player UI, and fake fallback hooks whose probes the test resolves by hand.
 
 import type { App, Component } from "obsidian";
 import type { ControllerDeps, SetupProblem } from "../../tts/controller";
@@ -9,9 +9,10 @@ import { clock } from "./controller-env";
 import {
 	DEFAULT_DEVICE, DEFAULT_READ_ALOUD,
 	type BlockDom, type ChunkPolicy, type DeviceSettings, type DeviceStore, type EngineAvailability, type EngineCaps,
-	type EngineKind, type HighlightMode, type LastStop, type PausePoint, type PlayerActions, type PlayerState,
-	type ReadAloudHost, type ReadAloudSettings, type ReaderPlace, type SpeakCallbacks, type SpeakRequest,
-	type SpeechChunk, type TtsEngine, type TtsErrorKind,
+	type EngineKind, type FallbackHooks, type HighlightMode, type LastStop, type PausePoint, type PlayerActions,
+	type PlayerState, type ProbeResult, type ReadAloudHost, type ReadAloudSettings, type ReaderPlace,
+	type SourceProbe, type SpeakCallbacks, type SpeakRequest, type SpeechChunk, type TtsEngine, type TtsError,
+	type TtsErrorKind,
 } from "../../tts/types";
 
 export type Book = NonNullable<ReturnType<ReadAloudHost["book"]>>;
@@ -272,6 +273,104 @@ export class FakeEngine implements TtsEngine {
 		this.sounding = false;
 		this.last.cb.onError(token, { kind, message });
 	}
+	/** onError with a whole error object (status, daily). */
+	fail(err: TtsError, token = this.token): void {
+		this.sounding = false;
+		this.last.cb.onError(token, err);
+	}
+}
+
+/* ── Fallback hooks ───────────────────────────────────────────────────── */
+
+/** A probe that the test resolves by hand. */
+export interface FakeProbe extends SourceProbe {
+	resolve(result: ProbeResult): void;
+	/** cancel() was called before it settled. */
+	cancelled: boolean;
+	settled: boolean;
+}
+
+export class FakeFallback {
+	/** What online() returns. */
+	onlineValue = true;
+	/** The system engine of the fallback; null: the device has no speech synthesis. */
+	system: FakeEngine | null = null;
+	probes: FakeProbe[] = [];
+	/** probe() returns null. */
+	noProbe = false;
+	/** What configKey() returns. */
+	config = "key-1";
+	unlocks = 0;
+	/** Every hook call by name, in order. */
+	calls: string[] = [];
+	private listeners = new Set<() => void>();
+
+	/** The browser's "online" event. */
+	goOnline(): void {
+		this.onlineValue = true;
+		for (const fn of Array.from(this.listeners)) fn();
+	}
+
+	get listenerCount(): number { return this.listeners.size; }
+	/** Probes that are neither resolved nor cancelled. */
+	get openProbes(): number { return this.probes.filter((p) => !p.settled).length; }
+	get lastProbe(): FakeProbe {
+		const p = this.probes[this.probes.length - 1];
+		if (!p) throw new Error("no probe was started");
+		return p;
+	}
+
+	hooks(): FallbackHooks {
+		return {
+			online: () => {
+				this.calls.push("online");
+				return this.onlineValue;
+			},
+			onOnline: (fn) => {
+				this.calls.push("onOnline");
+				this.listeners.add(fn);
+				return () => { this.listeners.delete(fn); };
+			},
+			systemUsable: () => {
+				this.calls.push("systemUsable");
+				return this.system !== null;
+			},
+			system: () => {
+				this.calls.push("system");
+				return this.system;
+			},
+			probe: () => {
+				this.calls.push("probe");
+				if (this.noProbe) return null;
+				let settle: (result: ProbeResult) => void = () => undefined;
+				const done = new Promise<ProbeResult>((resolve) => { settle = resolve; });
+				const probe: FakeProbe = {
+					done, cancelled: false, settled: false,
+					resolve: (result) => {
+						if (probe.settled) return;
+						probe.settled = true;
+						settle(result);
+					},
+					cancel: () => {
+						if (probe.settled) return;
+						probe.cancelled = true;
+						probe.settled = true;
+						settle("down");
+					},
+				};
+				this.probes.push(probe);
+				return probe;
+			},
+			configKey: () => {
+				this.calls.push("configKey");
+				return this.config;
+			},
+			unlockSystem: () => {
+				this.calls.push("unlockSystem");
+				this.unlocks++;
+			},
+		};
+	}
 }
 
 /* ── Device store ─────────────────────────────────────────────────────── */
@@ -366,6 +465,10 @@ export interface Rig {
 	wake: { ok: boolean };
 	/** deps.stopSample() calls. */
 	sampleStops: { count: number };
+	/** The fallback hooks. Without `system` the device has no speech synthesis, so nothing falls back. */
+	fb: FakeFallback;
+	/** deps.resolveEngine() calls. */
+	resolves: { count: number };
 }
 
 export function makeRig(opts: {
@@ -377,6 +480,8 @@ export function makeRig(opts: {
 	notes?: string[];
 	mobile?: boolean;
 	os?: "mac" | "ios";
+	/** Give the fallback hooks a system engine. */
+	system?: FakeEngine;
 } = {}): Rig {
 	const host = opts.host ?? new FakeHost(opts.spines ?? makeSpines([4, 1]));
 	const engine = opts.engine ?? new FakeEngine();
@@ -390,8 +495,14 @@ export function makeRig(opts: {
 	const pickers: Array<{ lang: string; onChanged: () => void }> = [];
 	const wake = { ok: true };
 	const sampleStops = { count: 0 };
+	const fb = new FakeFallback();
+	fb.system = opts.system ?? null;
+	const resolves = { count: 0 };
 	const deps: Partial<ControllerDeps> = {
-		resolveEngine: () => engineRef.current,
+		resolveEngine: () => {
+			resolves.count++;
+			return engineRef.current;
+		},
 		device,
 		platform: { os: opts.os ?? (opts.mobile ? "ios" : "mac"), mobile: !!opts.mobile, phone: !!opts.mobile },
 		painter,
@@ -408,8 +519,11 @@ export function makeRig(opts: {
 		stopSample: () => { sampleStops.count++; },
 		// The manual clock: listening time counts elapsed time, not ticks.
 		now: () => clock.now,
+		fallback: fb.hooks(),
 	};
-	return { host, engine, device, painter, ui, notes, engineRef, deps, setups, media, pickers, wake, sampleStops };
+	return {
+		host, engine, device, painter, ui, notes, engineRef, deps, setups, media, pickers, wake, sampleStops, fb, resolves,
+	};
 }
 
 /* ── Keys ─────────────────────────────────────────────────────────────── */

@@ -1,0 +1,1243 @@
+import "./helpers/controller-env";
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import { ReadAloudController, activeReadAloud } from "../tts/controller";
+import { playSample } from "../tts/sample";
+import { clock, fakeDocument } from "./helpers/controller-env";
+import {
+	FakeEngine, chunkId, flush, makeRig, makeSpines, type Rig,
+} from "./helpers/controller-world";
+import type { VoiceSource } from "../tts/types";
+
+// The fallback from the OpenRouter voice to the system voice (design 5.1 to 5.8, lead rulings F1 to F12, R1).
+// The server engine reads with the OpenRouter policy (1000/700): the first chunk after a start is one sentence,
+// the next one merges the rest of spine 0. The system engine reads one sentence per chunk (400/0).
+
+/* ── Rig ──────────────────────────────────────────────────────────────── */
+
+const made: ReadAloudController[] = [];
+
+function controller(rig: Rig): ReadAloudController {
+	const c = new ReadAloudController(rig.host, rig.deps);
+	c.load();
+	made.push(c);
+	return c;
+}
+
+type FbRig = Rig & { c: ReadAloudController; server: FakeEngine; system: FakeEngine };
+
+function fbRig(opts: {
+	source?: VoiceSource; mobile?: boolean; os?: "mac" | "ios"; system?: boolean; estimated?: boolean; spines?: number[];
+} = {}): FbRig {
+	const server = new FakeEngine("server").withHush();
+	server.policyValue = { maxChars: 1000, mergeUpTo: 700 };
+	if (opts.estimated) server.capsValue = { ...server.capsValue, wordEvents: "estimated" };
+	const system = new FakeEngine("system");
+	const rig = makeRig({
+		engine: server, system: opts.system === false ? undefined : system, mobile: opts.mobile, os: opts.os,
+		spines: opts.spines ? makeSpines(opts.spines) : undefined,
+	});
+	rig.device.data.source = opts.source ?? "openrouter";
+	rig.device.data.priceNoticeShown = true;
+	// The one-time screen-lock Notice for system voices on phones is not under test here.
+	rig.device.writeCache("notice:screen-lock", true);
+	return { ...rig, c: controller(rig), server, system };
+}
+
+/** Play from the first sentence and let the server voice start. */
+function play(r: FbRig): void {
+	r.c.userToggle();
+	r.server.start();
+}
+
+/** The server voice reads the second chunk (the rest of spine 0). */
+function toSecondChunk(r: FbRig): void {
+	play(r);
+	r.server.end();
+	r.server.start();
+}
+
+const NOTICE_NETWORK = "Can't reach the OpenRouter voice. Reading with the system voice.";
+const NOTICE_REFUSED = "OpenRouter refused the request. Reading with the system voice.";
+
+/** Fall back with a network error at bind and let the system voice start. */
+function fallBackNetwork(r: FbRig): void {
+	play(r);
+	r.server.error("network");
+	r.system.start();
+}
+
+/** Listening time: tick the clock in whole seconds. */
+function listen(ms: number): void {
+	clock.tick(ms);
+}
+
+/** Stop and check that nothing of the fallback is left: no timer, no open probe. */
+function stopClean(r: FbRig): void {
+	r.c.userStop();
+	assert.equal(r.c.snapshot().status, "idle");
+	assert.equal(clock.pending, 0, "no timer may outlive the session");
+	assert.equal(r.fb.openProbes, 0, "no probe may be left uncancelled");
+}
+
+const cleanups: Array<() => void> = [];
+
+function t(name: string, fn: () => void | Promise<void>): void {
+	test(name, async () => {
+		clock.install();
+		fakeDocument.reset();
+		try {
+			await fn();
+		} finally {
+			for (const c of made.splice(0)) c.unload();
+			for (const undo of cleanups.splice(0).reverse()) undo();
+			clock.uninstall();
+			fakeDocument.reset();
+		}
+	});
+}
+
+/* ── The switch ───────────────────────────────────────────────────────── */
+
+describe("fallback: the switch", () => {
+	t("F1 a network error at bind: the system voice reads that sentence from its start; one Notice at its start", () => {
+		const r = fbRig();
+		r.c.userToggle();
+		const stops = r.server.stops;
+		r.server.error("network");
+		assert.equal(r.server.stops, stops + 1, "the server voice is stopped once");
+		assert.equal(r.system.speaks.length, 1);
+		assert.equal(r.system.last.req.chunk.id, chunkId(0, 0, "a"));
+		assert.equal(r.system.last.req.fromChar, 0);
+		assert.deepEqual(r.notes, [], "no Notice before the system voice starts");
+		const snap = r.c.snapshot();
+		assert.equal(snap.engine, "system");
+		assert.equal(snap.fallback, true);
+		assert.equal(snap.fallbackPending, false);
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+		assert.equal(r.c.snapshot().status, "playing");
+		stopClean(r);
+	});
+
+	t("F2 a failure mid-clip with exact words: the system voice starts at the sentence of the last word", () => {
+		const r = fbRig();
+		toSecondChunk(r);
+		// The second chunk: "X00b…" at 0, "X01a…" at 21. The last word heard is at 25, in "X01a…".
+		r.server.word(25, 29);
+		r.server.error("network");
+		assert.equal(r.system.last.req.chunk.id, chunkId(0, 1, "a"));
+		assert.equal(r.system.last.req.fromChar, 0);
+		stopClean(r);
+	});
+
+	t("F2 with estimated words near a sentence start: the system voice starts at the sentence before", () => {
+		const r = fbRig({ estimated: true });
+		toSecondChunk(r);
+		r.server.word(30, 34);
+		r.server.error("network");
+		assert.equal(r.system.last.req.chunk.id, chunkId(0, 0, "b"));
+		stopClean(r);
+	});
+
+	t("F2 with estimated words well inside a sentence: that sentence", () => {
+		const r = fbRig({ estimated: true });
+		toSecondChunk(r);
+		r.server.word(42 + 15, 42 + 19);
+		r.server.error("network");
+		assert.equal(r.system.last.req.chunk.id, chunkId(0, 1, "b"));
+		stopClean(r);
+	});
+
+	t("case A: a resume inside a sentence that then fails at bind: the system voice starts at that sentence", () => {
+		const r = fbRig();
+		toSecondChunk(r);
+		r.server.word(25, 29);
+		r.c.userToggle();
+		r.c.userToggle();
+		assert.equal(r.server.last.req.fromChar, 25);
+		r.server.error("timeout");
+		assert.equal(r.system.last.req.chunk.id, chunkId(0, 1, "a"));
+		assert.equal(r.system.last.req.fromChar, 0);
+		stopClean(r);
+	});
+
+	t("F3 not-allowed and setup do not fall back: today's Notice and setup modal", async () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("not-allowed");
+		assert.deepEqual(r.notes, ["Read aloud paused. Press P to try again."]);
+		assert.equal(r.system.speaks.length, 0);
+		assert.equal(r.c.snapshot().fallback, false);
+		r.c.userToggle();
+		r.server.error("setup", "Add an OpenRouter API key in Read aloud settings to use this voice.");
+		await flush();
+		assert.equal(r.system.speaks.length, 0);
+		assert.equal(r.setups.length, 1);
+		assert.equal(r.c.snapshot().status, "idle");
+	});
+
+	t("S18 two failures close together: the old engine's late callbacks are dropped; one Notice", () => {
+		const r = fbRig();
+		play(r);
+		const old = r.server.token;
+		r.server.error("network");
+		r.server.error("network", "", old);
+		r.server.start(old);
+		r.server.end(old);
+		assert.equal(r.system.speaks.length, 1);
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	t("S13 a hidden window on a computer: the system voice reads on", () => {
+		const r = fbRig();
+		play(r);
+		fakeDocument.hidden = true;
+		fakeDocument.dispatch("visibilitychange");
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.equal(r.c.snapshot().status, "playing");
+		stopClean(r);
+	});
+});
+
+/* ── Sources that never fall back ─────────────────────────────────────── */
+
+describe("fallback: other sources", () => {
+	for (const source of ["local", "system"] as const) {
+		t(`F4 a ${source} session with the same failures never falls back and never calls a hook`, () => {
+			const r = fbRig({ source });
+			if (source === "system") r.engineRef.current = r.engine = new FakeEngine("system");
+			const engine = r.engineRef.current as FakeEngine;
+			r.fb.calls.length = 0;
+			r.c.userToggle();
+			engine.start();
+			const resolves = r.resolves.count;
+			engine.end();
+			engine.start();
+			assert.equal(r.resolves.count, resolves, "no engine lookup per chunk");
+			engine.stall(true);
+			listen(60_000);
+			assert.equal(r.c.snapshot().fallback, false, "no watchdog");
+			engine.error("network");
+			assert.equal(r.c.snapshot().status, "paused");
+			assert.equal(r.notes.length, 1);
+			assert.notEqual(r.notes[0], NOTICE_NETWORK);
+			r.c.userToggle();
+			engine.error("rate");
+			r.c.userToggle();
+			engine.error("auth");
+			assert.equal(r.system.speaks.length, 0, "the fallback system engine never speaks");
+			assert.equal(r.fb.probes.length, 0);
+			assert.deepEqual(r.fb.calls, [], "no fallback hook is called");
+			stopClean(r);
+		});
+	}
+
+	t("F4 local: the same errors give today's paused texts", () => {
+		const r = fbRig({ source: "local" });
+		play(r);
+		r.server.error("network");
+		assert.deepEqual(r.notes, [
+			"Read aloud paused. Can't reach the voice server at localhost:8880. Check that it is running and that the address is right.",
+		]);
+		assert.equal(r.c.snapshot().engine, "server");
+	});
+
+	t("an openrouter session that never fails: reads, pauses, skips and stops as before, with no probe or system speech", () => {
+		const r = fbRig();
+		r.host.settingsValue.skipSeconds = 1;
+		play(r);
+		r.server.stall(true);
+		listen(5000);
+		r.server.stall(false);
+		listen(10_000);
+		r.server.end();
+		r.server.start();
+		r.c.userToggle();
+		r.c.userToggle();
+		r.server.start();
+		r.c.userSkip(1);
+		listen(350);
+		r.server.start();
+		assert.equal(r.system.speaks.length, 0);
+		assert.equal(r.fb.probes.length, 0);
+		assert.deepEqual(r.notes, []);
+		assert.equal(r.c.snapshot().fallback, false);
+		assert.equal(r.c.snapshot().engine, "server");
+		stopClean(r);
+	});
+
+	t("F22 no system engine: the OpenRouter paused text for each kind, as today", () => {
+		const expected: Array<[Parameters<FakeEngine["error"]>[0], string]> = [
+			["network", "Read aloud paused. Can't reach OpenRouter. Check your internet connection."],
+			["credit", "Read aloud paused. Your OpenRouter account is out of credit."],
+			["timeout", "Read aloud paused. The voice server took too long to answer. Press P to try again."],
+			["rate", "Read aloud paused. The voice server is busy. Press P to try again."],
+		];
+		for (const [kind, text] of expected) {
+			const r = fbRig({ system: false });
+			play(r);
+			r.server.error(kind);
+			assert.deepEqual(r.notes, [text], kind);
+			assert.equal(r.c.snapshot().fallback, false);
+			r.c.userStop();
+			for (const c of made.splice(0)) c.unload();
+		}
+	});
+});
+
+/* ── Offline ──────────────────────────────────────────────────────────── */
+
+describe("fallback: offline", () => {
+	t("F5 S1 offline at play start: the system voice reads inside the tap, no server request; a probe only after online", async () => {
+		const r = fbRig();
+		r.fb.onlineValue = false;
+		r.c.userToggle();
+		assert.equal(r.server.speaks.length, 0, "no request");
+		assert.equal(r.system.speaks.length, 1, "inside the gesture");
+		assert.equal(r.system.last.req.chunk.id, chunkId(0, 0, "a"));
+		assert.equal(r.system.last.req.fromChar, 0);
+		assert.equal(r.fb.unlocks, 0, "the real utterance is the unlock");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+		listen(120_000);
+		assert.equal(r.fb.probes.length, 0, "no probe while offline");
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 1);
+		r.fb.lastProbe.resolve("down");
+		await flush();
+		for (let i = 0; i < 5; i++) {
+			listen(1000);
+			r.fb.goOnline();
+		}
+		assert.equal(r.fb.probes.length, 1, "at most one probe per 15 s");
+		listen(11_000);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 2);
+		stopClean(r);
+	});
+
+	t("F6 S2 S24 offline at a later chunk: a fetched chunk plays on the server voice, the next one without audio on the system voice", async () => {
+		const r = fbRig();
+		play(r);
+		const next = r.server.prefetched[r.server.prefetched.length - 1][0];
+		r.server.audio.add(next.id);
+		r.fb.onlineValue = false;
+		r.server.end();
+		assert.equal(r.server.last.req.chunk.id, next.id, "the fetched chunk plays");
+		r.server.start();
+		const speaks = r.server.speaks.length;
+		r.server.end();
+		await flush();
+		assert.equal(r.server.speaks.length, speaks, "no request for the chunk without audio");
+		assert.equal(r.c.snapshot().engine, "system");
+		assert.equal(r.system.last.req.chunk.id, chunkId(1, 0, "a"));
+		stopClean(r);
+	});
+
+	t("offline during a probe: it ends down and the wait doubles", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(60_000);
+		assert.equal(r.fb.probes.length, 1);
+		r.fb.onlineValue = false;
+		r.fb.lastProbe.resolve("down");
+		await flush();
+		r.fb.onlineValue = true;
+		listen(119_000);
+		assert.equal(r.fb.probes.length, 1);
+		listen(1000);
+		assert.equal(r.fb.probes.length, 2);
+		stopClean(r);
+	});
+});
+
+/* ── The watchdog ─────────────────────────────────────────────────────── */
+
+describe("fallback: the stall watchdog", () => {
+	t("F7 S3 a stall: nothing for 8,999 ms, then the system voice", () => {
+		const r = fbRig();
+		r.c.userToggle();
+		r.server.stall(true);
+		listen(8999);
+		assert.equal(r.system.speaks.length, 0);
+		listen(1);
+		assert.equal(r.system.speaks.length, 1);
+		assert.equal(r.c.snapshot().fallback, true);
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	t("F7 the stall ends, or the listener pauses, before 9 s: no fallback", () => {
+		const r = fbRig();
+		r.c.userToggle();
+		r.server.stall(true);
+		listen(5000);
+		r.server.stall(false);
+		listen(20_000);
+		assert.equal(r.system.speaks.length, 0);
+		r.server.start();
+		r.server.stall(true);
+		listen(5000);
+		r.c.userToggle();
+		listen(20_000);
+		assert.equal(r.system.speaks.length, 0);
+		assert.equal(r.c.snapshot().fallback, false);
+		stopClean(r);
+	});
+
+	t("a word or a start clears the watchdog", () => {
+		const r = fbRig();
+		play(r);
+		r.server.stall(true);
+		listen(5000);
+		r.server.word(5, 9);
+		listen(20_000);
+		r.server.stall(true);
+		listen(5000);
+		r.server.start();
+		listen(20_000);
+		assert.equal(r.system.speaks.length, 0);
+		stopClean(r);
+	});
+
+	t("the watchdog is not armed while the system voice reads a fallback", () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		r.system.stall(true);
+		listen(30_000);
+		assert.equal(r.system.speaks.length, 1);
+		stopClean(r);
+	});
+});
+
+/* ── Causes ───────────────────────────────────────────────────────────── */
+
+describe("fallback: causes", () => {
+	for (const kind of ["auth", "blocked", "request", "credit", "capability"] as const) {
+		t(`F9 S5 S19 ${kind}: the refused Notice and no probe in 10 minutes`, () => {
+			const r = fbRig();
+			play(r);
+			r.server.error(kind);
+			r.system.start();
+			assert.deepEqual(r.notes, [NOTICE_REFUSED]);
+			r.fb.goOnline();
+			for (let i = 0; i < 20; i++) {
+				listen(29_000);
+				r.system.end();
+				r.system.start();
+			}
+			assert.equal(r.fb.probes.length, 0);
+			assert.equal(r.c.snapshot().engine, "system");
+			stopClean(r);
+		});
+	}
+
+	t("F4 a daily free limit: refused, no return this session", () => {
+		const r = fbRig();
+		play(r);
+		r.server.fail({ kind: "rate", message: "The free daily limit for this voice model is used up.", status: 429, daily: true });
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_REFUSED]);
+		listen(600_000);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 0);
+		stopClean(r);
+	});
+
+	t("F10 a per-minute rate limit holds 60 s: no probe at 30 s, one at 60 s; a new session tries the server first", async () => {
+		const r = fbRig();
+		play(r);
+		r.server.fail({ kind: "rate", message: "", status: 429 });
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_REFUSED]);
+		listen(30_000);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 0, "held");
+		listen(30_000);
+		assert.equal(r.fb.probes.length, 1);
+		r.fb.lastProbe.resolve("down");
+		await flush();
+		r.c.userStop();
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server", "no hold across sessions");
+		assert.equal(r.server.last.req.chunk.id, chunkId(0, 0, "a"));
+		stopClean(r);
+	});
+
+	t("F27 S26 a clip that does not play (engine): the network Notice, the system voice, no probe in 10 minutes", () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("engine", "The clip could not be played.");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+		listen(600_000);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 0);
+		stopClean(r);
+	});
+
+	for (const kind of ["server", "routing", "timeout"] as const) {
+		t(`F5 ${kind}: cause network, with a probe`, () => {
+			const r = fbRig();
+			play(r);
+			r.server.error(kind);
+			r.system.start();
+			assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+			listen(60_000);
+			assert.equal(r.fb.probes.length, 1);
+			stopClean(r);
+		});
+	}
+});
+
+/* ── Probe and return ─────────────────────────────────────────────────── */
+
+describe("fallback: probe and return", () => {
+	t("F11 probe cadence: 60 s of listening, then 120 s and 240 s after each down; none while paused; one in flight", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(59_000);
+		assert.equal(r.fb.probes.length, 0);
+		listen(1000);
+		assert.equal(r.fb.probes.length, 1);
+		r.fb.goOnline();
+		listen(30_000);
+		assert.equal(r.fb.probes.length, 1, "one in flight");
+		r.fb.lastProbe.resolve("down");
+		await flush();
+		listen(119_000);
+		assert.equal(r.fb.probes.length, 1);
+		listen(1000);
+		assert.equal(r.fb.probes.length, 2);
+		r.fb.lastProbe.resolve("down");
+		await flush();
+		listen(239_000);
+		assert.equal(r.fb.probes.length, 2);
+		r.c.userToggle();
+		listen(600_000);
+		assert.equal(r.fb.probes.length, 2, "no probe while paused");
+		stopClean(r);
+	});
+
+	t("F12 S4 a good probe returns at the chunk end: the server voice from the next sentence, no Notice", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		assert.equal(r.c.snapshot().fallback, true, "the system sentence ends first");
+		const speaks = r.server.speaks.length;
+		r.system.end();
+		assert.equal(r.server.speaks.length, speaks + 1);
+		assert.equal(r.server.last.req.chunk.id.startsWith("0:b0:21:"), true, "the next sentence");
+		assert.equal(r.server.last.req.fromChar, 0);
+		const snap = r.c.snapshot();
+		assert.equal(snap.engine, "server");
+		assert.equal(snap.fallback, false);
+		r.server.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK], "no Notice on a return");
+		stopClean(r);
+	});
+
+	t("a return at the end of a spine item goes on with the server voice in the next one", async () => {
+		const r = fbRig({ spines: [4, 1, 1] });
+		play(r);
+		r.server.end();
+		r.server.start();
+		r.server.end();
+		await flush();
+		r.server.start();
+		// Spine 1 has one block: fall back there and return at its end.
+		r.server.word(21, 25);
+		r.server.error("network");
+		// Spine 1 is not mounted: its plan for the system voice loads first.
+		await flush();
+		assert.equal(r.system.last.req.chunk.id, chunkId(1, 0, "b"));
+		r.system.start();
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		await flush();
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(r.server.last.req.chunk.spine, 2);
+		assert.equal(r.c.snapshot().fallback, false);
+		stopClean(r);
+	});
+
+	t("F13 S6 a good probe while paused: P returns to the server voice at the pause word", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(60_000);
+		r.system.word(10, 14);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().status, "paused");
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(r.c.snapshot().fallback, false);
+		assert.equal(r.server.last.req.chunk.id, chunkId(0, 0, "a"));
+		assert.equal(r.server.last.req.fromChar, 10);
+		stopClean(r);
+	});
+
+	t("F13 a resume during a fallback without a good probe: the system voice, both engines primed, and a probe", () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		r.system.word(10, 14);
+		r.c.userToggle();
+		listen(20_000);
+		const sys = r.system.primes;
+		const srv = r.server.primes;
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "system");
+		assert.equal(r.system.last.req.fromChar, 10);
+		assert.equal(r.system.primes, sys + 1);
+		assert.equal(r.server.primes, srv + 1, "the server voice is primed for a return outside a gesture");
+		assert.equal(r.fb.probes.length, 1);
+		stopClean(r);
+	});
+
+	t("F15 three counted returns, then a network failure: no more probes, no second Notice", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		for (let i = 0; i < 3; i++) {
+			listen(600_000);
+			r.fb.lastProbe.resolve("ok");
+			await flush();
+			r.system.end();
+			assert.equal(r.c.snapshot().engine, "server", `return ${i + 1}`);
+			r.server.error("network");
+			r.system.start();
+		}
+		assert.equal(r.fb.probes.length, 3);
+		listen(3_600_000);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 3);
+		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	t("F16 a failed return doubles the wait: the next probe 120 s later", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		r.server.error("network");
+		r.system.start();
+		listen(119_000);
+		assert.equal(r.fb.probes.length, 1);
+		listen(1000);
+		assert.equal(r.fb.probes.length, 2);
+		stopClean(r);
+	});
+
+	t("F28 S20 rate returns are not counted: four 429 episodes each return after their hold (60, 120, 240, 480 s)", async () => {
+		const r = fbRig();
+		play(r);
+		const holds = [60_000, 120_000, 240_000, 480_000];
+		for (const hold of holds) {
+			r.server.fail({ kind: "rate", message: "", status: 429 });
+			r.system.start();
+			const probes = r.fb.probes.length;
+			listen(hold - 1000);
+			r.fb.goOnline();
+			assert.equal(r.fb.probes.length, probes, `held ${hold} ms`);
+			listen(1000);
+			assert.equal(r.fb.probes.length, probes + 1, `probe after ${hold} ms`);
+			r.fb.lastProbe.resolve("ok");
+			await flush();
+			r.system.end();
+			assert.equal(r.c.snapshot().engine, "server");
+			r.server.start();
+		}
+		assert.deepEqual(r.notes, [NOTICE_REFUSED]);
+		stopClean(r);
+	});
+
+	t("F17 S9 a probe result after stop is ignored and the probe is cancelled", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(60_000);
+		const probe = r.fb.lastProbe;
+		stopClean(r);
+		assert.equal(probe.cancelled, true);
+		probe.resolve("ok");
+		await flush();
+		assert.equal(r.c.snapshot().status, "idle");
+		assert.equal(r.server.speaks.length, 1);
+	});
+
+	for (const reason of ["view-closed", "book-closed", "unload"] as const) {
+		t(`F17 S9 detach (${reason}) cancels the probe and leaves no timer`, async () => {
+			const r = fbRig();
+			fallBackNetwork(r);
+			r.server.stall(true);
+			listen(60_000);
+			const probe = r.fb.lastProbe;
+			r.c.detach(reason);
+			assert.equal(probe.cancelled, true);
+			assert.equal(clock.pending, 0);
+			assert.equal(activeReadAloud(), null);
+			await flush();
+			assert.equal(r.system.speaks.length, 1);
+		});
+	}
+
+	t("S17 sleep and wake: a long gap counts as one minute at most; the online event probes", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(60_000);
+		r.fb.lastProbe.resolve("down");
+		await flush();
+		// 120 s to the next probe; a sleep of an hour counts as 60 s.
+		clock.sleep(3_600_000);
+		listen(1000);
+		assert.equal(r.fb.probes.length, 1, "the gap counts as one minute at most");
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 2);
+		stopClean(r);
+	});
+});
+
+/* ── Lifecycle during a fallback ──────────────────────────────────────── */
+
+describe("fallback: lifecycle", () => {
+	t("pause: the system voice stops; tick and watchdog stop; a probe in flight is kept and may set the return", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(60_000);
+		const probe = r.fb.lastProbe;
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().status, "paused");
+		assert.equal(probe.cancelled, false);
+		probe.resolve("ok");
+		await flush();
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server");
+		stopClean(r);
+	});
+
+	t("F14 S7 skip and click during a fallback stay on the system voice", () => {
+		const r = fbRig();
+		r.host.settingsValue.skipSeconds = 1;
+		fallBackNetwork(r);
+		r.c.userSkip(1);
+		listen(350);
+		assert.equal(r.c.snapshot().engine, "system");
+		assert.equal(r.system.speaks.length, 2);
+		r.host.page = 2;
+		r.c.userReadFromHere();
+		assert.equal(r.c.snapshot().engine, "system");
+		assert.equal(r.system.last.req.chunk.id, chunkId(0, 2, "a"));
+		stopClean(r);
+	});
+
+	t("F14 with a good probe, a skip and a click return to the server voice first", async () => {
+		const r = fbRig();
+		r.host.settingsValue.skipSeconds = 1;
+		fallBackNetwork(r);
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.c.userSkip(1);
+		listen(350);
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(r.c.snapshot().fallback, false);
+		stopClean(r);
+	});
+
+	/** Where two skip presses from the first word of the second chunk land on the server voice. */
+	function skipTargetOnServer(): string {
+		const r = fbRig();
+		r.host.settingsValue.skipSeconds = 2;
+		toSecondChunk(r);
+		r.server.word(0, 4);
+		r.c.userSkip(1);
+		r.c.userSkip(1);
+		listen(350);
+		const id = r.server.last.req.chunk.id;
+		r.c.userStop();
+		return id;
+	}
+
+	t("F14 S21 skip presses made 100 ms before a switch land at their target", () => {
+		const target = skipTargetOnServer();
+		assert.notEqual(target, chunkId(0, 1, "a"), "the target is not where the failure is");
+		const r = fbRig();
+		r.host.settingsValue.skipSeconds = 2;
+		toSecondChunk(r);
+		r.server.word(0, 4);
+		r.c.userSkip(1);
+		r.c.userSkip(1);
+		listen(100);
+		r.server.fail({ kind: "rate", message: "", status: 429 });
+		assert.equal(r.system.last.req.chunk.id, target);
+		listen(1000);
+		assert.equal(r.system.speaks.length, 1, "the presses are not applied a second time");
+		stopClean(r);
+	});
+
+	t("F14 skip presses made 100 ms before a return land at their target", async () => {
+		// Where three presses of 3 s land on the system voice with no return.
+		const control = fbRig();
+		control.host.settingsValue.skipSeconds = 3;
+		fallBackNetwork(control);
+		for (let i = 0; i < 3; i++) control.c.userSkip(1);
+		listen(350);
+		const target = control.system.last.req.chunk.id;
+		control.c.userStop();
+		assert.notEqual(target, chunkId(0, 0, "b"), "the target is not the next sentence");
+
+		const r = fbRig();
+		r.host.settingsValue.skipSeconds = 3;
+		fallBackNetwork(r);
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		for (let i = 0; i < 3; i++) r.c.userSkip(1);
+		listen(100);
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(r.server.last.req.chunk.id, target);
+		listen(1000);
+		assert.equal(r.server.speaks.length, 2, "the presses are not applied a second time");
+		stopClean(r);
+	});
+
+	t("speed during a fallback: the system voice restarts at the word; volume and rate follow the engine", () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		r.system.word(5, 9);
+		r.c.userNudgeRate(1);
+		listen(250);
+		assert.equal(r.system.speaks.length, 2);
+		assert.equal(r.system.last.req.fromChar, 5);
+		assert.equal(r.system.last.req.rate, 1.1);
+		assert.equal(r.c.snapshot().engine, "system");
+		stopClean(r);
+	});
+
+	t("S14 the rate of each speak is clamped to the engine: iOS system voices at most 2", () => {
+		const r = fbRig({ mobile: true });
+		r.device.data.rate = 2.5;
+		r.system.capsValue = { ...r.system.capsValue, rate: { min: 0.5, max: 2 } };
+		play(r);
+		assert.equal(r.server.last.req.rate, 2.5);
+		r.server.error("network");
+		assert.equal(r.system.last.req.rate, 2);
+		stopClean(r);
+	});
+
+	t("F25 S15 S16 paint and media follow the engine: server, system, server", async () => {
+		const r = fbRig({ estimated: true });
+		play(r);
+		r.server.word(5, 9);
+		const serverPaint = r.painter.lastCall;
+		assert.ok(serverPaint && serverPaint.kind === "paint" && serverPaint.word === null, "estimated words: the sentence only");
+		r.server.error("network");
+		r.system.start();
+		r.system.word(5, 9);
+		const systemPaint = r.painter.lastCall;
+		assert.ok(systemPaint && systemPaint.kind === "paint" && systemPaint.word !== null, "system words are exact");
+		assert.equal(r.media[r.media.length - 1].engine, "system");
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		r.server.start();
+		const engines = r.media.map((m) => m.engine).filter((e, i, a) => e && e !== a[i - 1]);
+		assert.deepEqual(engines, ["server", "system", "server"]);
+		stopClean(r);
+	});
+
+	t("F25 LC-15 an OpenRouter voice change during a fallback does not restart the system sentence", () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		r.host.settingsValue.openrouterVoices = { en: "af_bella" };
+		r.c.settingsChanged();
+		listen(1000);
+		assert.equal(r.system.speaks.length, 1);
+		assert.equal(r.server.speaks.length, 1);
+		stopClean(r);
+	});
+
+	t("F20 a source change to system clears the fallback: today's restart path", () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		r.system.word(5, 9);
+		r.engineRef.current = r.system;
+		r.device.update({ source: "system" });
+		const snap = r.c.snapshot();
+		assert.equal(snap.fallback, false);
+		assert.equal(snap.engine, "system");
+		assert.equal(r.system.last.req.fromChar, 5);
+		r.system.error("network");
+		assert.equal(r.c.snapshot().status, "paused");
+		listen(600_000);
+		assert.equal(r.fb.probes.length, 0);
+		stopClean(r);
+	});
+
+	t("F20 a source change to local clears the fallback and the probe", () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(60_000);
+		const probe = r.fb.lastProbe;
+		const local = new FakeEngine("server").withHush();
+		r.engineRef.current = local;
+		r.device.update({ source: "local" });
+		assert.equal(probe.cancelled, true);
+		assert.equal(r.c.snapshot().fallback, false);
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(local.speaks.length, 1);
+		local.error("network");
+		assert.equal(r.c.snapshot().status, "paused");
+		stopClean(r);
+	});
+
+	t("F19 S8 a key change resets the fallback and tries the server voice at once; no second Notice", () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("auth");
+		r.system.start();
+		r.fb.config = "key-2";
+		r.device.update({ openrouterKeyId: "another-key" });
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(r.c.snapshot().fallback, false);
+		assert.equal(r.server.speaks.length, 2);
+		r.server.error("network");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_REFUSED]);
+		listen(60_000);
+		assert.equal(r.fb.probes.length, 1, "the refused memory is gone");
+		stopClean(r);
+	});
+
+	t("F19 LC-14 a corrected secret under the same key id clears noReturn at the next resume", () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("auth");
+		r.system.start();
+		r.c.userToggle();
+		r.fb.config = "key-1-corrected";
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(r.c.snapshot().fallback, false);
+		stopClean(r);
+	});
+
+	t("F19 a model change during a fallback tries the server voice at once", () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		r.fb.config = "key-1-other-model";
+		r.host.settingsValue.openrouterModel = "other/model";
+		r.c.settingsChanged();
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(r.c.snapshot().fallback, false);
+		stopClean(r);
+	});
+
+	t("F19 a changed config found by a tick probe moves a playing fallback to the server voice", () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		r.fb.config = "key-1-pasted-again";
+		listen(60_000);
+		assert.equal(r.fb.probes.length, 0, "no probe: the server voice is tried directly");
+		assert.equal(r.c.snapshot().engine, "server");
+		stopClean(r);
+	});
+
+	t("F29 S27 a reload in place during a fallback: no second Notice, noReturn and the back-off kept", async () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("auth");
+		r.system.start();
+		r.system.word(5, 9);
+		r.c.suspend();
+		assert.equal(clock.pending, 0);
+		r.c.resume();
+		await flush();
+		assert.equal(r.c.snapshot().engine, "server", "the new session tries the server voice");
+		r.server.error("network");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_REFUSED]);
+		listen(600_000);
+		assert.equal(r.fb.probes.length, 0, "noReturn held");
+		stopClean(r);
+	});
+
+	t("F29 a reload in place keeps the doubled wait", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(60_000);
+		r.fb.lastProbe.resolve("down");
+		await flush();
+		r.c.suspend();
+		r.c.resume();
+		await flush();
+		r.server.error("network");
+		r.system.start();
+		listen(119_000);
+		assert.equal(r.fb.probes.length, 1, "waitMs 120 s was kept");
+		listen(1000);
+		assert.equal(r.fb.probes.length, 2);
+		stopClean(r);
+	});
+
+	t("F26 one online listener per view; only the owner probes", () => {
+		const r = fbRig();
+		const other = controller(r);
+		assert.equal(r.fb.listenerCount, 2);
+		fallBackNetwork(r);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 1);
+		other.unload();
+		assert.equal(r.fb.listenerCount, 1);
+		stopClean(r);
+	});
+
+	t("S10 a voice sample during a fallback pauses the session and never falls back itself", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		const env = {
+			app: r.host.app, settings: () => r.host.settings(), device: r.device,
+			platform: { os: "mac" as const, mobile: false, phone: false },
+		};
+		// The sample path of the existing sample test: system voices, none under Node.
+		r.device.data.source = "system";
+		const message = await playSample(env, "A sample.", "en");
+		r.device.data.source = "openrouter";
+		assert.equal(typeof message, "string");
+		assert.equal(r.c.snapshot().status, "paused");
+		assert.equal(r.c.snapshot().fallback, true, "the session's fallback waits for P");
+		assert.equal(r.system.speaks.length, 1);
+		assert.equal(r.server.speaks.length, 1);
+		assert.equal(r.fb.probes.length, 0);
+		stopClean(r);
+	});
+});
+
+/* ── System voice failures ────────────────────────────────────────────── */
+
+describe("fallback: the system voice fails", () => {
+	t("F21 S12 setup: the OpenRouter paused text, no modal; P tries the server voice", async () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("network");
+		r.system.error("setup", "No system voices.");
+		await flush();
+		assert.deepEqual(r.notes, ["Read aloud paused. Can't reach OpenRouter. Check your internet connection."]);
+		assert.equal(r.setups.length, 0);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.error("network");
+		assert.equal(r.c.snapshot().status, "paused", "no system voice this session");
+		assert.equal(r.system.speaks.length, 1);
+		stopClean(r);
+	});
+
+	t("F21 not-allowed: Tap play, and the tap resumes on the system voice", () => {
+		const r = fbRig({ mobile: true });
+		play(r);
+		r.server.error("network");
+		r.system.error("not-allowed");
+		assert.deepEqual(r.notes, ["Read aloud paused. Tap play to try again."]);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "system");
+		assert.equal(r.system.speaks.length, 2);
+		r.system.start();
+		assert.deepEqual(r.notes, ["Read aloud paused. Tap play to try again.", NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	t("F21 S25 LC-2 on a phone an engine error asks for a tap; a second one ends the fallback", () => {
+		const r = fbRig({ mobile: true });
+		play(r);
+		r.server.error("network");
+		r.system.error("engine", "System speech did not start.");
+		assert.deepEqual(r.notes, ["Read aloud paused. Tap play to try again."]);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.error("engine", "System speech did not start.");
+		assert.equal(r.notes[1], "Read aloud paused. Can't reach OpenRouter. Check your internet connection.");
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server");
+		stopClean(r);
+	});
+
+	t("F21 on a phone a system start resets the tries", () => {
+		const r = fbRig({ mobile: true });
+		play(r);
+		r.server.error("network");
+		r.system.error("engine");
+		r.c.userToggle();
+		r.system.start();
+		r.system.error("engine");
+		assert.equal(r.notes[r.notes.length - 1], "Read aloud paused. Tap play to try again.");
+		stopClean(r);
+	});
+
+	t("F21 on a computer an engine error acts as setup", () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("timeout");
+		r.system.error("engine");
+		assert.deepEqual(r.notes, ["Read aloud paused. The voice server took too long to answer. Press P to try again."]);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server");
+		stopClean(r);
+	});
+});
+
+/* ── Phones ───────────────────────────────────────────────────────────── */
+
+function hide(hidden: boolean): void {
+	fakeDocument.hidden = hidden;
+	fakeDocument.dispatch("visibilitychange");
+}
+
+describe("fallback: phones", () => {
+	t("F23 S23 hidden phone, resume while hidden with a working server voice: no switch to the system voice later", () => {
+		const r = fbRig({ mobile: true });
+		play(r);
+		hide(true);
+		r.server.error("network");
+		let snap = r.c.snapshot();
+		assert.equal(snap.status, "paused");
+		assert.equal(snap.pauseReason, "external");
+		assert.equal(snap.fallback, false);
+		assert.equal(snap.fallbackPending, true);
+		assert.equal(r.system.speaks.length, 0, "no system speech behind a locked phone");
+		// Play on the lock screen: the server voice.
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.stall(true);
+		listen(9000);
+		assert.equal(r.c.snapshot().fallbackPending, true, "the watchdog armed: pending again");
+		r.c.userToggle();
+		r.server.start();
+		snap = r.c.snapshot();
+		assert.equal(snap.fallbackPending, false, "the server start clears it");
+		hide(false);
+		r.server.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(r.system.speaks.length, 0);
+		stopClean(r);
+	});
+
+	t("F23 hidden phone, the server voice fails again: on the shown page P reads with the system voice inside the tap", () => {
+		const r = fbRig({ mobile: true });
+		play(r);
+		hide(true);
+		r.server.error("network");
+		r.c.userToggle();
+		r.server.error("network");
+		assert.equal(r.c.snapshot().fallbackPending, true);
+		hide(false);
+		assert.deepEqual(r.notes, ["Paused while Obsidian was in the background."]);
+		const unlocks = r.fb.unlocks;
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "system");
+		assert.equal(r.c.snapshot().fallback, true);
+		assert.equal(r.system.speaks.length, 1);
+		assert.equal(r.fb.unlocks, unlocks, "the real utterance is the unlock");
+		r.system.start();
+		assert.deepEqual(r.notes, ["Paused while Obsidian was in the background.", NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	t("F30 a phone hidden while the system voice reads: P while hidden parks the fallback and the server voice reads", () => {
+		const r = fbRig({ mobile: true });
+		fallBackNetwork(r);
+		hide(true);
+		assert.equal(r.c.snapshot().status, "paused");
+		r.c.userToggle();
+		const snap = r.c.snapshot();
+		assert.equal(snap.engine, "server");
+		assert.equal(snap.fallback, false);
+		assert.equal(snap.fallbackPending, true);
+		stopClean(r);
+	});
+
+	t("F24 priming during a fallback: start, resume and read-from-here prime the server voice; no system utterance to prime", () => {
+		const r = fbRig({ mobile: true });
+		fallBackNetwork(r);
+		const speaks = r.system.speaks.length;
+		r.c.userToggle();
+		const primes = r.server.primes;
+		r.c.userToggle();
+		assert.equal(r.server.primes, primes + 1);
+		r.system.start();
+		r.host.page = 2;
+		r.c.userReadFromHere();
+		assert.equal(r.server.primes, primes + 2);
+		assert.equal(r.system.speaks.length, speaks + 2, "only real utterances");
+		stopClean(r);
+	});
+});
+
+/* ── R1: the iPhone unlock ────────────────────────────────────────────── */
+
+describe("fallback: the system voice unlock (R1)", () => {
+	t("called once in a play tap for openrouter when the server voice will speak, before prime", () => {
+		const r = fbRig({ mobile: true, os: "ios" });
+		let primedAt = -1;
+		const prime = r.server.prime.bind(r.server);
+		r.server.prime = (): void => {
+			primedAt = r.fb.unlocks;
+			prime();
+		};
+		r.c.userToggle();
+		assert.equal(r.fb.unlocks, 1);
+		assert.equal(primedAt, 1, "the unlock comes before prime");
+		r.server.start();
+		r.c.userToggle();
+		r.c.userToggle();
+		assert.equal(r.fb.unlocks, 2, "resume is a play tap too");
+		stopClean(r);
+	});
+
+	t("not called for system or local", () => {
+		for (const source of ["system", "local"] as const) {
+			const r = fbRig({ source, mobile: true, os: "ios" });
+			r.c.userToggle();
+			r.c.userToggle();
+			r.c.userToggle();
+			assert.equal(r.fb.unlocks, 0, source);
+			r.c.userStop();
+		}
+	});
+
+	t("not called when offline at play start", () => {
+		const r = fbRig({ mobile: true, os: "ios" });
+		r.fb.onlineValue = false;
+		r.c.userToggle();
+		assert.equal(r.fb.unlocks, 0);
+		stopClean(r);
+	});
+
+	t("not called on resume during a fallback, nor by read-from-here while the server voice plays", () => {
+		const r = fbRig({ mobile: true, os: "ios" });
+		play(r);
+		assert.equal(r.fb.unlocks, 1);
+		r.host.page = 1;
+		r.c.userReadFromHere();
+		assert.equal(r.fb.unlocks, 1, "an OpenRouter clip may be sounding");
+		r.server.error("network");
+		r.system.start();
+		r.c.userToggle();
+		r.c.userToggle();
+		assert.equal(r.fb.unlocks, 1);
+		stopClean(r);
+	});
+});

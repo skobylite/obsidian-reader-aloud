@@ -6,7 +6,7 @@
 import { Component, Notice } from "obsidian";
 import type { EpubBook } from "../epub";
 import { cachedOpenRouterModels, findModel, hourlyCostLabel, resolveProfile } from "./catalog";
-import { defaultFallbackHooks, resolveEngine as defaultResolveEngine, disposeEngines } from "./engines";
+import { defaultFallbackHooks, hasFallback, resolveEngine as defaultResolveEngine, disposeEngines } from "./engines";
 import { blocksFor, firstRect, positionOf, rangeOf } from "./extract";
 import { HighlightPainter, disposeHighlightPainter, highlightPainter } from "./highlight";
 import { deviceStore, disposeDeviceStore, platformInfo } from "./device";
@@ -21,8 +21,8 @@ import {
 	CHARS_PER_SECOND, RATE_MAX, RATE_MIN,
 	type BlockDom, type BlockInfo, type DetachReason, type DeviceStore, type EngineEnv, type EngineKind,
 	type FallbackHooks, type PlatformInfo, type PlayerActions, type PlayerState, type PlayerStatus, type ReadAloudHost,
-	type ReadAloudSettings, type ReadAloudViewHooks, type SetupReason, type SleepChoice, type SpeakCallbacks,
-	type SpeechChunk, type TextPos, type TtsEngine, type TtsError, type VoiceSource,
+	type ProbeResult, type ReadAloudSettings, type ReadAloudViewHooks, type SetupReason, type SleepChoice,
+	type SourceProbe, type SpeakCallbacks, type SpeechChunk, type TextPos, type TtsEngine, type TtsError, type VoiceSource,
 } from "./types";
 
 /* ── Testing seam ─────────────────────────────────────────────────────────── */
@@ -83,6 +83,10 @@ export interface ControllerSnapshot {
 	volume: number;
 	/** This view owns the window's session. */
 	owner: boolean;
+	/** The system voice reads in place of the chosen voice, which could not be used. */
+	fallback: boolean;
+	/** A fallback waits for the page to be shown again (a phone in the background). */
+	fallbackPending: boolean;
 }
 
 /* ── Session data ─────────────────────────────────────────────────────────── */
@@ -154,6 +158,78 @@ interface Session {
 	pending: Pending | null;
 	/** The "English only" Notice for Ollama was shown in this session. */
 	ollamaNoticed: boolean;
+	/** Fallback to the system voice for this play session. */
+	fb: FallbackState;
+	/** The current word position is not an estimate (no word yet, or the engine reports exact words). */
+	wordsExact: boolean;
+}
+
+/* ── Fallback to the system voice ─────────────────────────────────────────── */
+
+/** network: probe and return. refused: no return this session. rate: hold, then probe; not counted. */
+type FallbackCause = "network" | "refused" | "rate";
+
+interface FallbackOn {
+	cause: FallbackCause;
+	err: TtsError;
+	/** A probe found the service again: return at the next chunk end, move or resume. */
+	returnDue: boolean;
+	/** No probe and no return before this time (deps.now()). */
+	notBefore: number;
+}
+
+interface FallbackState {
+	/** Set exactly while s.engine is the system engine of a fallback. */
+	on: FallbackOn | null;
+	/** A fallback that could not start now (a phone in the background): s.engine stays the chosen voice. */
+	pending: { cause: FallbackCause; err: TtsError } | null;
+	/** Every return: a later fallback doubles the wait. */
+	returns: number;
+	/** Returns after a cause other than rate; at most MAX_RETURNS. */
+	countedReturns: number;
+	/** A refused cause, or a clip the device could not play: no return this session. */
+	noReturn: boolean;
+	/** Listening time between probes: 60 s, doubling to 480 s. */
+	waitMs: number;
+	/** Listening time left to the next probe from the tick. */
+	leftMs: number;
+	/** deps.now() at the start of the last probe. */
+	lastProbeAt: number;
+	/** The one fallback Notice of this session was shown. */
+	noticed: boolean;
+	/** Show the Notice at the system engine's next start. */
+	noticeDue: boolean;
+	/** System voice failures in this fallback on a phone. */
+	sysTries: number;
+	/** The system voice cannot be used this session. */
+	noSystem: boolean;
+}
+
+/** What a reload in place keeps of the fallback. */
+type FallbackMemory = Pick<FallbackState, "noticed" | "noReturn" | "returns" | "countedReturns" | "waitMs">;
+
+const WAIT_MS = 60_000;
+const WAIT_MAX_MS = 480_000;
+const MAX_RETURNS = 3;
+const STALL_FALLBACK_MS = 9_000;
+const PROBE_GAP_MS = 15_000;
+/** With estimated word times, a failure this close to a sentence start restarts at the sentence before. */
+const NEAR_START_CHARS = 15;
+
+function freshFallback(memory: FallbackMemory | null = null): FallbackState {
+	return {
+		on: null, pending: null, returns: 0, countedReturns: 0, noReturn: false, waitMs: WAIT_MS, leftMs: WAIT_MS,
+		lastProbeAt: -Infinity, noticed: false, noticeDue: false, sysTries: 0, noSystem: false,
+		...(memory ?? {}),
+	};
+}
+
+function fallbackCause(err: TtsError): FallbackCause {
+	switch (err.kind) {
+		case "rate": return err.daily ? "refused" : "rate";
+		case "auth": case "credit": case "blocked": case "request": case "capability": case "no-voice": return "refused";
+		default: return "network";
+	}
 }
 
 interface SkipWindow {
@@ -203,6 +279,8 @@ const TEXT = {
 	ollama: "This local model reads English only.",
 	screenLock: "System voices stop when the screen locks. Keep the screen on, or use a server voice.",
 	loadFailed: "Read aloud paused. This part of the book could not be loaded.",
+	fallbackNetwork: "Can't reach the OpenRouter voice. Reading with the system voice.",
+	fallbackRefused: "OpenRouter refused the request. Reading with the system voice.",
 };
 
 function priceText(label: string): string {
@@ -307,6 +385,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	private skip: SkipWindow | null = null;
 	private suspended: {
 		path: string | null; pos: TextPos; playing: boolean; reason: PauseReason | null; sleep: SleepChoice; sleepLeftMs: number;
+		fb: FallbackMemory;
 	} | null = null;
 	/** The last session stopped with the page turned past the pill: the stop on the page before counts as on this page. */
 	private pushedStop: { path: string | null; spread: number; at: PillPush } | null = null;
@@ -333,6 +412,12 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	private relockTimer: number | null = null;
 	private followTimer: number | null = null;
 	private flashTimer: number | null = null;
+	/** The fallback watchdog while the chosen voice waits for audio. */
+	private stallTimer: number | null = null;
+	/** The probe in flight, for the session that started it. */
+	private probe: { s: Session; handle: SourceProbe } | null = null;
+	/** FallbackHooks.configKey at the last check. */
+	private fbConfig = "";
 
 	constructor(private readonly host: ReadAloudHost, deps: Partial<ControllerDeps> = {}) {
 		super();
@@ -391,6 +476,10 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		if (typeof document !== "undefined") {
 			this.registerDomEvent(document, "visibilitychange", () => this.onVisibilityChange());
 		}
+		this.register(this.deps.fallback.onOnline(() => {
+			const s = this.session;
+			if (s && activeSession === this) this.startProbe(s);
+		}));
 	}
 
 	onunload(): void {
@@ -425,6 +514,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			rate: d.rate,
 			volume: d.volume,
 			owner: activeSession === this,
+			fallback: !!s && !!s.fb.on,
+			fallbackPending: !!s && !!s.fb.pending,
 		};
 	}
 
@@ -540,6 +631,10 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		this.suspended = {
 			path: s.path, pos: this.stopPos(s), playing: !paused, reason: paused ? s.pauseReason : null,
 			sleep: this.sleep, sleepLeftMs: this.sleepLeftMs,
+			fb: {
+				noticed: s.fb.noticed, noReturn: s.fb.noReturn, returns: s.fb.returns,
+				countedReturns: s.fb.countedReturns, waitMs: s.fb.waitMs,
+			},
 		};
 		this.stopSession(true);
 	}
@@ -557,7 +652,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			if (this.runId !== run || activeSession || this.host.book() !== book || !plan || plan === LOAD_FAILED) return;
 			const at = posToChunk(plan.chunks, sus.pos);
 			if (!at) return;
-			this.openSession(book, engine, plan, at, sus.playing ? null : sus.reason ?? "user");
+			// The same play session to the listener: the fallback keeps its Notice state, noReturn and back-off.
+			this.openSession(book, engine, plan, at, sus.playing ? null : sus.reason ?? "user", null, sus.fb);
 			// An in-place reload keeps the sleep timer the listener set.
 			if (this.session) {
 				this.sleep = sus.sleep;
@@ -625,7 +721,9 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		}
 		const engine = this.refreshEngine(s);
 		if (!engine) return;
+		this.unlockSystem(engine);
 		engine.prime();
+		this.primeReturn(s);
 		// A paused session may be paused by a voice sample: the two must not talk over each other.
 		this.deps.stopSample();
 		const pos = this.firstOnPage();
@@ -683,6 +781,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			this.setupFailed(null, null);
 			return;
 		}
+		this.unlockSystem(engine);
 		engine.prime();
 		this.runId++;
 		this.resumePushedFrom = null;
@@ -740,7 +839,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	}
 
 	private openSession(book: EpubBook, engine: TtsEngine, plan: Plan, at: { index: number; char: number },
-		pausedAs: PauseReason | null, pushed: { from: number; at: PillPush } | null = null): void {
+		pausedAs: PauseReason | null, pushed: { from: number; at: PillPush } | null = null,
+		memory: FallbackMemory | null = null): void {
 		this.pushedStop = null;
 		const chunk = plan.chunks[at.index];
 		const s: Session = {
@@ -749,7 +849,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			plan, index: at.index, fromChar: at.char, char: at.char, word: null,
 			wordPos: chunkToPos(chunk, at.char), token: 0, point: null,
 			following: true, resyncDue: true, behind: false, pushedFrom: null, pushedAt: null, noPushOn: null, stalled: false, away: false, ahead: null, backgrounded: false,
-			pending: null, ollamaNoticed: false,
+			pending: null, ollamaNoticed: false, fb: freshFallback(memory), wordsExact: true,
 		};
 		if (pushed) {
 			// Resumed on the page before the one shown: the page stays turned past the pill.
@@ -926,6 +1026,9 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	/* ── Speaking ────────────────────────────────────────────────────────── */
 
 	private speakCurrent(s: Session, fromChar = 0): void {
+		this.clearTimer("stallTimer");
+		// The voice to use may have changed (offline, a fallback, a return): that path speaks instead.
+		if (this.reroute(s, fromChar)) return;
 		const chunk = s.plan.chunks[s.index];
 		const token = ++speakSeq;
 		s.token = token;
@@ -934,6 +1037,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		s.word = null;
 		s.point = null;
 		s.pending = null;
+		s.wordsExact = true;
 		s.wordPos = chunkToPos(chunk, fromChar);
 		// This speak already uses the current rate and volume: a pending restart would repeat words.
 		this.clearTimer("restartTimer");
@@ -981,13 +1085,17 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 				s.status = "playing";
 				s.pauseReason = null;
 				s.stalled = false;
+				this.clearTimer("stallTimer");
+				this.fallbackStarted(s);
 				this.startTick();
 				this.render();
 			},
 			onWord: (token, start, end) => {
 				const s = byToken(token);
 				if (!s || s.status === "paused") return;
+				this.clearTimer("stallTimer");
 				const chunk = s.plan.chunks[s.index];
+				s.wordsExact = s.engine.caps().wordEvents === "exact";
 				s.char = start;
 				s.word = { start, end };
 				s.wordPos = chunkToPos(chunk, start);
@@ -999,12 +1107,15 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			onEnd: (token) => {
 				const s = byToken(token);
 				if (!s || s.status === "paused") return;
+				this.clearTimer("stallTimer");
 				this.onChunkEnd(s);
 			},
 			onStalled: (token, waiting) => {
 				const s = byToken(token);
 				if (!s || s.status === "paused") return;
 				s.stalled = waiting;
+				if (!waiting) this.clearTimer("stallTimer");
+				else if (!s.fb.on && this.canFallBack(s)) this.armStall(s, token);
 				this.render();
 			},
 			onPaused: (token) => {
@@ -1025,6 +1136,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			onError: (token, err) => {
 				const s = byToken(token);
 				if (!s || s.status === "paused") return;
+				this.clearTimer("stallTimer");
+				if (this.systemFailed(s, err) || this.fallBack(s, err)) return;
 				if (err.kind === "setup") {
 					this.saveLastStop(s);
 					this.setupFailed(s.engine, err);
@@ -1036,6 +1149,12 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 
 	private onChunkEnd(s: Session): void {
 		const chunks = s.plan.chunks;
+		// A probe found the chosen voice again: it reads from the next chunk on (skip presses still land).
+		const skipped = s.fb.on && s.fb.on.returnDue && this.endFallback(s) ? this.takeSkip(s) : null;
+		if (skipped) {
+			this.restartAt(skipped, { play: true, seamless: true });
+			return;
+		}
 		if (s.index + 1 >= chunks.length) {
 			this.advanceSpine(s, "end", s.plan.spine);
 			return;
@@ -1150,6 +1269,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		s.char = point.char;
 		s.wordPos = chunkToPos(s.plan.chunks[point.index], point.char);
 		this.stopTick();
+		this.clearTimer("stallTimer");
 	}
 
 	private failSession(s: Session, err: TtsError): void {
@@ -1176,12 +1296,27 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	}
 
 	private resumePlayback(s: Session): void {
+		if (s.fb.on || s.fb.pending || s.fb.noReturn) {
+			// A key or model changed behind the same setting, or a probe found the chosen voice again.
+			this.checkConfig(s, false);
+			if (s.fb.on && s.fb.on.returnDue) this.endFallback(s);
+			this.startProbe(s);
+		}
 		const engine = this.refreshEngine(s);
 		if (!engine) return;
+		// A fallback that waited for the page starts now; its real utterance inside this tap is the unlock.
+		const waiting = s.fb.pending && this.systemNow() && this.canFallBack(s) ? s.fb.pending : null;
+		if (!waiting) this.unlockSystem(engine);
 		engine.prime();
+		this.primeReturn(s);
 		this.deps.stopSample();
 		const point = s.point ?? { index: s.index, char: s.char, resumable: false };
 		s.backgrounded = false;
+		if (waiting) {
+			// The fallback that waited for the page: the system voice starts inside this tap.
+			this.enterFallback(s, waiting.cause, waiting.err, chunkToPos(s.plan.chunks[point.index], point.char));
+			return;
+		}
 		const pending = s.pending;
 		if (pending) {
 			// Paused while a spine item loaded: go where speech was heading, not back to the old chunk.
@@ -1220,12 +1355,13 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 
 	/** Re-resolve the engine before playing again: the device source may have changed. */
 	private refreshEngine(s: Session): TtsEngine | null {
-		const engine = this.deps.resolveEngine(this.env);
+		const engine = this.engineFor(s);
 		if (!engine) {
 			this.setupFailed(null, null);
 			return null;
 		}
 		if (engine !== s.engine) {
+			this.parkFallback(s, engine);
 			s.engine.stop();
 			s.engine = engine;
 			if (s.point) s.point.resumable = false;
@@ -1267,12 +1403,257 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		s.stalled = false;
 	}
 
+	/* ── Fallback to the system voice ────────────────────────────────────── */
+
+	/** A phone with a hidden page must not start system speech (see onVisibilityChange). */
+	private systemNow(): boolean {
+		return this.deps.fallback.systemUsable() && !(this.deps.platform.mobile && documentHidden());
+	}
+
+	/** The engine to speak with now: the system engine while a fallback reads, else the chosen one. */
+	private engineFor(s: Session): TtsEngine | null {
+		const main = this.deps.resolveEngine(this.env);
+		if (!hasFallback(this.deps.device.get().source)) return main;
+		if (!main || !s.fb.on || s.fb.noSystem || !this.systemNow()) return main;
+		return this.deps.fallback.system(this.env) ?? main;
+	}
+
+	/** The chosen voice speaks and the system voice could take over. */
+	private canFallBack(s: Session): boolean {
+		if (!hasFallback(this.deps.device.get().source) || s.fb.noSystem) return false;
+		const main = this.deps.resolveEngine(this.env);
+		return !!main && s.engine === main && this.deps.fallback.systemUsable();
+	}
+
+	/** First step of speakCurrent: offline before a request, or a switch that is due. True: that path spoke. */
+	private reroute(s: Session, fromChar: number): boolean {
+		if (!s.fb.on && !hasFallback(this.deps.device.get().source)) return false;
+		const chunk = s.plan.chunks[s.index];
+		const at = chunkToPos(chunk, fromChar);
+		if (!s.fb.on && !this.deps.fallback.online() && !s.engine.hasAudio(chunk.id) && this.canFallBack(s)) {
+			return this.fallBack(s, { kind: "network", message: "" }, at);
+		}
+		const want = this.engineFor(s);
+		if (!want || want === s.engine) return false;
+		this.parkFallback(s, want);
+		this.switchEngine(s, want, at);
+		return true;
+	}
+
+	/** The chosen voice failed (or stalled, or the device is offline): read on with the system voice. */
+	private fallBack(s: Session, err: TtsError, pos: TextPos | null = null): boolean {
+		if (err.kind === "not-allowed" || err.kind === "setup" || !this.canFallBack(s)) return false;
+		// A key or model changed since the last fallback: its memory no longer applies.
+		this.checkConfig(s, false);
+		const f = s.fb;
+		if (!f.pending && !f.noReturn) this.fbConfig = this.deps.fallback.configKey(this.env);
+		const cause = fallbackCause(err);
+		// A failed return doubles the wait.
+		if (f.returns > 0) f.waitMs = Math.min(2 * f.waitMs, WAIT_MAX_MS);
+		if (cause === "refused" || err.kind === "engine") f.noReturn = true;
+		const at = pos ?? this.failPos(s);
+		if (this.systemNow()) {
+			this.enterFallback(s, cause, err, at);
+			return true;
+		}
+		// A phone in the background: no system speech now. Pause; P on the shown page starts the system voice.
+		f.pending = { cause, err };
+		this.halt(s);
+		s.pending = null;
+		const point = posToChunk(s.plan.chunks, at);
+		this.setPaused(s, "external", { index: point ? point.index : s.index, char: point ? point.char : 0, resumable: false });
+		s.backgrounded = true;
+		this.saveLastStop(s);
+		this.render();
+		return true;
+	}
+
+	private enterFallback(s: Session, cause: FallbackCause, err: TtsError, pos: TextPos): void {
+		const f = s.fb;
+		f.on = { cause, err, returnDue: false, notBefore: cause === "rate" ? this.deps.now() + f.waitMs : 0 };
+		f.pending = null;
+		f.sysTries = 0;
+		f.leftMs = f.waitMs;
+		// Shown when the system voice starts, not before: a voice that fails to start gets the paused text alone.
+		if (!f.noticed) f.noticeDue = true;
+		const sys = this.deps.fallback.system(this.env);
+		if (sys) this.switchEngine(s, sys, pos);
+	}
+
+	private switchEngine(s: Session, engine: TtsEngine, pos: TextPos): void {
+		s.engine.stop();
+		s.engine = engine;
+		if (s.point) s.point.resumable = false;
+		this.clearTimer("stallTimer");
+		this.restartAt(this.takeSkip(s) ?? pos, { play: true, seamless: s.status === "playing" });
+	}
+
+	/** Skip presses not yet applied (the 350 ms window) survive a switch or a return. */
+	private takeSkip(s: Session): TextPos | null {
+		const k = this.skip;
+		if (!k || k.plan !== s.plan || k.presses === 0 || k.target.clamped === "end") return null;
+		this.clearTimer("skipTimer");
+		this.skip = null;
+		return chunkToPos(k.plan.chunks[k.target.index], k.target.char);
+	}
+
+	/** Where the system voice starts after a failure: the sentence of the last word heard. */
+	private failPos(s: Session): TextPos {
+		const chunk = s.plan.chunks[s.index];
+		let start = sentenceSpan(chunk, s.char).start;
+		// Estimated word times can run ahead of the sound near a sentence start.
+		if (!s.wordsExact && start > 0 && s.char - start < NEAR_START_CHARS) start = sentenceSpan(chunk, start - 1).start;
+		return chunkToPos(chunk, start);
+	}
+
+	/** The engine changes away from the system voice of a fallback without a return: keep it for later. */
+	private parkFallback(s: Session, engine: TtsEngine): void {
+		const on = s.fb.on;
+		if (!on || engine.kind === "system") return;
+		s.fb.pending = { cause: on.cause, err: on.err };
+		s.fb.on = null;
+		this.cancelProbe();
+	}
+
+	/** Back to the chosen voice after a good probe. The caller moves speech. False: nothing changed. */
+	private endFallback(s: Session): boolean {
+		const on = s.fb.on;
+		const main = this.deps.resolveEngine(this.env);
+		if (!on || !main) return false;
+		const f = s.fb;
+		f.on = null;
+		f.returns++;
+		if (on.cause !== "rate") f.countedReturns++;
+		f.leftMs = f.waitMs;
+		this.cancelProbe();
+		this.clearTimer("stallTimer");
+		if (main !== s.engine) {
+			s.engine.stop();
+			s.engine = main;
+			if (s.point) s.point.resumable = false;
+		}
+		return true;
+	}
+
+	/** The system voice failed while it read a fallback. True: handled here. */
+	private systemFailed(s: Session, err: TtsError): boolean {
+		const on = s.fb.on;
+		if (!on || s.engine.kind !== "system") return false;
+		if (err.kind === "not-allowed") {
+			// The tap resumes on the system voice inside the gesture.
+			this.failSession(s, err);
+			return true;
+		}
+		if (err.kind !== "setup" && this.deps.platform.mobile && s.fb.sysTries === 0) {
+			// A phone may ignore speech outside a tap: one tap tries the system voice again.
+			s.fb.sysTries = 1;
+			this.failSession(s, { kind: "not-allowed", message: err.message });
+			return true;
+		}
+		s.fb.noSystem = true;
+		s.fb.on = null;
+		this.cancelProbe();
+		this.failSession(s, on.err);
+		return true;
+	}
+
+	/** onStart: the system voice of a fallback speaks (its Notice), or the chosen voice works again. */
+	private fallbackStarted(s: Session): void {
+		const f = s.fb;
+		if (f.on && s.engine.kind === "system") {
+			f.sysTries = 0;
+			if (f.noticeDue) {
+				f.noticeDue = false;
+				f.noticed = true;
+				this.deps.notify(f.on.cause === "network" ? TEXT.fallbackNetwork : TEXT.fallbackRefused);
+			}
+		} else if (f.pending && s.engine.kind !== "system") {
+			f.pending = null;
+		}
+	}
+
+	private armStall(s: Session, token: number): void {
+		this.clearTimer("stallTimer");
+		this.stallTimer = window.setTimeout(() => {
+			this.stallTimer = null;
+			if (s.token !== token || !this.alive(s) || s.status === "paused" || !s.stalled) return;
+			this.fallBack(s, { kind: "timeout", message: "" });
+		}, STALL_FALLBACK_MS);
+	}
+
+	/** A reachability check for a return; it costs no speech request. */
+	private startProbe(s: Session): void {
+		const f = s.fb;
+		const on = f.on;
+		const now = this.deps.now();
+		if (this.probe || !on || on.returnDue || f.noReturn || activeSession !== this || !this.alive(s)) return;
+		if (on.cause !== "rate" && f.countedReturns >= MAX_RETURNS) return;
+		if (now < on.notBefore || now - f.lastProbeAt < PROBE_GAP_MS || !this.deps.fallback.online()) return;
+		if (this.checkConfig(s, true)) return;
+		const handle = this.deps.fallback.probe(this.env);
+		if (!handle) return;
+		f.lastProbeAt = now;
+		this.probe = { s, handle };
+		void handle.done.then((result) => this.probeDone(s, handle, on, result));
+	}
+
+	private probeDone(s: Session, handle: SourceProbe, on: FallbackOn, result: ProbeResult): void {
+		if (!this.probe || this.probe.handle !== handle) return;
+		this.probe = null;
+		if (!this.alive(s) || s.fb.on !== on) return;
+		if (result === "ok") {
+			on.returnDue = true;
+			return;
+		}
+		s.fb.waitMs = Math.min(2 * s.fb.waitMs, WAIT_MAX_MS);
+		s.fb.leftMs = s.fb.waitMs;
+	}
+
+	private cancelProbe(): void {
+		const p = this.probe;
+		this.probe = null;
+		if (p) p.handle.cancel();
+	}
+
+	/** A changed key, secret or model clears the fallback memory (the Notice stays shown) and tries the chosen
+	 *  voice again. `restart`: move a playing fallback to the chosen voice here. True: the memory was reset. */
+	private checkConfig(s: Session, restart: boolean): boolean {
+		const f = s.fb;
+		if ((!f.on && !f.pending && !f.noReturn) || !hasFallback(this.deps.device.get().source)) return false;
+		const key = this.deps.fallback.configKey(this.env);
+		if (key === this.fbConfig) return false;
+		this.fbConfig = key;
+		const wasOn = !!f.on;
+		s.fb = freshFallback({ noticed: f.noticed, noReturn: false, returns: 0, countedReturns: 0, waitMs: WAIT_MS });
+		this.cancelProbe();
+		const main = this.deps.resolveEngine(this.env);
+		if (restart && wasOn && main && main !== s.engine && s.status !== "paused") this.switchEngine(s, main, s.wordPos);
+		return true;
+	}
+
+	/** R1: inside a play gesture, let the system voice speak later outside a tap (iPhone, iPad). */
+	private unlockSystem(engine: TtsEngine): void {
+		if (!hasFallback(this.deps.device.get().source) || engine.kind === "system") return;
+		const s = this.session;
+		if (s && s.status === "playing" && s.engine.kind !== "system") return;
+		if (!this.deps.fallback.online()) return;
+		this.deps.fallback.unlockSystem(this.env);
+	}
+
+	/** While the system voice reads a fallback, keep the chosen voice primed for a return outside a gesture. */
+	private primeReturn(s: Session): void {
+		if (!s.fb.on || s.engine.kind !== "system" || !hasFallback(this.deps.device.get().source)) return;
+		this.deps.resolveEngine(this.env)?.prime();
+	}
+
 	/* ── Moving speech ───────────────────────────────────────────────────── */
 
 	/** The one way to move speech. Paused sessions only move the pause point. */
 	private restartAt(pos: TextPos, opts: MoveOpts = {}): void {
 		const s = this.session;
 		if (!s) return;
+		// A move after a good probe goes back to the chosen voice first.
+		if (s.fb.on && s.fb.on.returnDue) this.endFallback(s);
 		const play = opts.play ?? s.status !== "paused";
 		const seamless = !!opts.seamless && s.status === "playing";
 		if (play) this.hush(s);
@@ -1538,6 +1919,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const autoTurn = this.host.settings().autoTurn;
 		const turnedOn = autoTurn && !this.lastAutoTurn;
 		this.lastAutoTurn = autoTurn;
+		// A new model during a fallback: the fallback memory goes and the chosen voice is tried at once.
+		if (s && changed) this.checkConfig(s, true);
 		// The OpenRouter model and voices are synced settings; they matter only while that source speaks.
 		if (s && changed && s.engine.kind === "server" && this.deps.device.get().source === "openrouter") {
 			if (s.status === "paused") this.staleSound(s);
@@ -1587,7 +1970,16 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			return;
 		}
 		this.deviceKey = key;
-		const engine = this.deps.resolveEngine(this.env);
+		if (!hasFallback(this.deps.device.get().source)) {
+			// A source without a fallback: nothing of the old fallback applies.
+			if (s.fb.on || s.fb.pending || s.fb.noReturn) {
+				this.cancelProbe();
+				this.clearTimer("stallTimer");
+				s.fb = freshFallback();
+			}
+		} else this.checkConfig(s, false);
+		const engine = this.engineFor(s);
+		if (engine && engine !== s.engine) this.parkFallback(s, engine);
 		if (engine !== s.engine) s.engine.stop();
 		if (!engine) {
 			this.saveLastStop(s);
@@ -1908,6 +2300,11 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 				if (record) this.recordLeftMs = RECORD_EVERY_MS;
 				this.saveLastStop(s, !record);
 			}
+			const on = s.fb.on;
+			if (on && !on.returnDue) {
+				s.fb.leftMs -= dt;
+				if (s.fb.leftMs <= 0) this.startProbe(s);
+			}
 			if (this.sleep.kind !== "minutes") return;
 			const minutesBefore = Math.ceil(this.sleepLeftMs / 60_000);
 			this.sleepLeftMs -= dt;
@@ -1926,7 +2323,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		this.tickTimer = null;
 	}
 
-	private clearTimer(name: "skipTimer" | "restartTimer" | "relockTimer" | "followTimer" | "flashTimer"): void {
+	private clearTimer(name: "skipTimer" | "restartTimer" | "relockTimer" | "followTimer" | "flashTimer" | "stallTimer"): void {
 		const id = this[name];
 		if (id !== null) window.clearTimeout(id);
 		this[name] = null;
@@ -1939,6 +2336,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		this.clearTimer("relockTimer");
 		this.clearTimer("followTimer");
 		this.clearTimer("flashTimer");
+		this.clearTimer("stallTimer");
+		this.cancelProbe();
 		this.flash = null;
 	}
 
