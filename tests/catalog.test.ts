@@ -123,6 +123,13 @@ function parsed(today = TODAY): ModelInfo[] {
 	return parseOpenRouterCatalog(SPEECH, MODELS, today);
 }
 
+/** How many models of a cached list parsed on TODAY the device cache still serves: it drops the
+ *  ones that expired before the real date, so this count holds on any day the tests run. */
+function liveOnRealDate(list: readonly ModelInfo[]): number {
+	const today = new Date().toISOString().slice(0, 10);
+	return list.filter((m) => m.expires === null || m.expires >= today).length;
+}
+
 function model(id: string, list: readonly ModelInfo[] = parsed()): ModelInfo {
 	const m = findModel(list, id);
 	assert.ok(m, `model ${id} is in the list`);
@@ -773,7 +780,8 @@ test("cachedOpenRouterModels: built-in list, then the device cache of any age", 
 
 	const old = fakeDevice();
 	old.cache.set("openrouter-models", { at: Date.now() - 30 * 24 * HOUR, value: parsed() });
-	assert.equal(cachedOpenRouterModels(old.store).length, 8);
+	assert.equal(parsed().length, 8);
+	assert.equal(cachedOpenRouterModels(old.store).length, liveOnRealDate(parsed()));
 
 	const junk = fakeDevice();
 	junk.cache.set("openrouter-models", { at: Date.now(), value: [{ id: "x" }, 5, null] });
@@ -815,7 +823,7 @@ test("loadOpenRouterModels: a fresh device cache needs no fetch", async () => {
 	d.cache.set("openrouter-models", { at: Date.now() - 2 * HOUR, value: parsed() });
 	const t = fakeTransport(catalogueAnswer);
 	const list = await loadOpenRouterModels(t.transport, d.store);
-	assert.equal(list.length, 8);
+	assert.equal(list.length, liveOnRealDate(parsed()));
 	assert.equal(t.calls.length, 0);
 	assert.equal(d.writes, 0);
 });
