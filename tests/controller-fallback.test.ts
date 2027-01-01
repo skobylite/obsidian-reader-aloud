@@ -2734,4 +2734,67 @@ describe("fallback: review r2 repairs, batch 6", () => {
 		assert.equal(r.notes.length, 2, "no further Notice");
 		stopClean(r);
 	});
+
+	t("r2-OWNER-U13 iPhone at 2.5x: while the system voice stands in at its most, 2, the pill shows the saved 2.5; the return reads at 2.5", async () => {
+		const r = fbRig({ mobile: true, os: "ios" });
+		r.device.data.rate = 2.5;
+		r.system.capsValue = { ...r.system.capsValue, rate: { min: 0.5, max: 2 } };
+		fallBackNetwork(r);
+		assert.equal(r.system.last.req.rate, 2, "the iOS system voice reads at its most");
+		assert.equal(r.ui.state?.rate, 2.5, "the pill shows the listener's speed, not the system voice's 2");
+		assert.equal(r.device.data.rate, 2.5, "the saved speed is kept");
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(r.server.last.req.rate, 2.5);
+		assert.equal(r.ui.state?.rate, 2.5);
+		stopClean(r);
+	});
+
+	t("r2-OWNER-U14 iPhone: while the system voice stands in, the highlight and the page follow it, with and without word events", () => {
+		const r = fbRig({ mobile: true, os: "ios" });
+		fallBackNetwork(r);
+		// A voice that sends no word events: each sentence is highlighted at its start and the page follows it.
+		r.system.end();
+		r.system.start();
+		r.system.end();
+		r.system.start();
+		assert.equal(r.system.last.req.chunk.id, chunkId(0, 1, "a"));
+		const sentence = r.painter.lastCall;
+		assert.ok(sentence && sentence.kind === "paint" && sentence.sentence?.key === "b1" && sentence.word === null,
+			"the sentence the system voice reads, with no word");
+		assert.deepEqual(r.host.turns.map((x) => x[0]), [1], "the page turns to the sentence the system voice reads");
+		// A voice with word events: the word is highlighted, and each word keeps the page on it.
+		r.host.page = 0;
+		r.system.word(0, 4);
+		listen(10);
+		const word = r.painter.lastCall;
+		assert.ok(word && word.kind === "paint" && word.word?.key === "b1" && word.word.start === 0, "the spoken word");
+		assert.deepEqual(r.host.turns.map((x) => x[0]), [1, 1], "a word on another page turns to it");
+		assert.equal(r.host.page, 1);
+		assert.equal(r.c.snapshot().engine, "system");
+		stopClean(r);
+	});
+
+	t("r2-OWNER-U15 Wi-Fi back before its name lookup works: the online probe answers down, then 2 minutes more on the system voice", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(20_000);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 1, "the online event probes at once");
+		r.fb.lastProbe.resolve("down");
+		await flush();
+		listen(119_999);
+		assert.equal(r.fb.probes.length, 1, "no probe before 120 s of listening: the wait doubled");
+		assert.equal(r.c.snapshot().engine, "system");
+		listen(1);
+		assert.equal(r.fb.probes.length, 2, "the next probe at 120 s");
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server", "the return at the end of that sentence");
+		stopClean(r);
+	});
 });

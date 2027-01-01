@@ -212,3 +212,34 @@ test("wake lock: never without keep awake, and never on a desktop", () => {
 	controls(MAC, { keepAwake: true }).m.update(info("playing"));
 	assert.equal(lockRequests.length, 0);
 });
+
+test("r2-OWNER-U16 a fallback on a Mac: the keys stay on through the holder, then the server voice keeps them after the return", () => {
+	const { m, calls } = controls(MAC);
+	m.update(info("playing", "server"));
+	assert.equal(holders.length, 0, "no holder for the OpenRouter voice");
+	assert.ok(session.handlers.get("play"));
+	m.update(info("playing", "system"));
+	assert.equal(holders.length, 1, "the media keys setting is on by default: the holder starts");
+	const h = holders[0];
+	assert.equal(h.paused, false);
+	assert.equal(session.playbackState, "playing");
+	session.press("pause");
+	session.press("nexttrack");
+	session.press("previoustrack");
+	assert.deepEqual(calls, ["toggle", "skip:1", "skip:-1"]);
+	m.update(info("paused", "system"));
+	assert.equal(h.paused, true);
+	session.press("play");
+	assert.equal(calls[calls.length - 1], "toggle");
+	m.update(info("playing", "system"));
+	const url = h.src;
+	m.update(info("playing", "server"));
+	assert.equal(h.src, "", "the return removes the holder");
+	assert.deepEqual(revoked, [url]);
+	assert.equal(holders.length, 1);
+	assert.equal(session.playbackState, "playing");
+	calls.length = 0;
+	session.press("pause");
+	session.press("nexttrack");
+	assert.deepEqual(calls, ["toggle", "skip:1"], "the keys reach the server voice after the return");
+});
