@@ -2033,3 +2033,177 @@ describe("fallback: review r2 repairs", () => {
 		stopClean(r);
 	});
 });
+
+describe("fallback: review r2 repairs, batch 2", () => {
+	/** A phone: the server voice fails while the page is hidden, then the page is shown again. */
+	function waitForPage(r: FbRig, fail: () => void): void {
+		play(r);
+		hide(true);
+		fail();
+		assert.equal(r.c.snapshot().fallbackPending, true);
+		hide(false);
+	}
+
+	t("r2-OWNER-3 iPhone at 2.5x: Speed up and Slow down while the system voice stands in change the saved speed from 2.5", async () => {
+		const r = fbRig({ mobile: true, os: "ios" });
+		r.device.data.rate = 2.5;
+		r.system.capsValue = { ...r.system.capsValue, rate: { min: 0.5, max: 2 } };
+		fallBackNetwork(r);
+		assert.equal(r.system.last.req.rate, 2);
+		const speaks = r.system.speaks.length;
+		r.c.userNudgeRate(1);
+		listen(250);
+		assert.equal(r.device.data.rate, 2.6, "Speed up saves 2.6, not 2");
+		assert.equal(r.ui.state?.rate, 2.6, "the pill shows the chosen voice's speed");
+		assert.equal(r.system.speaks.length, speaks, "the system voice still reads at 2: no restart for nothing");
+		r.c.userNudgeRate(-1);
+		r.c.userNudgeRate(-1);
+		listen(250);
+		assert.equal(r.device.data.rate, 2.4, "Slow down from 2.5 saves 2.4, not 2");
+		assert.equal(r.system.speaks.length, speaks);
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(r.server.last.req.rate, 2.4, "the OpenRouter voice comes back at the listener's speed");
+		stopClean(r);
+	});
+
+	t("r2-LIFE-U1 L1 a stall of the server voice after a return counts as listening time", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		listen(599_000);
+		r.server.stall(true);
+		listen(2000);
+		assert.equal(r.c.snapshot().fallback, false, "a short stall: no fallback");
+		r.server.stall(false);
+		r.server.error("network");
+		r.system.start();
+		listen(59_000);
+		assert.equal(r.fb.probes.length, 1);
+		listen(1000);
+		assert.equal(r.fb.probes.length, 2, "599 s of reading and 2 s of spinner held: the wait is 60 s again");
+		stopClean(r);
+	});
+
+	t("r2-LIFE-U2 L2 a lock-screen play with a pending fallback at the limit gives one more try", async () => {
+		const r = fbRig({ mobile: true });
+		fallBackNetwork(r);
+		for (let i = 0; i < 3; i++) {
+			listen(600_000);
+			r.fb.lastProbe.resolve("ok");
+			await flush();
+			r.system.end();
+			assert.equal(r.c.snapshot().engine, "server", `return ${i + 1}`);
+			r.server.start();
+			if (i < 2) {
+				r.server.error("network");
+				r.system.start();
+			}
+		}
+		// Three counted returns. The phone locks and the link fails: the fallback waits for the page.
+		hide(true);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().fallbackPending, true);
+		const probes = r.fb.probes.length;
+		r.c.userToggle();
+		assert.equal(r.fb.probes.length, probes, "the lock-screen play itself sends no probe");
+		r.server.start();
+		assert.equal(r.c.snapshot().fallbackPending, false);
+		hide(false);
+		r.server.error("network");
+		r.system.start();
+		listen(480_000);
+		assert.equal(r.fb.probes.length, probes + 1, "the play tap on the lock screen lowered the limit by one");
+		stopClean(r);
+	});
+
+	t("r2-LIFE-U3 read from here on the shown page while a fallback is pending: the server voice, and no probe", () => {
+		const r = fbRig({ mobile: true });
+		waitForPage(r, () => r.server.error("network"));
+		const serverSpeaks = r.server.speaks.length;
+		r.host.page = 1;
+		r.c.userReadFromHere();
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(r.server.speaks.length, serverSpeaks + 1);
+		assert.equal(r.system.speaks.length, 0, "not the system voice");
+		assert.equal(r.fb.probes.length, 0, "no L3 probe");
+		r.server.start();
+		assert.equal(r.c.snapshot().fallbackPending, false);
+		stopClean(r);
+	});
+
+	t("r2-LIFE-U4 L1 a failure 9 min after a return, the system voice fails, P on the server voice: 1 min does not clear", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		listen(540_000);
+		r.server.error("network");
+		r.system.start();
+		r.system.error("setup", "No system voices.");
+		await flush();
+		assert.equal(r.c.snapshot().status, "paused");
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		listen(61_000);
+		// A reload in place keeps the memory; the new session may use the system voice again.
+		r.c.suspend();
+		r.c.resume();
+		await flush();
+		r.server.error("network");
+		r.system.start();
+		const probes = r.fb.probes.length;
+		listen(239_000);
+		assert.equal(r.fb.probes.length, probes, "a failure a minute ago: the memory holds, the wait doubled twice to 240 s");
+		listen(1000);
+		assert.equal(r.fb.probes.length, probes + 1);
+		stopClean(r);
+	});
+
+	t("r2-LIFE-U5 a rate fallback that waited for the page: the 60 s hold is counted from the tap", () => {
+		const r = fbRig({ mobile: true });
+		play(r);
+		hide(true);
+		r.server.fail({ kind: "rate", message: "", status: 429 });
+		assert.equal(r.c.snapshot().fallbackPending, true);
+		listen(45_000);
+		hide(false);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		listen(20_000);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 0, "65 s after the 429 but 20 s after the tap: held");
+		listen(39_000);
+		assert.equal(r.fb.probes.length, 0);
+		listen(1000);
+		assert.equal(r.fb.probes.length, 1, "60 s after the tap");
+		stopClean(r);
+	});
+
+	t("r2-LIFE-U8 the online event while a fallback waits for the page sends no probe; the tap then starts one", () => {
+		const r = fbRig({ mobile: true });
+		waitForPage(r, () => r.server.error("network"));
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 0);
+		assert.equal(r.c.snapshot().status, "paused");
+		assert.equal(r.c.snapshot().fallbackPending, true);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "system");
+		assert.equal(r.fb.probes.length, 1, "L3: one probe from the tap");
+		stopClean(r);
+	});
+});

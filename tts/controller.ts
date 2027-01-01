@@ -1876,14 +1876,26 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		return clamp(rate, r.min, r.max);
 	}
 
+	/** The engine whose speed range the saved speed follows: the chosen voice while the system voice stands in. */
+	private rateEngine(s: Session | null): TtsEngine | null {
+		if (!s) return null;
+		if (s.fb.on && s.engine.kind === "system") return this.deps.resolveEngine(this.env) ?? s.engine;
+		return s.engine;
+	}
+
 	private applyRate(raw: number): void {
 		const s = this.session;
-		const rate = this.clampRate(Math.round(raw * 20) / 20, s ? s.engine : null);
-		if (rate !== this.deps.device.get().rate) {
+		const chosen = this.rateEngine(s);
+		const rate = this.clampRate(Math.round(raw * 20) / 20, chosen);
+		const old = this.deps.device.get().rate;
+		if (rate !== old) {
+			// The engine reading now gets its own clamp of the saved speed (the system voice of a fallback).
+			const heard = this.clampRate(rate, s ? s.engine : null);
 			// onDeviceChange runs inside update(): it must not apply the same rate a second time.
-			if (s) this.appliedRate = rate;
+			if (s) this.appliedRate = heard;
 			this.deps.device.update({ rate });
-			if (s && s.engine.setRate(rate) === "restart") this.needRestart(s);
+			const changed = !s || chosen === s.engine || heard !== this.clampRate(old, s.engine);
+			if (s && changed && s.engine.setRate(heard) === "restart") this.needRestart(s);
 		}
 		this.render();
 	}
@@ -2423,7 +2435,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 
 	private render(): void {
 		const s = this.session;
-		const range = this.rateRange(s ? s.engine : null);
+		const range = this.rateRange(this.rateEngine(s));
 		const state: PlayerState = {
 			status: s ? s.status : "idle",
 			stalled: !!s && s.stalled,
