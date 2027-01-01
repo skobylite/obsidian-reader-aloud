@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { SystemEngine, unlockWanted, type SpeechBackend } from "../tts/system-engine";
 import type { DeviceSettings, DeviceStore, EngineEnv, PlatformInfo, SpeakCallbacks, SpeechChunk, TtsError } from "../tts/types";
 import { DEFAULT_DEVICE, DEFAULT_READ_ALOUD } from "../tts/types";
+import { FakeSynth, voice } from "./helpers/engine-fakes";
 
 /* ── fakes ─────────────────────────────────────────────────────────────── */
 
@@ -30,83 +31,6 @@ class Clock {
 		}
 		this.t = end;
 	}
-}
-
-interface FakeUtt {
-	text: string;
-	lang: string;
-	voice: SpeechSynthesisVoice | null;
-	rate: number;
-	volume: number;
-	onstart: ((e: unknown) => void) | null;
-	onend: ((e: unknown) => void) | null;
-	onerror: ((e: unknown) => void) | null;
-	onboundary: ((e: unknown) => void) | null;
-	onpause?: ((e: unknown) => void) | null;
-}
-
-class FakeSynth {
-	speaking = false;
-	paused = false;
-	pending = false;
-	spoken: FakeUtt[] = [];
-	cancels = 0;
-	queue: FakeUtt[] = [];
-	voices: SpeechSynthesisVoice[] = [];
-	listeners: (() => void)[] = [];
-	/** Blink and shipped WebKit deliver the cancelled utterance's error later, not inside cancel(). */
-	asyncCancel = false;
-	late: Array<() => void> = [];
-	getVoices(): SpeechSynthesisVoice[] {
-		return this.voices;
-	}
-	speak(u: FakeUtt): void {
-		this.spoken.push(u);
-		this.queue.push(u);
-		this.speaking = true;
-	}
-	cancel(): void {
-		this.cancels++;
-		const q = this.queue.splice(0);
-		this.speaking = false;
-		this.paused = false;
-		const fire = (): void => q.forEach((u, i) => u.onerror?.({ error: i === 0 ? "interrupted" : "canceled" }));
-		if (this.asyncCancel) this.late.push(fire);
-		else fire();
-	}
-	/** Deliver the queued late cancel errors. */
-	deliverLate(): void {
-		for (const fn of this.late.splice(0)) fn();
-	}
-	addEventListener(_type: string, fn: () => void): void {
-		this.listeners.push(fn);
-	}
-	removeEventListener(_type: string, fn: () => void): void {
-		this.listeners = this.listeners.filter((f) => f !== fn);
-	}
-	get last(): FakeUtt {
-		return this.spoken[this.spoken.length - 1];
-	}
-	start(u = this.last): void {
-		u.onstart?.({});
-	}
-	word(charIndex: number, charLength?: number, u = this.last, name = "word"): void {
-		u.onboundary?.({ name, charIndex, charLength });
-	}
-	end(u = this.last): void {
-		this.queue = this.queue.filter((x) => x !== u);
-		this.speaking = this.queue.length > 0;
-		u.onend?.({});
-	}
-	error(code: string, u = this.last): void {
-		this.queue = this.queue.filter((x) => x !== u);
-		this.speaking = this.queue.length > 0;
-		u.onerror?.({ error: code });
-	}
-}
-
-function voice(name: string, lang: string, isDefault = false): SpeechSynthesisVoice {
-	return { name, lang, voiceURI: name, localService: true, default: isDefault };
 }
 
 function setup(platform: PlatformInfo = { os: "mac", mobile: false, phone: false }, systemVoices: DeviceSettings["systemVoices"] = {}) {

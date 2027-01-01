@@ -7,29 +7,15 @@ import { HttpEngine } from "../tts/http-engine";
 import type { EngineClock, SinkFactory } from "../tts/http-engine";
 import { DEFAULT_DEVICE, DEFAULT_READ_ALOUD } from "../tts/types";
 import type {
-	ClipSink, DeviceSettings, DeviceStore, EngineEnv, HttpRequest, HttpResponse, LocalServerSettings, ModelInfo,
-	PlatformInfo, ReadAloudSettings, SinkClip, SinkEvents, SpeakCallbacks, SpeechChunk, TtsError,
+	DeviceSettings, DeviceStore, EngineEnv, HttpRequest, HttpResponse, LocalServerSettings, ModelInfo,
+	PlatformInfo, ReadAloudSettings, SinkClip, SpeakCallbacks, SpeechChunk, TtsError,
 } from "../tts/types";
 import { parseWav, pcmToWav } from "../tts/wav";
+import { FakeSink, mp3 } from "./helpers/engine-fakes";
 
 /* ── Audio fixtures ───────────────────────────────────────────────────────── */
 
-const FRAME = 417;
-const FRAME_SECONDS = 1152 / 44100;
 const KEY_VALUE = "test-key-not-real";
-
-/** MPEG-1 layer III frames, 128 kbps, 44.1 kHz. */
-function mp3(seconds: number): ArrayBuffer {
-	const frames = Math.max(2, Math.round(seconds / FRAME_SECONDS));
-	const out = new Uint8Array(frames * FRAME);
-	for (let i = 0; i < frames; i++) {
-		out[i * FRAME] = 0xff;
-		out[i * FRAME + 1] = 0xfb;
-		out[i * FRAME + 2] = 0x90;
-		out[i * FRAME + 3] = 0x64;
-	}
-	return out.buffer;
-}
 
 function wav(seconds: number, rate = 8000): ArrayBuffer {
 	return pcmToWav(new ArrayBuffer(Math.round(seconds * rate) * 2), rate);
@@ -109,60 +95,6 @@ class FakeClock implements EngineClock {
 			next[1].fn();
 		}
 		this.t = end;
-	}
-}
-
-class FakeSink implements ClipSink {
-	calls: string[] = [];
-	clips: SinkClip[] = [];
-	pos: { clipId: string; time: number } | null = null;
-	playResult: () => Promise<void> = () => Promise.resolve();
-	appendResult: ((clip: SinkClip) => Promise<number>) | null = null;
-	constructor(readonly kind: "swap" | "stream", readonly events: SinkEvents) {}
-	prime(): void {
-		this.calls.push("prime");
-	}
-	reset(): void {
-		this.calls.push("reset");
-		this.clips = [];
-	}
-	append(clip: SinkClip): Promise<number> {
-		this.calls.push(`append:${clip.id}`);
-		this.clips.push(clip);
-		if (this.appendResult) return this.appendResult(clip);
-		const d = clip.format === "wav" ? (parseWav(clip.bytes)?.duration ?? 0) : (clip.bytes.byteLength / FRAME) * FRAME_SECONDS;
-		return Promise.resolve(d);
-	}
-	play(): Promise<void> {
-		this.calls.push("play");
-		return this.playResult();
-	}
-	pause(): void {
-		this.calls.push("pause");
-	}
-	position(): { clipId: string; time: number } | null {
-		return this.pos;
-	}
-	seek(clipId: string, time: number): boolean {
-		this.calls.push(`seek:${clipId}:${time.toFixed(2)}`);
-		this.pos = { clipId, time };
-		return true;
-	}
-	setRate(rate: number): void {
-		this.calls.push(`rate:${rate}`);
-	}
-	setVolume(volume: number): void {
-		this.calls.push(`volume:${volume}`);
-	}
-	trimBefore(clipId: string): void {
-		this.calls.push(`trim:${clipId}`);
-	}
-	dispose(): void {
-		this.calls.push("dispose");
-	}
-	/** Calls other than rate and volume. */
-	actions(): string[] {
-		return this.calls.filter((c) => !c.startsWith("rate:") && !c.startsWith("volume:"));
 	}
 }
 

@@ -1,0 +1,375 @@
+import "./helpers/controller-env";
+import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
+import { describe, test } from "node:test";
+import type { App } from "obsidian";
+import { ReadAloudController } from "../tts/controller";
+import { HttpEngine, type EngineClock } from "../tts/http-engine";
+import { SystemEngine, type SpeechBackend } from "../tts/system-engine";
+import type { EngineEnv, HttpRequest, HttpResponse, VoiceSource } from "../tts/types";
+import { clock, fakeDocument } from "./helpers/controller-env";
+import { flush, makeRig, makeSpines, sentence, type Rig } from "./helpers/controller-world";
+import { FakeSink, FakeSynth, mp3, voice } from "./helpers/engine-fakes";
+
+// L7 of lead-rulings-3: the fallback with the real ReadAloudController, the real HttpEngine (fake transport and
+// sinks) and the real SystemEngine (fake speechSynthesis), on one manual clock. No request, no timer, no sound.
+
+const KEY_VALUE = "test-key-not-real";
+const BLOCKS = 30;
+/** Every sentence of the book, in reading order. */
+const SENTENCES: string[] = [];
+for (let b = 0; b < BLOCKS; b++) SENTENCES.push(sentence(0, b, "a"), sentence(0, b, "b"));
+
+const NOTICE_NETWORK = "Can't reach the OpenRouter voice. Reading with the system voice.";
+const NOTICE_KEY = "OpenRouter refused the API key. Reading with the system voice.";
+const NOTICE_DAILY = "The free daily limit for this OpenRouter model is used up. Reading with the system voice.";
+const NOTICE_BUSY = "OpenRouter is busy. Reading with the system voice.";
+
+/** L5: 9 s plus 10 ms for each character awaited. The first chunk of a play is one sentence of 20 characters. */
+const STALL_LIMIT = 9000 + 10 * 20;
+
+/* ── World ────────────────────────────────────────────────────────────── */
+
+type Answer = (req: HttpRequest) => Promise<HttpResponse>;
+
+interface World {
+	rig: Rig;
+	c: ReadAloudController;
+	http: HttpEngine;
+	sys: SystemEngine;
+	synth: FakeSynth;
+	sinks: FakeSink[];
+	/** Speech requests the HttpEngine sent. */
+	calls: HttpRequest[];
+	answer: { fn: Answer };
+}
+
+function bytes(text: string): ArrayBuffer {
+	const u8 = new TextEncoder().encode(text);
+	return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+}
+
+function reply(value: unknown, status = 200): HttpResponse {
+	return { status, headers: { "content-type": "application/json" }, bytes: bytes(JSON.stringify(value)) };
+}
+
+/** What OpenRouter sends for the default model: MP3 of about the length of the text, and word times. */
+function speech(req: HttpRequest): HttpResponse {
+	const input = String((JSON.parse(req.body ?? "{}") as { input?: unknown }).input);
+	const audio = Buffer.from(new Uint8Array(mp3(Math.max(1, input.length / 15)))).toString("base64");
+	return reply({ audio, media_type: "audio/mpeg", words: [] });
+}
+
+const never: Answer = () => new Promise<HttpResponse>(() => undefined);
+
+interface Hung {
+	answer: Answer;
+	resolve(res: HttpResponse): void;
+}
+
+/** A transport that holds the one request until the test answers it. */
+function hung(): Hung {
+	let resolve: (res: HttpResponse) => void = () => undefined;
+	let req: HttpRequest | null = null;
+	return {
+		answer: (r) => {
+			req = r;
+			return new Promise<HttpResponse>((res) => { resolve = res; });
+		},
+		resolve: (res) => {
+			if (!req) throw new Error("no request was sent");
+			resolve(res);
+		},
+	};
+}
+
+const made: World[] = [];
+
+function world(opts: { source?: VoiceSource; answer?: Answer } = {}): World {
+	const rig = makeRig({ spines: makeSpines([BLOCKS]) });
+	const d = rig.device.data;
+	d.source = opts.source ?? "openrouter";
+	d.openrouterKeyId = "or-key";
+	d.priceNoticeShown = true;
+	if (d.source === "local") d.local = { ...d.local, preset: "custom", endpoint: "http://127.0.0.1:8899/v1", model: "m", format: "mp3" };
+	const app = { secretStorage: { getSecret: (id: string) => (id === "or-key" ? KEY_VALUE : null) } } as unknown as App;
+	const env: EngineEnv = { app, settings: () => rig.host.settings(), device: rig.device, platform: { os: "mac", mobile: false, phone: false } };
+
+	// One clock for all: the engines' timers are the window's, which the manual clock replaces.
+	const engineClock: EngineClock = {
+		setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+		clearTimeout: (id) => window.clearTimeout(id),
+		now: () => clock.now,
+	};
+	const calls: HttpRequest[] = [];
+	const answer: { fn: Answer } = { fn: opts.answer ?? ((req) => Promise.resolve(speech(req))) };
+	const sinks: FakeSink[] = [];
+	const http = new HttpEngine(env, (req) => {
+		calls.push(req);
+		return answer.fn(req);
+	}, (kind, events) => {
+		const s = new FakeSink(kind, events);
+		sinks.push(s);
+		return s;
+	}, () => false, engineClock);
+
+	const synth = new FakeSynth();
+	synth.voices = [voice("Daniel", "en-GB", true)];
+	const backend: SpeechBackend = {
+		synth: synth as unknown as SpeechSynthesis,
+		createUtterance: (text) => ({
+			text, lang: "", voice: null, rate: 1, volume: 1, onstart: null, onend: null, onerror: null, onboundary: null,
+		}) as unknown as SpeechSynthesisUtterance,
+		setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+		clearTimeout: (id) => window.clearTimeout(id),
+		now: () => clock.now,
+	};
+	const sys = new SystemEngine(env, backend);
+
+	rig.engineRef.current = http;
+	rig.deps.fallback = { ...rig.fb.hooks(), systemUsable: () => true, system: () => sys };
+	const c = new ReadAloudController(rig.host, rig.deps);
+	c.load();
+	const w: World = { rig, c, http, sys, synth, sinks, calls, answer };
+	made.push(w);
+	return w;
+}
+
+/** Let promises and the engines' zero-delay work run. */
+async function settle(): Promise<void> {
+	await flush();
+	clock.tick(0);
+	await flush();
+}
+
+/** The system voice reads for `ms` of listening time, one sentence every 2 s. */
+async function systemReads(w: World, ms: number): Promise<void> {
+	const until = clock.now + ms;
+	while (clock.now < until) {
+		const u = w.synth.last;
+		u.onstart?.({});
+		clock.tick(Math.min(2000, until - clock.now));
+		if (clock.now >= until) return;
+		w.synth.end(u);
+		await settle();
+		if (w.synth.last === u) return;
+	}
+}
+
+/** The server voice plays the clip it was asked for: the sink's play head moves into it. */
+async function serverPlays(w: World): Promise<void> {
+	await settle();
+	const sink = w.sinks[w.sinks.length - 1];
+	const clip = sink.clips[sink.clips.length - 1];
+	sink.pos = { clipId: clip.id, time: 0.2 };
+	sink.events.onTick();
+	await settle();
+}
+
+function input(req: HttpRequest): string {
+	return String((JSON.parse(req.body ?? "{}") as { input?: unknown }).input);
+}
+
+function speechCalls(w: World): HttpRequest[] {
+	return w.calls.filter((r) => r.url.endsWith("/audio/speech"));
+}
+
+/** Stop and check that nothing is left: no timer once the engines' short settles end, no open probe. */
+async function stopClean(w: World): Promise<void> {
+	w.c.userStop();
+	await settle();
+	clock.tick(1000);
+	assert.equal(w.c.snapshot().status, "idle");
+	assert.equal(clock.pending, 0, "no timer may outlive the session");
+	assert.equal(w.rig.fb.openProbes, 0, "no probe may be left uncancelled");
+}
+
+function t(name: string, fn: () => Promise<void>): void {
+	test(name, async () => {
+		clock.install();
+		fakeDocument.reset();
+		try {
+			await fn();
+		} finally {
+			for (const w of made.splice(0)) {
+				w.c.unload();
+				w.http.dispose();
+				w.sys.dispose();
+			}
+			clock.uninstall();
+			fakeDocument.reset();
+		}
+	});
+}
+
+/* ── Cases ────────────────────────────────────────────────────────────── */
+
+describe("fallback with the real engines", () => {
+	t("RE1 the transport never answers: the system voice speaks at the stall limit; the hung request is abandoned", async () => {
+		const h = hung();
+		const w = world({ answer: h.answer });
+		w.c.userToggle();
+		await settle();
+		assert.equal(speechCalls(w).length, 1);
+		assert.equal(input(w.calls[0]), SENTENCES[0]);
+		clock.tick(STALL_LIMIT - 1);
+		await settle();
+		assert.equal(w.synth.spoken.length, 0, "no system speech before the limit");
+		clock.tick(1);
+		await settle();
+		assert.equal(w.synth.spoken.length, 1, "the system voice at the limit");
+		assert.equal(w.synth.last.text, SENTENCES[0]);
+		w.synth.start();
+		assert.deepEqual(w.rig.notes, [NOTICE_NETWORK]);
+		assert.equal(w.c.snapshot().engine, "system");
+		assert.equal(w.c.snapshot().fallback, true);
+		// The late answer is dropped: nothing reaches a sink, the system voice reads on.
+		h.resolve(speech(w.calls[0]));
+		await settle();
+		clock.tick(500);
+		await settle();
+		assert.equal(w.sinks.reduce((n, s) => n + s.clips.length, 0), 0, "the abandoned clip never reaches a sink");
+		assert.equal(w.synth.cancels, 0, "the system voice is not interrupted");
+		assert.equal(w.c.snapshot().engine, "system");
+		await stopClean(w);
+	});
+
+	t("RE2 the transport rejects: the system voice speaks at once, with no stall wait", async () => {
+		const w = world({ answer: () => Promise.reject(new Error("The Internet connection appears to be offline.")) });
+		w.c.userToggle();
+		await settle();
+		assert.equal(speechCalls(w).length, 1);
+		assert.equal(clock.now, 0, "no time has passed");
+		assert.equal(w.synth.spoken.length, 1);
+		assert.equal(w.synth.last.text, SENTENCES[0]);
+		w.synth.start();
+		assert.deepEqual(w.rig.notes, [NOTICE_NETWORK]);
+		await stopClean(w);
+	});
+
+	t("RE3 status 401: the system voice speaks, the API key Notice, and no probe ever", async () => {
+		const w = world({ answer: () => Promise.resolve(reply({ error: { message: "No auth credentials found" } }, 401)) });
+		w.c.userToggle();
+		await settle();
+		assert.equal(w.synth.spoken.length, 1);
+		w.synth.start();
+		assert.deepEqual(w.rig.notes, [NOTICE_KEY]);
+		await systemReads(w, 100_000);
+		assert.ok(w.synth.spoken.length > 40, "the system voice read on");
+		assert.equal(w.rig.fb.probes.length, 0, "no probe after a refused key");
+		assert.equal(speechCalls(w).length, 1, "no second speech request");
+		await stopClean(w);
+	});
+
+	t("RE4 status 429 with a daily limit: the error carries daily; the daily Notice; no probe", async () => {
+		const w = world({ answer: () => Promise.resolve(reply({ error: { message: "Rate limit exceeded: free-models-per-day" } }, 429)) });
+		w.c.userToggle();
+		await settle();
+		assert.equal(speechCalls(w).length, 1, "a daily limit is not retried");
+		assert.equal(w.synth.spoken.length, 1);
+		w.synth.start();
+		assert.deepEqual(w.rig.notes, [NOTICE_DAILY], "only an error with daily gives this text");
+		await systemReads(w, 100_000);
+		assert.equal(w.rig.fb.probes.length, 0, "no return after a daily limit");
+		await stopClean(w);
+	});
+
+	t("RE5 status 429 twice with no daily words: the busy Notice, no probe before 60 s, then a probe", async () => {
+		const w = world({ answer: () => Promise.resolve(reply({ error: { message: "Rate limit exceeded" } }, 429)) });
+		w.c.userToggle();
+		await settle();
+		assert.equal(speechCalls(w).length, 1);
+		assert.equal(w.synth.spoken.length, 0, "the engine waits to retry once");
+		clock.tick(1000);
+		await settle();
+		assert.equal(speechCalls(w).length, 2, "the retry");
+		assert.equal(w.synth.spoken.length, 1);
+		w.synth.start();
+		assert.deepEqual(w.rig.notes, [NOTICE_BUSY]);
+		await systemReads(w, 59_000);
+		assert.equal(w.rig.fb.probes.length, 0, "no probe before the 60 s hold ends");
+		await systemReads(w, 2000);
+		assert.equal(w.rig.fb.probes.length, 1, "a probe after the hold");
+		await stopClean(w);
+	});
+
+	t("RE6 a fallback, then a probe ok: the real HttpEngine reads the next chunk at the end of the system sentence", async () => {
+		let offline = true;
+		const w = world({ answer: (req) => (offline ? Promise.reject(new Error("offline")) : Promise.resolve(speech(req))) });
+		w.c.userToggle();
+		await settle();
+		assert.equal(w.synth.spoken.length, 1);
+		await systemReads(w, 61_000);
+		assert.equal(w.rig.fb.probes.length, 1, "a probe after 60 s of listening");
+		offline = false;
+		w.rig.fb.lastProbe.resolve("ok");
+		await settle();
+		const heard = w.synth.spoken.length;
+		const u = w.synth.last;
+		const before = speechCalls(w).length;
+		w.synth.end(u);
+		await settle();
+		const asked = speechCalls(w);
+		assert.ok(asked.length > before, "speech requests at the chunk end");
+		const next = SENTENCES[SENTENCES.indexOf(u.text) + 1];
+		assert.ok(input(asked[before]).startsWith(next), "the first is for the next chunk");
+		await serverPlays(w);
+		const snap = w.c.snapshot();
+		assert.equal(snap.engine, "server");
+		assert.equal(snap.fallback, false);
+		assert.equal(snap.status, "playing");
+		clock.tick(5000);
+		await settle();
+		assert.equal(w.synth.spoken.length, heard, "the system voice says nothing more");
+		await stopClean(w);
+	});
+
+	t("RE7 offline at play start with nothing cached: the system voice speaks inside the tap; no speech request", async () => {
+		const w = world();
+		w.rig.fb.onlineValue = false;
+		w.c.userToggle();
+		assert.equal(w.synth.spoken.length, 1, "spoken inside the tap");
+		assert.equal(w.synth.last.text, SENTENCES[0]);
+		await settle();
+		assert.equal(speechCalls(w).length, 0);
+		w.synth.start();
+		assert.deepEqual(w.rig.notes, [NOTICE_NETWORK]);
+		await stopClean(w);
+	});
+
+	t("RE8 audio that arrives 1 s before the stall limit: no fallback, the server voice reads", async () => {
+		const h = hung();
+		const w = world({ answer: h.answer });
+		w.c.userToggle();
+		await settle();
+		clock.tick(STALL_LIMIT - 1000);
+		await settle();
+		h.resolve(speech(w.calls[0]));
+		await serverPlays(w);
+		clock.tick(2000);
+		await settle();
+		assert.equal(w.synth.spoken.length, 0);
+		assert.deepEqual(w.rig.notes, []);
+		const snap = w.c.snapshot();
+		assert.equal(snap.engine, "server");
+		assert.equal(snap.fallback, false);
+		assert.equal(snap.status, "playing");
+		await stopClean(w);
+	});
+
+	t("RE9 source local with a transport that never answers: no fallback and no system utterance", async () => {
+		const w = world({ source: "local", answer: never });
+		w.c.userToggle();
+		await settle();
+		assert.equal(speechCalls(w).length, 1);
+		assert.equal(w.calls[0].url, "http://127.0.0.1:8899/v1/audio/speech");
+		clock.tick(60_000);
+		await settle();
+		assert.equal(w.synth.spoken.length, 0);
+		assert.deepEqual(w.rig.notes, []);
+		assert.equal(w.c.snapshot().fallback, false);
+		assert.equal(w.c.snapshot().engine, "server");
+		assert.equal(w.rig.fb.probes.length, 0);
+		await stopClean(w);
+	});
+});
