@@ -1625,6 +1625,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		this.stallTimer = window.setTimeout(() => {
 			this.stallTimer = null;
 			if (s.token !== token || !this.alive(s) || s.status === "paused" || !s.stalled) return;
+			// A phone with a hidden page cannot start the system voice: a slow clip may still arrive and play.
+			if (!this.systemNow()) return;
 			this.fallBack(s, { kind: "timeout", message: "" });
 		}, limit);
 	}

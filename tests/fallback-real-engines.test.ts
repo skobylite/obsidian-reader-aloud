@@ -453,7 +453,7 @@ describe("fallback with the real engines: review r2 repairs, batch 5", () => {
 		await stopClean(w);
 	});
 
-	t("r2-OWNER-U1 a locked iPhone and a clip that takes 12 s to arrive: at the stall limit reading pauses and waits for the page, the late clip does not resume it", async () => {
+	t("r2-OWNER-U1 M1 a locked iPhone and a clip that takes 12 s to arrive: at the stall limit reading waits on, and the late clip plays with the server voice", async () => {
 		let n = 0;
 		const h = held();
 		const w = world({ ios: true, answer: (req) => (++n === 1 ? Promise.resolve(speech(req)) : h.answer(req)) });
@@ -475,22 +475,63 @@ describe("fallback with the real engines: review r2 repairs, batch 5", () => {
 		clock.tick(1);
 		await settle();
 		let snap = w.c.snapshot();
-		assert.equal(snap.status, "paused", "at the limit reading pauses: a system voice cannot speak on a locked phone");
-		assert.equal(snap.fallbackPending, true);
+		assert.equal(snap.status, "playing", "at the limit the server voice still waits: a system voice cannot speak on a locked phone");
+		assert.equal(snap.fallbackPending, false);
 		assert.deepEqual(heard(w), [], "no system utterance while the page is hidden");
 		clock.tick(12_000 - (clock.now - start));
 		h.waiting[0].resolve(speech(h.waiting[0].req));
-		await settle();
+		await serverPlays(w);
 		clock.tick(2000);
 		await settle();
 		snap = w.c.snapshot();
-		assert.equal(snap.status, "paused", "the clip that arrives at 12 s does not resume reading");
+		assert.equal(snap.status, "playing", "the clip that arrives at 12 s is played");
+		assert.equal(snap.engine, "server", "by the server voice");
+		assert.equal(snap.fallback, false);
+		assert.equal(snap.fallbackPending, false);
+		assert.deepEqual(heard(w), []);
+		assert.deepEqual(w.rig.notes, []);
+		const last = w.sinks[w.sinks.length - 1];
+		assert.ok(last.clips.length > 0 && last.pos !== null, "the late clip reached the sink");
+		await stopClean(w);
+	});
+
+	t("M1-f a locked iPhone and a transport that never answers: nothing at the stall limit; at the engine's own timeout a pause with the fallback pending; the tap on the shown page reads with the system voice", async () => {
+		const w = world({
+			ios: true,
+			// The app's transport rejects with a TimeoutError once the engine's timeout has passed.
+			answer: (req) => new Promise<HttpResponse>((_resolve, reject) => {
+				window.setTimeout(() => reject(Object.assign(new Error("slow"), { name: "TimeoutError" })), req.timeoutMs);
+			}),
+		});
+		w.c.userToggle();
+		await settle();
+		fakeDocument.hidden = true;
+		fakeDocument.dispatch("visibilitychange");
+		assert.equal(speechCalls(w).length, 1);
+		const timeout = speechCalls(w)[0].timeoutMs;
+		assert.equal(timeout, 20_000 + 30 * SENTENCES[0].length, "the engine's own timeout");
+		const waiting = w.c.snapshot().status;
+		assert.equal(waiting, "loading", "the first clip is awaited");
+		clock.tick(STALL_LIMIT);
+		await settle();
+		let snap = w.c.snapshot();
+		assert.equal(snap.status, waiting, "nothing at the stall limit");
+		assert.equal(snap.fallbackPending, false);
+		assert.deepEqual(heard(w), []);
+		clock.tick(timeout - STALL_LIMIT - 1);
+		await settle();
+		assert.equal(w.c.snapshot().status, waiting, "1 ms before the engine's timeout it still waits");
+		clock.tick(1);
+		await settle();
+		snap = w.c.snapshot();
+		assert.equal(snap.status, "paused", "the engine's timeout pauses the session");
 		assert.equal(snap.fallbackPending, true);
+		assert.deepEqual(heard(w), [], "no system utterance while the page is hidden");
 		fakeDocument.hidden = false;
 		fakeDocument.dispatch("visibilitychange");
 		w.c.userToggle();
 		assert.equal(w.c.snapshot().engine, "system", "the tap on the shown page reads with the system voice");
-		assert.equal(heard(w).length, 1, "spoken inside the tap");
+		assert.deepEqual(heard(w), [SENTENCES[0]], "spoken inside the tap");
 		await stopClean(w);
 	});
 

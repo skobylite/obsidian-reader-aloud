@@ -1156,9 +1156,8 @@ describe("fallback: phones", () => {
 		// Play on the lock screen: the server voice.
 		r.c.userToggle();
 		assert.equal(r.c.snapshot().engine, "server");
-		r.server.stall(true);
-		listen(stallLimit(r));
-		assert.equal(r.c.snapshot().fallbackPending, true, "the watchdog armed: pending again");
+		r.server.error("network");
+		assert.equal(r.c.snapshot().fallbackPending, true, "an engine error: pending again");
 		r.c.userToggle();
 		r.server.start();
 		snap = r.c.snapshot();
@@ -3260,6 +3259,119 @@ describe("fallback: review d2 repairs, batch 2", () => {
 		r.system.start();
 		await returnNow(r);
 		assert.equal(r.server.last.req.rate, 0.8, "the OpenRouter voice comes back at the speed the listener chose");
+		stopClean(r);
+	});
+});
+
+/* ── Lead rulings 4: M1 ───────────────────────────────────────────────── */
+
+describe("fallback: M1 the watchdog acts only when the system voice can start now", () => {
+	/** A phone: play on the shown page, hide it, and let the server voice wait for its second chunk. */
+	function hiddenStall(): FbRig {
+		const r = fbRig({ mobile: true });
+		play(r);
+		hide(true);
+		r.server.end();
+		r.server.stall(true);
+		return r;
+	}
+
+	t("M1-a hidden phone, a stall past the limit: still playing and waiting, nothing pending; the late clip reads on", () => {
+		const r = hiddenStall();
+		const stops = r.server.stops;
+		const speaks = r.server.speaks.length;
+		listen(stallLimit(r) + 5000);
+		const snap = r.c.snapshot();
+		assert.equal(snap.status, "playing");
+		assert.equal(snap.stalled, true, "the spinner stays");
+		assert.equal(snap.fallbackPending, false);
+		assert.equal(snap.fallback, false);
+		assert.equal(r.system.speaks.length, 0, "no system speech behind a hidden page");
+		assert.equal(r.server.stops, stops, "the waiting request is not stopped");
+		assert.equal(r.server.hushes, 0);
+		assert.equal(r.server.speaks.length, speaks, "no new request");
+		r.server.start();
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(r.c.snapshot().stalled, false);
+		r.server.word(0, 4);
+		listen(30_000);
+		const after = r.c.snapshot();
+		assert.equal(after.status, "playing", "the server voice reads on");
+		assert.equal(after.fallback, false);
+		assert.equal(r.system.speaks.length, 0);
+		assert.deepEqual(r.notes, []);
+		stopClean(r);
+	});
+
+	t("M1-b hidden phone, a stall past the limit, the page shown while it waits: nothing at the show; a network error then reads with the system voice", () => {
+		const r = hiddenStall();
+		listen(stallLimit(r) + 1000);
+		const stops = r.server.stops;
+		hide(false);
+		let snap = r.c.snapshot();
+		assert.equal(snap.status, "playing");
+		assert.equal(snap.engine, "server");
+		assert.equal(snap.stalled, true);
+		assert.equal(snap.fallback, false);
+		assert.equal(r.system.speaks.length, 0, "nothing happens at the show");
+		assert.equal(r.server.stops, stops);
+		assert.deepEqual(r.notes, []);
+		r.server.error("network");
+		snap = r.c.snapshot();
+		assert.equal(snap.engine, "system");
+		assert.equal(snap.fallback, true);
+		assert.equal(r.system.speaks.length, 1);
+		assert.deepEqual(r.notes, [], "no Notice before the system voice starts");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	for (const when of ["before", "after"] as const) {
+		t(`M1-c hidden phone, a stall, an engine error ${when} the limit: pending and paused, as before`, () => {
+			const r = hiddenStall();
+			listen(when === "before" ? stallLimit(r) - 1000 : stallLimit(r) + 1000);
+			assert.equal(r.c.snapshot().fallbackPending, false);
+			r.server.error("timeout");
+			const snap = r.c.snapshot();
+			assert.equal(snap.status, "paused");
+			assert.equal(snap.pauseReason, "external");
+			assert.equal(snap.fallbackPending, true);
+			assert.equal(snap.fallback, false);
+			assert.equal(r.system.speaks.length, 0);
+			stopClean(r);
+		});
+	}
+
+	t("M1-d a phone with the page shown: the watchdog falls back at the limit", () => {
+		const r = fbRig({ mobile: true });
+		play(r);
+		r.server.end();
+		r.server.stall(true);
+		listen(stallLimit(r) - 1);
+		assert.equal(r.system.speaks.length, 0);
+		listen(1);
+		assert.equal(r.system.speaks.length, 1);
+		assert.equal(r.c.snapshot().fallback, true);
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	t("M1-e a computer with a hidden window and a stall: the system voice reads at the limit", () => {
+		const r = fbRig();
+		play(r);
+		hide(true);
+		r.server.end();
+		r.server.stall(true);
+		listen(stallLimit(r) - 1);
+		assert.equal(r.system.speaks.length, 0);
+		listen(1);
+		assert.equal(r.system.speaks.length, 1, "a computer reads on in a hidden window");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.equal(r.c.snapshot().status, "playing");
+		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
 		stopClean(r);
 	});
 });
