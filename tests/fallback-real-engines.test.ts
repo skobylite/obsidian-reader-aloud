@@ -85,15 +85,20 @@ function hung(): Hung {
 
 const made: World[] = [];
 
-function world(opts: { source?: VoiceSource; answer?: Answer } = {}): World {
-	const rig = makeRig({ spines: makeSpines([BLOCKS]) });
+function world(opts: { source?: VoiceSource; answer?: Answer; ios?: boolean } = {}): World {
+	const rig = makeRig({ spines: makeSpines([BLOCKS]), mobile: !!opts.ios });
 	const d = rig.device.data;
 	d.source = opts.source ?? "openrouter";
 	d.openrouterKeyId = "or-key";
 	d.priceNoticeShown = true;
 	if (d.source === "local") d.local = { ...d.local, preset: "custom", endpoint: "http://127.0.0.1:8899/v1", model: "m", format: "mp3" };
 	const app = { secretStorage: { getSecret: (id: string) => (id === "or-key" ? KEY_VALUE : null) } } as unknown as App;
-	const env: EngineEnv = { app, settings: () => rig.host.settings(), device: rig.device, platform: { os: "mac", mobile: false, phone: false } };
+	const env: EngineEnv = {
+		app, settings: () => rig.host.settings(), device: rig.device,
+		platform: opts.ios ? { os: "ios", mobile: true, phone: true } : { os: "mac", mobile: false, phone: false },
+	};
+	// The one-time screen-lock Notice for system voices on phones is not under test here.
+	if (opts.ios) rig.device.writeCache("notice:screen-lock", true);
 
 	// One clock for all: the engines' timers are the window's, which the manual clock replaces.
 	const engineClock: EngineClock = {
@@ -370,6 +375,155 @@ describe("fallback with the real engines", () => {
 		assert.equal(w.c.snapshot().fallback, false);
 		assert.equal(w.c.snapshot().engine, "server");
 		assert.equal(w.rig.fb.probes.length, 0);
+		await stopClean(w);
+	});
+});
+
+describe("fallback with the real engines: review r2 repairs, batch 5", () => {
+	/** Requests that the test answers by hand, in the order they were sent. */
+	function held(): { answer: Answer; waiting: Array<{ req: HttpRequest; resolve(res: HttpResponse): void }> } {
+		const waiting: Array<{ req: HttpRequest; resolve(res: HttpResponse): void }> = [];
+		return {
+			waiting,
+			answer: (req) => new Promise<HttpResponse>((resolve) => { waiting.push({ req, resolve }); }),
+		};
+	}
+
+	/** Utterances with text: the silent unlock of R1 is not one. */
+	function heard(w: World): string[] {
+		return w.synth.spoken.map((u) => u.text).filter((text) => text !== "");
+	}
+
+	t("r2-TEST-U12 RE5 the 60 s hold of a busy OpenRouter voice holds against the online event and a play tap", async () => {
+		const w = world({ answer: () => Promise.resolve(reply({ error: { message: "Rate limit exceeded" } }, 429)) });
+		w.c.userToggle();
+		await settle();
+		clock.tick(1000);
+		await settle();
+		assert.equal(w.synth.spoken.length, 1, "the system voice after the retried 429");
+		w.synth.start();
+		assert.deepEqual(w.rig.notes, [NOTICE_BUSY]);
+		await systemReads(w, 30_000);
+		w.rig.fb.goOnline();
+		await settle();
+		assert.equal(w.rig.fb.probes.length, 0, "the online event sends no probe inside the hold");
+		w.c.userToggle();
+		w.c.userToggle();
+		await settle();
+		assert.equal(w.c.snapshot().engine, "system");
+		assert.equal(w.rig.fb.probes.length, 0, "a play tap sends no probe inside the hold");
+		await systemReads(w, 35_000);
+		assert.equal(w.rig.fb.probes.length, 1, "a probe once the hold has passed");
+		await stopClean(w);
+	});
+
+	t("r2-OWNER-U2 a return on a weak link asks first for one sentence; if it needs longer than that sentence's limit, the system voice reads it", async () => {
+		let down = true;
+		const h = held();
+		const w = world({ answer: (req) => (down ? Promise.reject(new Error("offline")) : h.answer(req)) });
+		w.c.userToggle();
+		await settle();
+		await systemReads(w, 61_000);
+		assert.equal(w.rig.fb.probes.length, 1);
+		down = false;
+		w.rig.fb.lastProbe.resolve("ok");
+		await settle();
+		const u = w.synth.last;
+		const next = SENTENCES[SENTENCES.indexOf(u.text) + 1];
+		w.synth.end(u);
+		await settle();
+		assert.ok(h.waiting.length >= 1, "the return asks for speech at the chunk end");
+		assert.equal(input(h.waiting[0].req), next, "the first request of a return is the next sentence alone");
+		assert.equal(w.c.snapshot().engine, "server");
+		const spoken = w.synth.spoken.length;
+		const limit = 9000 + 10 * next.length;
+		clock.tick(limit - 1);
+		await settle();
+		assert.equal(w.synth.spoken.length, spoken, "no system speech before that sentence's limit");
+		clock.tick(1);
+		await settle();
+		assert.equal(w.synth.spoken.length, spoken + 1, "the system voice at the limit");
+		assert.equal(w.synth.last.text, next, "it reads the sentence the return asked for");
+		assert.equal(w.c.snapshot().engine, "system");
+		// The answer at 12 s comes too late: the system voice reads on.
+		clock.tick(12_000 - limit);
+		for (const x of h.waiting.splice(0)) x.resolve(speech(x.req));
+		await settle();
+		assert.equal(w.c.snapshot().engine, "system");
+		await stopClean(w);
+	});
+
+	t("r2-OWNER-U1 a locked iPhone and a clip that takes 12 s to arrive: at the stall limit reading pauses and waits for the page, the late clip does not resume it", async () => {
+		let n = 0;
+		const h = held();
+		const w = world({ ios: true, answer: (req) => (++n === 1 ? Promise.resolve(speech(req)) : h.answer(req)) });
+		w.c.userToggle();
+		await serverPlays(w);
+		assert.equal(w.c.snapshot().engine, "server");
+		assert.equal(w.c.snapshot().status, "playing");
+		fakeDocument.hidden = true;
+		fakeDocument.dispatch("visibilitychange");
+		const sink = w.sinks[w.sinks.length - 1];
+		sink.events.onClipEnd(sink.clips[0].id);
+		await settle();
+		assert.equal(h.waiting.length, 1, "the second chunk is still on its way");
+		const limit = 9000 + 10 * input(h.waiting[0].req).length;
+		const start = clock.now;
+		clock.tick(limit - 1);
+		await settle();
+		assert.equal(w.c.snapshot().status, "playing", "before the limit the server voice still waits");
+		clock.tick(1);
+		await settle();
+		let snap = w.c.snapshot();
+		assert.equal(snap.status, "paused", "at the limit reading pauses: a system voice cannot speak on a locked phone");
+		assert.equal(snap.fallbackPending, true);
+		assert.deepEqual(heard(w), [], "no system utterance while the page is hidden");
+		clock.tick(12_000 - (clock.now - start));
+		h.waiting[0].resolve(speech(h.waiting[0].req));
+		await settle();
+		clock.tick(2000);
+		await settle();
+		snap = w.c.snapshot();
+		assert.equal(snap.status, "paused", "the clip that arrives at 12 s does not resume reading");
+		assert.equal(snap.fallbackPending, true);
+		fakeDocument.hidden = false;
+		fakeDocument.dispatch("visibilitychange");
+		w.c.userToggle();
+		assert.equal(w.c.snapshot().engine, "system", "the tap on the shown page reads with the system voice");
+		assert.equal(heard(w).length, 1, "spoken inside the tap");
+		await stopClean(w);
+	});
+
+	t("r2-TEST-U15 R1 a play tap inside the settle wait after a stop loses the unlock; a later fallback outside a tap asks for a tap, and the tap reads", async () => {
+		const w = world({ ios: true, answer: () => Promise.reject(new Error("The Internet connection appears to be offline.")) });
+		w.rig.fb.onlineValue = false;
+		w.c.userToggle();
+		assert.deepEqual(heard(w), [SENTENCES[0]], "offline: the system voice inside the tap");
+		// The default hook: unlock the shared real SystemEngine.
+		const hooks = w.rig.deps.fallback;
+		if (!hooks) throw new Error("no fallback hooks");
+		let asked = 0;
+		hooks.unlockSystem = (): void => {
+			asked++;
+			w.sys.unlock();
+		};
+		w.c.userStop();
+		w.rig.fb.onlineValue = true;
+		w.c.userToggle();
+		assert.equal(asked, 1, "R1: the play tap asks for the unlock");
+		assert.equal(w.synth.spoken.filter((u) => u.text === "").length, 0, "K7: no unlock inside the settle wait");
+		await settle();
+		assert.equal(speechCalls(w).length, 1, "the OpenRouter voice is asked");
+		// The network fails outside the tap. This phone ignores speech outside a gesture: nothing starts.
+		clock.tick(60_000);
+		await settle();
+		assert.deepEqual(w.rig.notes, ["Read aloud paused. Tap play to try again."]);
+		assert.equal(w.c.snapshot().status, "paused");
+		const before = heard(w).length;
+		assert.ok(before > 1, "the system voice was tried");
+		w.c.userToggle();
+		assert.equal(w.c.snapshot().engine, "system");
+		assert.equal(heard(w).length, before + 1, "the tap reads with the system voice, inside the tap");
 		await stopClean(w);
 	});
 });

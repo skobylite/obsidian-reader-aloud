@@ -5,6 +5,7 @@ import type { DeviceSettings, DeviceStore, EngineEnv, ReadAloudSettings } from "
 import { DEFAULT_DEVICE, DEFAULT_READ_ALOUD } from "../tts/types";
 import { onBeforeSample, playSample, sampleErrorText, stopSample } from "../tts/sample";
 import { openModelPicker, openVoicePicker } from "../tts/pickers";
+import { requestUrlLog } from "./stubs/obsidian";
 
 /* ── Main-window globals the system engine and the sample read ─────────── */
 
@@ -342,4 +343,46 @@ test("B7: an OpenRouter sample that fails returns its own sentence and never fal
 	assert.equal(msg, "Server audio could not play.");
 	assert.equal(synth.spoken.length, before, "no system utterance");
 	stopSample();
+});
+
+/** Just enough of an audio element for the server engine's sink to be made under Node. */
+class FakeAudio {
+	paused = true;
+	preload = "";
+	preservesPitch = true;
+	src = "";
+	srcObject: unknown = null;
+	currentTime = 0;
+	duration = NaN;
+	readyState = 0;
+	volume = 1;
+	playbackRate = 1;
+	defaultPlaybackRate = 1;
+	play(): Promise<void> { this.paused = false; return Promise.resolve(); }
+	pause(): void { this.paused = true; }
+	load(): void {}
+	addEventListener(): void {}
+	removeEventListener(): void {}
+	removeAttribute(): void {}
+	getAttribute(): string | null { return null; }
+	hasAttribute(): boolean { return false; }
+}
+
+test("r2-TEST-U14 B7: an OpenRouter sample whose request fails with a network error returns the network sentence and never falls back to the system voice", async () => {
+	const { env } = makeEnv({ source: "openrouter", openrouterKeyId: "openrouter-key" });
+	(env.app as unknown as Record<string, unknown>).secretStorage = { getSecret: (id: string) => id === "openrouter-key" ? "test-key-not-real" : null };
+	g.Audio = FakeAudio;
+	try {
+		const before = synth.spoken.length;
+		const sent = requestUrlLog.length;
+		const msg = await playSample(env, "A sample.", "en");
+		// With an audio element the request is sent; the unit-test requestUrl rejects it like a dead network.
+		assert.equal(requestUrlLog.length, sent + 1, "the sample asked OpenRouter once");
+		assert.equal(msg, "Can't reach OpenRouter. Check your internet connection.");
+		await tick();
+		assert.equal(synth.spoken.length, before, "no system utterance");
+	} finally {
+		stopSample();
+		delete g.Audio;
+	}
 });

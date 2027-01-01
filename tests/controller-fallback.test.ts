@@ -2531,3 +2531,24 @@ describe("fallback: review r2 repairs, batch 4", () => {
 		stopClean(r);
 	});
 });
+
+describe("fallback: review r2 repairs, batch 5", () => {
+	t("r2-TEST-U11 L5 a resume deep inside a long chunk waits for the whole chunk: 10,460 ms, not the rest of it", () => {
+		const r = fbRig();
+		toSecondChunk(r);
+		r.server.word(120, 125);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().status, "paused");
+		r.c.userToggle();
+		const req = r.server.last.req;
+		assert.equal(req.chunk.text.length, 146, "the resume asks for the whole chunk");
+		assert.ok(req.fromChar >= 100, `the resume starts deep inside it (at ${req.fromChar})`);
+		r.server.stall(true);
+		listen(10_459);
+		assert.equal(r.system.speaks.length, 0, "the limit counts every character of the chunk, not only the rest");
+		listen(1);
+		assert.equal(r.system.speaks.length, 1);
+		assert.equal(r.c.snapshot().fallback, true);
+		stopClean(r);
+	});
+});
