@@ -4372,3 +4372,108 @@ describe("g2 repair: a return, then changes outside a fallback", () => {
 		stopClean(r);
 	});
 });
+
+describe("g3 repair: a source change to one without a fallback clears the whole fallback", () => {
+	async function returnNow(r: FbRig): Promise<void> {
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+	}
+	function sourceRoundTrip(r: FbRig): void {
+		r.engineRef.current = r.system;
+		r.device.update({ source: "system" });
+		r.system.start();
+		r.engineRef.current = r.server;
+		r.device.update({ source: "openrouter" });
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+	}
+
+	t("g3-CODE-1 a system voice that failed before it started, then the source system reads and back: the next network failure reads with the system voice", () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("network");
+		r.system.error("engine");
+		assert.equal(r.c.snapshot().status, "paused");
+		assert.ok(!r.notes.includes(NOTICE_NETWORK), "the system voice never started: no fallback Notice");
+		r.c.userToggle();
+		r.server.start();
+		sourceRoundTrip(r);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system", "nothing of the old fallback applies after a source change");
+		stopClean(r);
+	});
+
+	t("g3-CODE-1b a system voice that started and then failed, then the source system reads and back: the next network failure reads with the system voice", () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("network");
+		r.system.start();
+		r.system.error("engine");
+		assert.equal(r.c.snapshot().status, "paused");
+		r.c.userToggle();
+		r.server.start();
+		sourceRoundTrip(r);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		stopClean(r);
+	});
+
+	t("g3-TEST-1a a return, a key change (texts forgotten, returns kept), source to system and back, a network failure: the probe comes after 60 s", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		await returnNow(r);
+		r.fb.config = "key-2";
+		r.device.update({ openrouterKeyId: "another-key" });
+		r.server.start();
+		sourceRoundTrip(r);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		const probes = r.fb.probes.length;
+		listen(60_000);
+		assert.equal(r.fb.probes.length, probes + 1, "the doubled wait of the earlier return was cleared");
+		stopClean(r);
+	});
+
+	t("g3-TEST-1b a return that held 10 minutes (returns cleared, texts kept), source to system and back, the same failure: its text shows again", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		await returnNow(r);
+		listen(600_000);
+		sourceRoundTrip(r);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	t("g3-TEST-2 three returns (the limit), source to system and back, a network failure: a probe after 60 s", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		for (const wait of [60_000, 120_000, 240_000]) {
+			if (wait > 60_000) {
+				r.server.error("network");
+				r.system.start();
+			}
+			listen(wait);
+			r.fb.lastProbe.resolve("ok");
+			await flush();
+			r.system.end();
+			assert.equal(r.c.snapshot().engine, "server");
+			r.server.start();
+		}
+		sourceRoundTrip(r);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		const probes = r.fb.probes.length;
+		listen(60_000);
+		assert.equal(r.fb.probes.length, probes + 1, "the return limit was cleared by the source change");
+		stopClean(r);
+	});
+});
