@@ -3375,3 +3375,78 @@ describe("fallback: M1 the watchdog acts only when the system voice can start no
 		stopClean(r);
 	});
 });
+
+/* ── Lead rulings 4: M3 ───────────────────────────────────────────────── */
+
+describe("speed presses: M3 Speed up and Slow down step from the speed that is heard, in every session", () => {
+	/** A play session on an engine of the given source and speed range, at a saved speed. */
+	function reading(source: VoiceSource, rate: number, range: { min: number; max: number }, opts: { mobile?: boolean; os?: "mac" | "ios" } = {}): FbRig & { engine: FakeEngine } {
+		const r = fbRig({ source, ...opts });
+		const engine = source === "system" ? new FakeEngine("system") : r.server;
+		engine.capsValue = { ...engine.capsValue, rate: range };
+		r.engineRef.current = r.engine = engine;
+		r.device.data.rate = rate;
+		r.c.userToggle();
+		engine.start();
+		return { ...r, engine };
+	}
+
+	t("M3 source system on an iPhone that reads 0.5 to 2, saved 2.5: one Slow down saves 1.9 and is heard at 1.9", () => {
+		const r = reading("system", 2.5, { min: 0.5, max: 2 }, { mobile: true, os: "ios" });
+		assert.equal(r.engine.last.req.rate, 2, "the system voice reads the saved 2.5 at 2");
+		const speaks = r.engine.speaks.length;
+		r.c.userNudgeRate(-1);
+		listen(250);
+		assert.equal(r.device.data.rate, 1.9, "the first Slow down steps down from the heard 2");
+		assert.deepEqual(r.engine.rates, [1.9]);
+		assert.equal(r.engine.speaks.length, speaks + 1, "the sentence restarts at 1.9");
+		assert.equal(r.engine.last.req.rate, 1.9);
+		assert.equal(r.c.snapshot().fallback, false);
+		stopClean(r);
+	});
+
+	t("M3 source system on an iPhone, saved 2.5: Speed up saves nothing and restarts nothing", () => {
+		const r = reading("system", 2.5, { min: 0.5, max: 2 }, { mobile: true, os: "ios" });
+		const speaks = r.engine.speaks.length;
+		r.c.userNudgeRate(1);
+		listen(250);
+		assert.equal(r.device.data.rate, 2.5, "the saved speed stays");
+		assert.deepEqual(r.engine.rates, []);
+		assert.equal(r.engine.speaks.length, speaks, "no restart for nothing");
+		stopClean(r);
+	});
+
+	t("M3 guard: a server session at 1.0: Speed up saves 1.1", () => {
+		const r = reading("openrouter", 1, { min: 0.5, max: 3 });
+		r.c.userNudgeRate(1);
+		listen(250);
+		assert.equal(r.device.data.rate, 1.1);
+		assert.deepEqual(r.engine.rates, [1.1]);
+		stopClean(r);
+	});
+
+	t("M3 guard: a server session at 3.0: Speed up saves nothing; at 0.5 Slow down saves nothing", () => {
+		const fast = reading("openrouter", 3, { min: 0.5, max: 3 });
+		fast.c.userNudgeRate(1);
+		listen(250);
+		assert.equal(fast.device.data.rate, 3);
+		assert.deepEqual(fast.engine.rates, []);
+		fast.c.userStop();
+		for (const c of made.splice(0)) c.unload();
+		const slow = reading("openrouter", 0.5, { min: 0.5, max: 3 });
+		slow.c.userNudgeRate(-1);
+		listen(250);
+		assert.equal(slow.device.data.rate, 0.5);
+		assert.deepEqual(slow.engine.rates, []);
+		stopClean(slow);
+	});
+
+	t("M3 guard: source system on a computer at 1.45: Slow down saves 1.35", () => {
+		const r = reading("system", 1.45, { min: 0.5, max: 3 });
+		r.c.userNudgeRate(-1);
+		listen(250);
+		assert.equal(r.device.data.rate, 1.35);
+		assert.deepEqual(r.engine.rates, [1.35]);
+		stopClean(r);
+	});
+});

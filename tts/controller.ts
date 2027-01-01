@@ -727,8 +727,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const owner = activeSession ?? this;
 		const s = owner.session;
 		let rate = owner.deps.device.get().rate;
-		if (s && s.fb.on) {
-			// While the system voice stands in, a press steps from the speed the listener hears and stops at its edge.
+		if (s) {
+			// A press steps from the speed the listener hears and stops at the edge of what the reading voice can do.
 			const range = owner.shownRange(s);
 			rate = clamp(rate, range.min, range.max);
 			const next = clamp(rate + direction * 0.1, range.min, range.max);
