@@ -829,6 +829,18 @@ test("R1: unlock does nothing while an utterance is current and the synth is idl
 	assert.equal(synth.spoken.length, spoken, "no empty utterance over the settle wait");
 });
 
+test("TEST-U4: unlock does nothing while an utterance is current, even with the synth idle and no settle wait open", () => {
+	const { synth, engine, clock } = setup(IOS);
+	engine.speak({ chunk: chunk(TEXT), fromChar: 0, rate: 1, volume: 1, token: 1 }, recorder().cb);
+	// iOS may ignore a speak() outside a tap with no event: the utterance stays ours while the synth is idle.
+	synth.speaking = false;
+	synth.paused = false;
+	assert.equal(clock.timers.size > 0, true, "the start watchdog runs, no settle wait");
+	engine.unlock();
+	assert.equal(synth.spoken.length, 1, "no empty utterance over our own");
+	assert.equal(synth.cancels, 0);
+});
+
 test("SAFE-U1: unlock does nothing while the settle wait after a stop is open, and unlocks once it has ended", () => {
 	const { synth, engine, clock } = setup(IOS);
 	synth.asyncCancel = true;

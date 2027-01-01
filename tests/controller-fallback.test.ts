@@ -2,6 +2,7 @@ import "./helpers/controller-env";
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { ReadAloudController, activeReadAloud } from "../tts/controller";
+import { defaultFallbackHooks } from "../tts/engines";
 import { playSample } from "../tts/sample";
 import { clock, fakeDocument } from "./helpers/controller-env";
 import {
@@ -1468,6 +1469,95 @@ describe("fallback: review repairs", () => {
 		r.c.userToggle();
 		assert.equal(r.c.snapshot().fallbackPending, true);
 		assert.equal(r.fb.lastProbe.cancelled, true);
+		stopClean(r);
+	});
+
+	t("TEST-U3 R1 read from here on an idle openrouter session on iOS unlocks once, before prime", () => {
+		const r = fbRig({ mobile: true, os: "ios" });
+		let primedAt = -1;
+		const prime = r.server.prime.bind(r.server);
+		r.server.prime = (): void => {
+			primedAt = r.fb.unlocks;
+			prime();
+		};
+		r.host.page = 1;
+		r.c.userReadFromHere();
+		assert.equal(r.fb.unlocks, 1);
+		assert.equal(primedAt, 1, "the unlock comes before prime");
+		assert.equal(r.server.speaks.length, 1);
+		stopClean(r);
+	});
+
+	t("TEST-U5 parking a fallback at a chunk end (the system voice gone) cancels the probe in flight", () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 1);
+		const probe = r.fb.lastProbe;
+		// The system voice can no longer be used: the next chunk goes back to the server voice.
+		r.fb.system = null;
+		r.system.end();
+		const snap = r.c.snapshot();
+		assert.equal(snap.engine, "server");
+		assert.equal(snap.fallback, false);
+		assert.equal(snap.fallbackPending, true);
+		assert.equal(probe.cancelled, true);
+		stopClean(r);
+	});
+
+	t("TEST-U7 two windows: reading in another view cancels the probe in flight of the preempted view", async () => {
+		const r = fbRig();
+		const other = controller(r);
+		fallBackNetwork(r);
+		r.fb.goOnline();
+		const probe = r.fb.lastProbe;
+		other.userReadFromHere();
+		assert.equal(probe.cancelled, true);
+		assert.equal(r.c.snapshot().status, "idle");
+		assert.equal(activeReadAloud(), other);
+		probe.resolve("ok");
+		await flush();
+		other.userStop();
+		assert.equal(clock.pending, 0, "no timer may outlive the session");
+		assert.equal(r.fb.openProbes, 0);
+	});
+
+	t("TEST-U8 a skip clamped to the end at the moment of a switch is dropped: the system voice starts at the failure", () => {
+		const r = fbRig();
+		r.host.settingsValue.skipSeconds = 600;
+		toSecondChunk(r);
+		r.server.word(0, 4);
+		r.c.userSkip(1);
+		listen(100);
+		r.server.error("network");
+		assert.equal(r.system.speaks.length, 1);
+		assert.equal(r.system.last.req.chunk.id, chunkId(0, 0, "b"), "the sentence that failed, not the end");
+		listen(1000);
+		assert.equal(r.system.speaks.length, 1, "the press is not applied after the switch");
+		assert.equal(r.c.snapshot().engine, "system");
+		stopClean(r);
+	});
+
+	t("TEST-U10 F3 through the default configKey: a key pasted again under the same id is seen while the system voice reads", () => {
+		const r = fbRig();
+		const secrets: Record<string, string> = {};
+		(r.host.app as unknown as Record<string, unknown>).secretStorage = { getSecret: (id: string) => secrets[id] ?? null };
+		r.device.data.openrouterKeyId = "openrouter-key";
+		const hooks = r.deps.fallback;
+		assert.ok(hooks);
+		const real = defaultFallbackHooks();
+		hooks.configKey = (env) => real.configKey(env);
+		play(r);
+		r.server.error("auth");
+		r.system.start();
+		const speaks = r.server.speaks.length;
+		listen(60_000);
+		assert.equal(r.c.snapshot().engine, "system", "the same secret: no return after a refused key");
+		secrets["openrouter-key"] = "test-key-not-real";
+		listen(60_000);
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(r.c.snapshot().fallback, false);
+		assert.equal(r.server.speaks.length, speaks + 1);
 		stopClean(r);
 	});
 });

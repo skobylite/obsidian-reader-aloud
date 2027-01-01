@@ -1183,6 +1183,42 @@ test("ONE-3: with Two when they fit, resolveLayoutMode keeps today's break point
 	assert.equal(resolve.call({ ...view, verticalPages: true }, 3000, "spread", { isMobile: true }, layoutStatics(), () => false), "single");
 });
 
+test("TEST-U12 C2: with Page turns Vertical, One and Two when they fit both give one column at every width, on desktop and tablet", () => {
+	const resolve = compileFunction(inner("\tprivate resolveLayoutMode("), ["candidateWidth", "previous", "Platform", "ReaderView", "onePageOn"]) as
+		(this: unknown, w: number, p: string, platform: unknown, rv: unknown, one: unknown) => string;
+	const view = { verticalPages: true, app: {}, getZoomFactor: () => 1, getReadableLineWidth: () => 700, getSpreadFontSize: () => 16 };
+	for (const one of [true, false]) {
+		for (const isMobile of [false, true]) {
+			for (const width of [1100, 2400, 5000]) {
+				assert.equal(resolve.call(view, width, "spread", { isMobile }, layoutStatics(), () => one), "single", `${width} one=${one} mobile=${isMobile}`);
+			}
+		}
+	}
+	// The same wide pane with Sideways turns: One decides.
+	assert.equal(resolve.call({ ...view, verticalPages: false }, 2400, "spread", { isMobile: false }, layoutStatics(), () => true), "single");
+	assert.equal(resolve.call({ ...view, verticalPages: false }, 2400, "spread", { isMobile: false }, layoutStatics(), () => false), "spread");
+});
+
+test("TEST-U11 C4: One is read only by the layout choice, the appearance signature and its control, so saved places, page numbers, highlights, search and read-aloud follow take the single-page path of a narrow pane", () => {
+	const src = code(main);
+	const methodOf = (at: number): string => {
+		// The nearest method start or top-level declaration before `at`.
+		const m = /\n(?:\t(?:private |async |static )*(\w+)\(|(?:export )?(?:async )?(?:function|class|const|let) \w+)/g;
+		let name = "(top level)";
+		for (let hit = m.exec(src); hit && hit.index < at; hit = m.exec(src)) name = hit[1] ?? "(top level)";
+		return name;
+	};
+	const uses = (pattern: RegExp): string[] => {
+		const out: string[] = [];
+		for (const hit of src.matchAll(pattern)) out.push(methodOf(hit.index ?? 0));
+		return out;
+	};
+	assert.deepEqual(uses(/\bonePageOn\(this\.app\)/g), ["appearanceSignature", "resolveLayoutMode", "getControlValue"]);
+	assert.deepEqual(uses(/\bPAGES_ON_SCREEN_KEY\b/g), ["(top level)", "(top level)", "resetAppearance", "setControlValue"]);
+	// Everything else reads the layout mode, and only resolveLayoutMode picks it.
+	assert.match(inner("\tprivate resolveLayoutMode("), /if \(this\.verticalPages \|\| onePageOn\(this\.app\)\) return "single";/);
+});
+
 test("ONE-4: the appearance signature changes with the choice, so an open book is laid out again", () => {
 	const signature = compileFunction(inner("\tprivate appearanceSignature(): string {"), ["onePageOn"]) as (this: unknown, one: unknown) => string;
 	const apply = compileFunction(inner("\tapplyReaderAppearance(): void {"), ["applyCssVars", "appearanceVars"]) as (this: unknown, a: unknown, b: unknown) => void;
