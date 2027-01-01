@@ -407,6 +407,27 @@ describe("fallback: the stall watchdog", () => {
 		stopClean(r);
 	});
 
+	t("TEST-U13 B10 worst silence: a skip on a dead link that still says online, the system voice within 9.35 s of the press", () => {
+		const r = fbRig();
+		r.host.settingsValue.skipSeconds = 3;
+		toSecondChunk(r);
+		r.server.word(0, 4);
+		const speaks = r.server.speaks.length;
+		r.c.userSkip(1);
+		listen(350);
+		assert.equal(r.server.speaks.length, speaks + 1, "the skip window of 350 ms comes first");
+		// The link is dead but online: the server engine waits and never answers.
+		r.server.stall(true);
+		listen(8999);
+		assert.equal(r.system.speaks.length, 0);
+		listen(1);
+		assert.equal(r.system.speaks.length, 1, "9,350 ms after the press the system voice is asked to speak");
+		assert.equal(r.c.snapshot().fallback, true);
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
 	t("the watchdog is not armed while the system voice reads a fallback", () => {
 		const r = fbRig();
 		fallBackNetwork(r);
