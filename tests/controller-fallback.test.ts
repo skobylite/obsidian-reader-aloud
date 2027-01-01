@@ -1,14 +1,14 @@
 import "./helpers/controller-env";
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { ReadAloudController, activeReadAloud } from "../tts/controller";
+import { ReadAloudController, activeReadAloud, fallbackText } from "../tts/controller";
 import { defaultFallbackHooks } from "../tts/engines";
 import { playSample } from "../tts/sample";
 import { clock, fakeDocument } from "./helpers/controller-env";
 import {
 	FakeEngine, chunkId, flush, makeRig, makeSpines, type Rig,
 } from "./helpers/controller-world";
-import type { VoiceSource } from "../tts/types";
+import type { TtsError, TtsErrorKind, VoiceSource } from "../tts/types";
 
 // The fallback from the OpenRouter voice to the system voice (design 5.1 to 5.8, lead rulings F1 to F12, R1).
 // The server engine reads with the OpenRouter policy (1000/700): the first chunk after a start is one sentence,
@@ -60,6 +60,11 @@ function toSecondChunk(r: FbRig): void {
 
 const NOTICE_NETWORK = "Can't reach the OpenRouter voice. Reading with the system voice.";
 const NOTICE_REFUSED = "OpenRouter refused the request. Reading with the system voice.";
+const NOTICE_KEY = "OpenRouter refused the API key. Reading with the system voice.";
+const NOTICE_CREDIT = "Your OpenRouter account is out of credit. Reading with the system voice.";
+const NOTICE_DAILY = "The free daily limit for this OpenRouter model is used up. Reading with the system voice.";
+const NOTICE_BUSY = "OpenRouter is busy. Reading with the system voice.";
+const NOTICE_ENGINE = "This device could not play the OpenRouter audio. Reading with the system voice.";
 
 /** Fall back with a network error at bind and let the system voice start. */
 function fallBackNetwork(r: FbRig): void {
@@ -448,13 +453,14 @@ describe("fallback: the stall watchdog", () => {
 /* ── Causes ───────────────────────────────────────────────────────────── */
 
 describe("fallback: causes", () => {
+	const refusedNotice = { auth: NOTICE_KEY, blocked: NOTICE_REFUSED, request: NOTICE_REFUSED, credit: NOTICE_CREDIT, capability: NOTICE_REFUSED };
 	for (const kind of ["auth", "blocked", "request", "credit", "capability"] as const) {
 		t(`F9 S5 S19 ${kind}: the refused Notice and no probe in 10 minutes`, () => {
 			const r = fbRig();
 			play(r);
 			r.server.error(kind);
 			r.system.start();
-			assert.deepEqual(r.notes, [NOTICE_REFUSED]);
+			assert.deepEqual(r.notes, [refusedNotice[kind]]);
 			r.fb.goOnline();
 			for (let i = 0; i < 20; i++) {
 				listen(29_000);
@@ -472,7 +478,7 @@ describe("fallback: causes", () => {
 		play(r);
 		r.server.fail({ kind: "rate", message: "The free daily limit for this voice model is used up.", status: 429, daily: true });
 		r.system.start();
-		assert.deepEqual(r.notes, [NOTICE_REFUSED]);
+		assert.deepEqual(r.notes, [NOTICE_DAILY]);
 		listen(600_000);
 		r.fb.goOnline();
 		assert.equal(r.fb.probes.length, 0);
@@ -484,7 +490,7 @@ describe("fallback: causes", () => {
 		play(r);
 		r.server.fail({ kind: "rate", message: "", status: 429 });
 		r.system.start();
-		assert.deepEqual(r.notes, [NOTICE_REFUSED]);
+		assert.deepEqual(r.notes, [NOTICE_BUSY]);
 		listen(30_000);
 		r.fb.goOnline();
 		assert.equal(r.fb.probes.length, 0, "held");
@@ -504,7 +510,7 @@ describe("fallback: causes", () => {
 		play(r);
 		r.server.error("engine", "The clip could not be played.");
 		r.system.start();
-		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+		assert.deepEqual(r.notes, [NOTICE_ENGINE]);
 		listen(600_000);
 		r.fb.goOnline();
 		assert.equal(r.fb.probes.length, 0);
@@ -689,7 +695,7 @@ describe("fallback: probe and return", () => {
 			assert.equal(r.c.snapshot().engine, "server");
 			r.server.start();
 		}
-		assert.deepEqual(r.notes, [NOTICE_REFUSED]);
+		assert.deepEqual(r.notes, [NOTICE_BUSY]);
 		stopClean(r);
 	});
 
@@ -946,7 +952,7 @@ describe("fallback: lifecycle", () => {
 		assert.equal(r.server.speaks.length, 2);
 		r.server.error("network");
 		r.system.start();
-		assert.deepEqual(r.notes, [NOTICE_REFUSED]);
+		assert.deepEqual(r.notes, [NOTICE_KEY]);
 		listen(60_000);
 		assert.equal(r.fb.probes.length, 1, "the refused memory is gone");
 		stopClean(r);
@@ -999,7 +1005,7 @@ describe("fallback: lifecycle", () => {
 		assert.equal(r.c.snapshot().engine, "server", "the new session tries the server voice");
 		r.server.error("network");
 		r.system.start();
-		assert.deepEqual(r.notes, [NOTICE_REFUSED]);
+		assert.deepEqual(r.notes, [NOTICE_KEY]);
 		listen(600_000);
 		assert.equal(r.fb.probes.length, 0, "noReturn held");
 		stopClean(r);
@@ -1819,6 +1825,60 @@ describe("fallback: lead rulings 3", () => {
 		listen(1);
 		assert.equal(r.system.speaks.length, 1);
 		assert.equal(r.c.snapshot().fallback, true);
+		stopClean(r);
+	});
+
+	t("L4 fallbackText gives the reason for every kind of error", () => {
+		const rows: Array<[TtsError, string]> = [
+			[{ kind: "auth", message: "" }, NOTICE_KEY],
+			[{ kind: "credit", message: "" }, NOTICE_CREDIT],
+			[{ kind: "rate", message: "", daily: true }, NOTICE_DAILY],
+			[{ kind: "rate", message: "" }, NOTICE_BUSY],
+			[{ kind: "engine", message: "" }, NOTICE_ENGINE],
+		];
+		for (const kind of ["blocked", "request", "capability", "no-voice"] as TtsErrorKind[]) {
+			rows.push([{ kind, message: "" }, NOTICE_REFUSED]);
+		}
+		for (const kind of ["network", "timeout", "server", "routing"] as TtsErrorKind[]) {
+			rows.push([{ kind, message: "" }, NOTICE_NETWORK]);
+		}
+		for (const [err, text] of rows) assert.equal(fallbackText(err), text, `${err.kind}${err.daily ? " daily" : ""}`);
+	});
+
+	const reasons: Array<[string, TtsError, string]> = [
+		["a wrong key", { kind: "auth", message: "", status: 401 }, NOTICE_KEY],
+		["an empty account", { kind: "credit", message: "", status: 402 }, NOTICE_CREDIT],
+		["a daily limit", { kind: "rate", message: "The free daily limit for this voice model is used up.", status: 429, daily: true }, NOTICE_DAILY],
+	];
+	for (const [name, err, text] of reasons) {
+		t(`L4 a fallback after ${name} shows its own text, once`, () => {
+			const r = fbRig();
+			play(r);
+			r.server.fail(err);
+			r.system.start();
+			r.c.userToggle();
+			r.c.userToggle();
+			r.system.start();
+			assert.equal(r.c.snapshot().engine, "system");
+			assert.deepEqual(r.notes, [text]);
+			stopClean(r);
+		});
+	}
+
+	t("L4 a fallback after a second 429 shows the busy text, once across a return and a new 429", async () => {
+		const r = fbRig();
+		play(r);
+		r.server.fail({ kind: "rate", message: "", status: 429 });
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_BUSY]);
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		r.server.start();
+		r.server.fail({ kind: "rate", message: "", status: 429 });
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_BUSY]);
 		stopClean(r);
 	});
 });

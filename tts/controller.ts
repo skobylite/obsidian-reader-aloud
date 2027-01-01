@@ -285,9 +285,22 @@ const TEXT = {
 	ollama: "This local model reads English only.",
 	screenLock: "System voices stop when the screen locks. Keep the screen on, or use a server voice.",
 	loadFailed: "Read aloud paused. This part of the book could not be loaded.",
-	fallbackNetwork: "Can't reach the OpenRouter voice. Reading with the system voice.",
-	fallbackRefused: "OpenRouter refused the request. Reading with the system voice.",
 };
+
+/** The one Notice of a fallback: why the OpenRouter voice stopped, so the listener knows what to fix. */
+export function fallbackText(err: TtsError): string {
+	switch (err.kind) {
+		case "auth": return "OpenRouter refused the API key. Reading with the system voice.";
+		case "credit": return "Your OpenRouter account is out of credit. Reading with the system voice.";
+		case "rate": return err.daily
+			? "The free daily limit for this OpenRouter model is used up. Reading with the system voice."
+			: "OpenRouter is busy. Reading with the system voice.";
+		case "engine": return "This device could not play the OpenRouter audio. Reading with the system voice.";
+		case "blocked": case "request": case "capability": case "no-voice":
+			return "OpenRouter refused the request. Reading with the system voice.";
+		default: return "Can't reach the OpenRouter voice. Reading with the system voice.";
+	}
+}
 
 function priceText(label: string): string {
 	return `OpenRouter voices cost money. This model: ${label}.`;
@@ -1580,7 +1593,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			if (f.noticeDue) {
 				f.noticeDue = false;
 				f.noticed = true;
-				this.deps.notify(f.on.cause === "network" ? TEXT.fallbackNetwork : TEXT.fallbackRefused);
+				this.deps.notify(fallbackText(f.on.err));
 			}
 		} else if (f.pending && s.engine.kind !== "system") {
 			f.pending = null;
