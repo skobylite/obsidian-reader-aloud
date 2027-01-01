@@ -195,8 +195,8 @@ interface FallbackState {
 	leftMs: number;
 	/** deps.now() at the start of the last probe. */
 	lastProbeAt: number;
-	/** The one fallback Notice of this session was shown. */
-	noticed: boolean;
+	/** The fallback Notice texts shown in this session: each different text once. */
+	noticed: string[];
 	/** Show the Notice at the system engine's next start. */
 	noticeDue: boolean;
 	/** System voice failures in this fallback on a phone. */
@@ -225,7 +225,7 @@ const NEAR_START_CHARS = 15;
 function freshFallback(memory: FallbackMemory | null = null): FallbackState {
 	return {
 		on: null, pending: null, returns: 0, countedReturns: 0, noReturn: false, waitMs: WAIT_MS, leftMs: WAIT_MS,
-		lastProbeAt: -Infinity, noticed: false, noticeDue: false, sysTries: 0, noSystem: false, stableMs: 0,
+		lastProbeAt: -Infinity, noticed: [], noticeDue: false, sysTries: 0, noSystem: false, stableMs: 0,
 		...(memory ?? {}),
 	};
 }
@@ -653,7 +653,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			path: s.path, pos: this.stopPos(s), playing: !paused, reason: paused ? s.pauseReason : null,
 			sleep: this.sleep, sleepLeftMs: this.sleepLeftMs,
 			fb: {
-				noticed: s.fb.noticed, noReturn: s.fb.noReturn, returns: s.fb.returns,
+				noticed: s.fb.noticed.slice(), noReturn: s.fb.noReturn, returns: s.fb.returns,
 				countedReturns: s.fb.countedReturns, waitMs: s.fb.waitMs,
 			},
 		};
@@ -1520,7 +1520,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		f.sysTries = 0;
 		f.leftMs = f.waitMs;
 		// Shown when the system voice starts, not before: a voice that fails to start gets the paused text alone.
-		if (!f.noticed) f.noticeDue = true;
+		f.noticeDue = true;
 		const sys = this.deps.fallback.system(this.env);
 		if (sys) this.switchEngine(s, sys, pos);
 	}
@@ -1610,8 +1610,11 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 			f.sysTries = 0;
 			if (f.noticeDue) {
 				f.noticeDue = false;
-				f.noticed = true;
-				this.deps.notify(fallbackText(f.on.err));
+				const text = fallbackText(f.on.err);
+				if (!f.noticed.includes(text)) {
+					f.noticed.push(text);
+					this.deps.notify(text);
+				}
 			}
 		} else if (f.pending && s.engine.kind !== "system") {
 			f.pending = null;
@@ -1670,7 +1673,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		if (p) p.handle.cancel();
 	}
 
-	/** A changed key, secret or model clears the fallback memory (the Notice stays shown) and tries the chosen
+	/** A changed key, secret or model clears the fallback memory (the Notices shown too) and tries the chosen
 	 *  voice again. `restart`: move a playing fallback to the chosen voice here. True: the memory was reset. */
 	private checkConfig(s: Session, restart: boolean): boolean {
 		const f = s.fb;
@@ -1679,7 +1682,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		if (key === this.fbConfig) return false;
 		this.fbConfig = key;
 		const wasOn = !!f.on;
-		s.fb = freshFallback({ noticed: f.noticed, noReturn: false, returns: 0, countedReturns: 0, waitMs: WAIT_MS });
+		s.fb = freshFallback({ noticed: [], noReturn: false, returns: 0, countedReturns: 0, waitMs: WAIT_MS });
 		this.cancelProbe();
 		const main = this.deps.resolveEngine(this.env);
 		if (restart && wasOn && main && main !== s.engine && s.status !== "paused") this.switchEngine(s, main, s.wordPos);

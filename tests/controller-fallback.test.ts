@@ -940,7 +940,7 @@ describe("fallback: lifecycle", () => {
 		stopClean(r);
 	});
 
-	t("F19 S8 a key change resets the fallback and tries the server voice at once; no second Notice", () => {
+	t("F19 S8 M2 a key change resets the fallback and tries the server voice at once; a new cause shows its Notice", () => {
 		const r = fbRig();
 		play(r);
 		r.server.error("auth");
@@ -952,7 +952,7 @@ describe("fallback: lifecycle", () => {
 		assert.equal(r.server.speaks.length, 2);
 		r.server.error("network");
 		r.system.start();
-		assert.deepEqual(r.notes, [NOTICE_KEY]);
+		assert.deepEqual(r.notes, [NOTICE_KEY, NOTICE_NETWORK]);
 		listen(60_000);
 		assert.equal(r.fb.probes.length, 1, "the refused memory is gone");
 		stopClean(r);
@@ -992,7 +992,7 @@ describe("fallback: lifecycle", () => {
 		stopClean(r);
 	});
 
-	t("F29 S27 a reload in place during a fallback: no second Notice, noReturn and the back-off kept", async () => {
+	t("F29 S27 M2 a reload in place during a fallback: a new cause shows its Notice, noReturn and the back-off kept", async () => {
 		const r = fbRig();
 		play(r);
 		r.server.error("auth");
@@ -1005,7 +1005,7 @@ describe("fallback: lifecycle", () => {
 		assert.equal(r.c.snapshot().engine, "server", "the new session tries the server voice");
 		r.server.error("network");
 		r.system.start();
-		assert.deepEqual(r.notes, [NOTICE_KEY]);
+		assert.deepEqual(r.notes, [NOTICE_KEY, NOTICE_NETWORK]);
 		listen(600_000);
 		assert.equal(r.fb.probes.length, 0, "noReturn held");
 		stopClean(r);
@@ -2420,7 +2420,7 @@ describe("fallback: review r2 repairs, batch 4", () => {
 		listen(600_000);
 		r.fb.goOnline();
 		assert.equal(r.fb.probes.length, probes, "noReturn outlives the clear");
-		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_KEY]);
 		stopClean(r);
 	});
 
@@ -2592,7 +2592,7 @@ describe("fallback: review r2 repairs, batch 6", () => {
 	});
 
 	for (const kind of ["credit", "auth"] as const) {
-		t(`r2-OWNER-U5 network, a return, then ${kind}: the system voice reads, no second Notice, and no probe after it`, async () => {
+		t(`r2-OWNER-U5 M2 network, a return, then ${kind}: the system voice reads, the ${kind} Notice, and no probe after it`, async () => {
 			const r = fbRig();
 			fallBackNetwork(r);
 			listen(60_000);
@@ -2606,7 +2606,7 @@ describe("fallback: review r2 repairs, batch 6", () => {
 			assert.equal(snap.engine, "system");
 			assert.equal(snap.fallback, true);
 			r.system.start();
-			assert.deepEqual(r.notes, [NOTICE_NETWORK], "one Notice for the session: the first cause's");
+			assert.deepEqual(r.notes, [NOTICE_NETWORK, kind === "credit" ? NOTICE_CREDIT : NOTICE_KEY], "each different text once");
 			listen(1_800_000);
 			r.fb.goOnline();
 			assert.equal(r.fb.probes.length, 1, `${kind}: no return this session`);
@@ -3675,6 +3675,208 @@ describe("speed presses: review r3 repairs, batch 3", () => {
 		engine.start();
 		assert.equal(r.c.snapshot().status, "playing");
 		assert.equal(engine.last.req.rate, 2, "play reads the saved 2.5 at 2, as before the press");
+		stopClean(r);
+	});
+});
+
+/* ── Lead rulings 4: M2 ───────────────────────────────────────────────── */
+
+describe("fallback: M2 one Notice for each different text; a changed setup starts again", () => {
+	/** A return to the server voice after a probe found it; the server voice then speaks. */
+	async function returnNow(r: FbRig): Promise<void> {
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+	}
+
+	t("M2-a network, a return, credit: two Notices in that order; a third network failure with nothing changed shows none", async () => {
+		const r = fbRig({ mobile: true });
+		fallBackNetwork(r);
+		listen(60_000);
+		await returnNow(r);
+		r.server.error("credit");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_CREDIT]);
+		// P on the lock screen parks the refused fallback and the server voice reads.
+		hide(true);
+		r.c.userToggle();
+		r.server.start();
+		hide(false);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_CREDIT], "no third Notice");
+		stopClean(r);
+	});
+
+	t("M2-b auth, then a new key that is also refused: the key text twice", () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("auth");
+		r.system.start();
+		r.fb.config = "key-2";
+		r.device.update({ openrouterKeyId: "another-key" });
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.error("auth");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_KEY, NOTICE_KEY]);
+		stopClean(r);
+	});
+
+	t("M2-b auth, then a new key, then a network failure: the key text, then the network text", () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("auth");
+		r.system.start();
+		r.fb.config = "key-2";
+		r.device.update({ openrouterKeyId: "another-key" });
+		r.server.error("network");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_KEY, NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	t("M2-c a model change during a fallback, then the same failure: its text shows again", () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		r.fb.config = "key-1-other-model";
+		r.host.settingsValue.openrouterModel = "other/model";
+		r.c.settingsChanged();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.error("network");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	t("M2-d a reload in place after a network Notice: the same failure shows nothing, a credit failure its text", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		r.c.suspend();
+		r.c.resume();
+		await flush();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.error("network");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK], "the reload keeps the texts shown");
+		listen(60_000);
+		await returnNow(r);
+		r.server.error("credit");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_CREDIT]);
+		stopClean(r);
+	});
+
+	t("M2-e a fallback that waits for the page with a text already shown: the tap reads with the system voice and shows nothing", async () => {
+		const r = fbRig({ mobile: true });
+		fallBackNetwork(r);
+		listen(60_000);
+		await returnNow(r);
+		hide(true);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().fallbackPending, true);
+		hide(false);
+		const notes = r.notes.slice();
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.equal(r.c.snapshot().status, "playing");
+		assert.deepEqual(r.notes, notes, "no second network Notice");
+		assert.equal(notes.filter((n) => n === NOTICE_NETWORK).length, 1);
+		stopClean(r);
+	});
+
+	/** The fallback Notice texts shown so far, without the pause texts. */
+	function fallbackNotes(r: FbRig): string[] {
+		return r.notes.filter((n) => n.endsWith("Reading with the system voice."));
+	}
+
+	t("M2-f no hidden case: a refused key that waited for the page, a reload, then a network failure on the tap shows the network text", async () => {
+		const r = fbRig({ mobile: true });
+		play(r);
+		hide(true);
+		r.server.error("auth");
+		assert.equal(r.c.snapshot().fallbackPending, true, "the key fallback waits for the page");
+		assert.deepEqual(fallbackNotes(r), [], "the system voice did not start: no Notice");
+		r.c.suspend();
+		r.c.resume();
+		await flush();
+		hide(false);
+		const speaks = r.server.speaks.length;
+		r.c.userToggle();
+		assert.equal(r.server.speaks.length, speaks + 1, "the tap tries the server voice");
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		assert.deepEqual(fallbackNotes(r), [], "not before the system voice starts");
+		r.system.start();
+		assert.deepEqual(fallbackNotes(r), [NOTICE_NETWORK]);
+		listen(600_000);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 0, "the refusal still stands: no return");
+		stopClean(r);
+	});
+
+	t("M2-g after the flow of F29 S27, a second reload and the same network failure show nothing; a third reload and a refused key show nothing", async () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("auth");
+		r.system.start();
+		r.c.suspend();
+		r.c.resume();
+		await flush();
+		r.server.error("network");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_KEY, NOTICE_NETWORK]);
+		r.c.suspend();
+		r.c.resume();
+		await flush();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_KEY, NOTICE_NETWORK], "no third Notice");
+		r.c.suspend();
+		r.c.resume();
+		await flush();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.error("auth");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_KEY, NOTICE_NETWORK], "the key text was shown in this play session");
+		stopClean(r);
+	});
+
+	t("M2 N3 a fallback parked before its system voice starts leaves no due Notice: the server voice reads on silently, a later cause shows its own text", () => {
+		const r = fbRig({ mobile: true });
+		play(r);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		// The system voice has not started. The phone hides; P on the lock screen parks the fallback.
+		hide(true);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		hide(false);
+		assert.deepEqual(fallbackNotes(r), [], "no Notice when the server voice starts");
+		r.server.error("credit");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(fallbackNotes(r), [NOTICE_CREDIT]);
+		stopClean(r);
+	});
+
+	t("M2-i a new play session starts with nothing shown: stop, play again, the same failure shows its text again", () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+		r.c.userStop();
+		play(r);
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.error("network");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_NETWORK]);
 		stopClean(r);
 	});
 });
