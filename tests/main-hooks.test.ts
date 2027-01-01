@@ -1104,3 +1104,179 @@ test("LAST-4: on a phone the title of a note clears two buttons on each side, an
 	// Notes only: books keep the three-button rule; the note block is the read-aloud part of the sheet.
 	assert.ok(at2 > css.indexOf("/* Markdown notes.") && at2 < css.indexOf("reader-aloud: end"));
 });
+
+// ─── One page (C1 to C5) ─────────────────────────────────────────────────────
+
+/** A top-level function's statements: it ends at the first column-zero brace. */
+function topLevel(signature: string): string {
+	const at = main.indexOf(signature);
+	assert.ok(at >= 0, `${signature} is in main.ts`);
+	const src = main.slice(at, main.indexOf("\n}\n", at));
+	return src.slice(src.indexOf("{") + 1);
+}
+
+function constant(name: string): string {
+	const m = new RegExp(`const ${name} = "([^"]+)";`).exec(main);
+	assert.ok(m, `${name} is a string constant`);
+	return m[1];
+}
+
+function layoutStatics(): Record<string, number> {
+	const out: Record<string, number> = {};
+	for (const m of main.matchAll(/private static readonly (SINGLE_PAGE_\w+|GAP) = (\d+(?:\.\d+)?);/g)) out[m[1]] = Number(m[2]);
+	return out;
+}
+
+function storage(): { app: { loadLocalStorage: (k: string) => unknown; saveLocalStorage: (k: string, v: unknown) => void }; data: Map<string, unknown>; log: string[] } {
+	const data = new Map<string, unknown>();
+	const log: string[] = [];
+	return {
+		data, log,
+		app: {
+			loadLocalStorage: (k) => data.get(k) ?? null,
+			saveLocalStorage: (k, v) => { log.push(`store ${k}=${String(v)}`); if (v === null) data.delete(k); else data.set(k, v); },
+		},
+	};
+}
+
+test("ONE-1: onePageOn is true only for the stored value \"one\"", () => {
+	const key = constant("PAGES_ON_SCREEN_KEY");
+	assert.equal(key, "tmr-pages-on-screen");
+	const on = compileFunction(topLevel("function onePageOn(app: App): boolean {"), ["app", "PAGES_ON_SCREEN_KEY"]) as (app: unknown, k: string) => boolean;
+	const s = storage();
+	assert.equal(on(s.app, key), false, "unset");
+	s.data.set(key, "fit");
+	assert.equal(on(s.app, key), false, "any other value");
+	s.data.set(key, "one");
+	assert.equal(on(s.app, key), true);
+});
+
+test("ONE-2: with One, resolveLayoutMode answers single at every width, on desktop and tablet, from either previous mode", () => {
+	const resolve = compileFunction(inner("\tprivate resolveLayoutMode("), ["candidateWidth", "previous", "Platform", "ReaderView", "onePageOn"]) as
+		(this: unknown, w: number, p: string, platform: unknown, rv: unknown, one: unknown) => string;
+	const view = { verticalPages: false, app: {}, getZoomFactor: () => 1, getReadableLineWidth: () => 700, getSpreadFontSize: () => 16 };
+	for (const isMobile of [false, true]) {
+		for (const width of [400, 1056, 2400, 5000]) {
+			for (const previous of ["spread", "single"]) {
+				assert.equal(resolve.call(view, width, previous, { isMobile }, layoutStatics(), () => true), "single", `${width} ${previous} mobile=${isMobile}`);
+			}
+		}
+	}
+});
+
+test("ONE-3: with Two when they fit, resolveLayoutMode keeps today's break points and hysteresis", () => {
+	const resolve = compileFunction(inner("\tprivate resolveLayoutMode("), ["candidateWidth", "previous", "Platform", "ReaderView", "onePageOn"]) as
+		(this: unknown, w: number, p: string, platform: unknown, rv: unknown, one: unknown) => string;
+	const view = { verticalPages: false, app: {}, getZoomFactor: () => 1, getReadableLineWidth: () => 700, getSpreadFontSize: () => 16 };
+	const at = (w: number, previous: string, isMobile = false) => resolve.call(view, w, previous, { isMobile }, layoutStatics(), () => false);
+	// Desktop: 700 x 0.72 = 504, break point 504 x 2 + 48 = 1056, band 32.
+	assert.equal(at(1023, "spread"), "single");
+	assert.equal(at(1024, "spread"), "spread");
+	assert.equal(at(1088, "single"), "single");
+	assert.equal(at(1089, "single"), "spread");
+	// Tablet: 24em x 16 px = 384, break point 816, band 8.
+	assert.equal(at(807, "spread", true), "single");
+	assert.equal(at(808, "spread", true), "spread");
+	assert.equal(at(824, "single", true), "single");
+	assert.equal(at(825, "single", true), "spread");
+	// Phone vertical pages still win.
+	assert.equal(resolve.call({ ...view, verticalPages: true }, 3000, "spread", { isMobile: true }, layoutStatics(), () => false), "single");
+});
+
+test("ONE-4: the appearance signature changes with the choice, so an open book is laid out again", () => {
+	const signature = compileFunction(inner("\tprivate appearanceSignature(): string {"), ["onePageOn"]) as (this: unknown, one: unknown) => string;
+	const apply = compileFunction(inner("\tapplyReaderAppearance(): void {"), ["applyCssVars", "appearanceVars"]) as (this: unknown, a: unknown, b: unknown) => void;
+	let one = false;
+	let resizes = 0;
+	const view = {
+		app: {},
+		plugin: { settings: { readerFont: "default", readerLineHeight: null, readerParagraphSpacing: null, readerLineWidth: null, readerMargins: null, readerAdjacentPages: "muted" } },
+		contentEl: { toggleClass: () => undefined },
+		appliedAppearance: "",
+		updateAdjacentMute: () => undefined,
+		getSpreadFontSize: () => 16,
+		appearanceSignature(): string { return signature.call(this, () => one); },
+		queueResize: () => { resizes++; },
+	};
+	const run = () => apply.call(view, () => undefined, () => ({}));
+	run();
+	assert.equal(resizes, 0, "the first call only records the signature");
+	run();
+	assert.equal(resizes, 0, "an unrelated save is free");
+	one = true;
+	run();
+	assert.equal(resizes, 1, "One lays the book out again");
+	run();
+	assert.equal(resizes, 1);
+	one = false;
+	run();
+	assert.equal(resizes, 2, "and so does going back");
+});
+
+test("ONE-5: the control stores the choice on the device before the settings save reaches the open readers", async () => {
+	const key = constant("PAGES_ON_SCREEN_KEY");
+	// The whole body has TypeScript casts in other cases, so this compiles the new case and the
+	// statements after the switch, in their order in main.ts.
+	const full = inner("\tasync setControlValue(key: string, value: unknown): Promise<void> {");
+	const from = full.indexOf("\t\t\tcase \"pagesOnScreen\":");
+	const caseSrc = full.slice(from, full.indexOf("break;", from) + "break;".length);
+	const tail = full.slice(full.indexOf("\t\t\tdefault: return;\n\t\t}") + "\t\t\tdefault: return;\n\t\t}".length);
+	assert.ok(from >= 0 && tail.includes("await this.plugin.saveSettings();"));
+	const set = compileFunction(`return (async () => { switch (key) {\n${caseSrc}\ndefault: return;\n}\n${tail}\n})();`, ["key", "value", "PAGES_ON_SCREEN_KEY"]) as
+		(this: unknown, ...args: unknown[]) => Promise<void>;
+	const get = compileFunction(inner("\tgetControlValue(key: string): unknown {"), ["key", "onePageOn"]) as (this: unknown, k: string, one: unknown) => unknown;
+	const s = storage();
+	const view = {
+		app: s.app,
+		plugin: { settings: {}, saveSettings: async () => { s.log.push("saveSettings"); } },
+		styleSample: () => undefined,
+		update: () => undefined,
+	};
+	const value = () => get.call(view, "pagesOnScreen", () => s.data.get(key) === "one");
+	assert.equal(value(), "fit", "default");
+	await set.call(view, "pagesOnScreen", "one", key);
+	assert.equal(s.data.get(key), "one");
+	assert.equal(value(), "one");
+	assert.deepEqual(s.log, [`store ${key}=one`, "saveSettings"], "stored first, then the save that relays out");
+	await set.call(view, "pagesOnScreen", "fit", key);
+	assert.equal(s.data.has(key), false, "the default leaves nothing stored");
+	assert.equal(value(), "fit");
+	await set.call(view, "pagesOnScreen", "nonsense", key);
+	assert.equal(value(), "fit");
+});
+
+test("ONE-6: Reset appearance clears the choice before it saves", async () => {
+	const key = constant("PAGES_ON_SCREEN_KEY");
+	const flow = constant("PAGE_FLOW_KEY");
+	const reset = asyncMethod("\tprivate async resetAppearance(): Promise<void> {", ["DEFAULT_SETTINGS", "PAGE_FLOW_KEY", "PAGES_ON_SCREEN_KEY"]);
+	const s = storage();
+	s.data.set(key, "one");
+	s.data.set(flow, "vertical");
+	const view = { app: s.app, plugin: { settings: {}, saveSettings: async () => { s.log.push("saveSettings"); } }, update: () => undefined };
+	await reset.call(view, {}, flow, key);
+	assert.equal(s.data.has(key), false);
+	assert.equal(s.data.has(flow), false);
+	assert.ok(s.log.indexOf(`store ${key}=null`) < s.log.indexOf("saveSettings"));
+});
+
+test("ONE-7: the Pages on screen row sits in Page, just before Page turns, and is hidden on a phone only", () => {
+	const page = body("\tprivate appearancePage(");
+	const row = page.indexOf("name: \"Pages on screen\"");
+	assert.ok(row > page.indexOf("heading: \"Page\""));
+	assert.ok(row < page.indexOf("name: \"Page turns\""));
+	const entry = page.slice(row, page.indexOf("name: \"Page turns\""));
+	assert.match(entry, /visible: !Platform\.isPhone,/);
+	assert.match(entry, /key: "pagesOnScreen", options: \{ fit: "Two when they fit", one: "One" \}/);
+});
+
+test("ONE-8: in single layout the column gap is the side padding, so no other page shows beside the page at rest", () => {
+	const gap = compileFunction(inner("\tprivate getSinglePageGap("), ["spread", "getComputedStyle"]) as (this: unknown, spread: unknown, gcs: unknown) => number;
+	const view = { getMinSidePaddingPx: () => 72 };
+	// A 2400 px pane with a 700 px page: 850 px each side.
+	assert.equal(gap.call(view, {}, () => ({ paddingLeft: "850px", paddingRight: "850px" })), 850);
+	// The neighbour starts at padding + page + gap = the pane's right edge, where overflow: clip cuts.
+	const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+	assert.match(css, /\.tmr-spread \{[^}]*overflow: clip;[^}]*padding: 2\.0625rem var\(--tmr-side-pad\) 1rem;/);
+	assert.match(css, /\.tmr-root\.tmr-layout-single \{\n\t--tmr-side-pad: max\(calc\(var\(--tmr-side-pad-min\) \* var\(--tmr-margin-scale, 1\)\), calc\(\(100% - var\(--tmr-line-width\)\) \/ 2\)\);/);
+	assert.match(inner("\tprivate getColumnGap("), /mode === "single" \? this\.getSinglePageGap\(spread\)/);
+});

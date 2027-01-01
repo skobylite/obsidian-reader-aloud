@@ -560,6 +560,13 @@ function stackedSpreadsOn(app: App): boolean {
 	return !Platform.isMobile && app.loadLocalStorage(PAGE_FLOW_KEY) === "vertical";
 }
 
+/** Kept on the device like the page flow. "one" shows one page at any width; unset fits two when they fit. */
+const PAGES_ON_SCREEN_KEY = "tmr-pages-on-screen";
+
+function onePageOn(app: App): boolean {
+	return app.loadLocalStorage(PAGES_ON_SCREEN_KEY) === "one";
+}
+
 /** Persisted reader leaf state (getState/setState round-trip). Obsidian
  *  sometimes hands the state back nested one level deep on tab restore,
  *  hence the recursive `state` field. */
@@ -2011,6 +2018,7 @@ export class ReaderView extends ItemView {
 			s.readerParagraphSpacing,
 			s.readerLineWidth,
 			s.readerMargins,
+			onePageOn(this.app) ? "one" : "fit",
 		].join("|");
 	}
 
@@ -4742,7 +4750,7 @@ export class ReaderView extends ItemView {
 		candidateWidth = this.getLayoutCandidateWidth(),
 		previous: LayoutMode = this.layoutMode,
 	): LayoutMode {
-		if (this.verticalPages) return "single";
+		if (this.verticalPages || onePageOn(this.app)) return "single";
 		// Decide on the *physical* pane width. `clientWidth` is reported in CSS
 		// pixels that shrink as UI zoom (Cmd +/-) rises, but the breakpoint is
 		// anchored to the fixed `--tmr-line-width`; comparing the two frames let
@@ -8209,6 +8217,12 @@ export class TmrSettingTab extends PluginSettingTab {
 							format: percent,
 						}),
 						{
+							name: "Pages on screen",
+							desc: "One keeps a single page in the middle of a wide pane. Applies to this device only.",
+							visible: !Platform.isPhone,
+							control: { type: "dropdown", key: "pagesOnScreen", options: { fit: "Two when they fit", one: "One" } },
+						},
+						{
 							name: "Page turns",
 							desc: Platform.isPhone
 								? "Vertical pages turn with a swipe up, and a selection can run on past the end of the page. Applies to this phone only."
@@ -8398,6 +8412,7 @@ export class TmrSettingTab extends PluginSettingTab {
 		settings.readerMargins = DEFAULT_SETTINGS.readerMargins;
 		settings.readerAdjacentPages = DEFAULT_SETTINGS.readerAdjacentPages;
 		this.app.saveLocalStorage(PAGE_FLOW_KEY, null);
+		this.app.saveLocalStorage(PAGES_ON_SCREEN_KEY, null);
 		settings.capitalsMode = DEFAULT_SETTINGS.capitalsMode;
 		settings.chapterInitials = DEFAULT_SETTINGS.chapterInitials;
 		settings.phoneReadingLine = DEFAULT_SETTINGS.phoneReadingLine;
@@ -8515,6 +8530,7 @@ export class TmrSettingTab extends PluginSettingTab {
 			case "followAppTextSize": return settings.readerFontSize === null;
 			case "readerFont": return settings.readerFont;
 			case "pageFlow": return verticalPagesOn(this.app) || stackedSpreadsOn(this.app) ? "vertical" : "paged";
+			case "pagesOnScreen": return onePageOn(this.app) ? "one" : "fit";
 			case "readerAdjacentPages": return settings.readerAdjacentPages;
 			case "phoneReadingLine": return settings.phoneReadingLine;
 			case "chapterLeft": return settings.chapterLeft;
@@ -8548,6 +8564,9 @@ export class TmrSettingTab extends PluginSettingTab {
 				break;
 			case "pageFlow":
 				this.app.saveLocalStorage(PAGE_FLOW_KEY, value === "paged" ? "paged" : "vertical");
+				break;
+			case "pagesOnScreen":
+				this.app.saveLocalStorage(PAGES_ON_SCREEN_KEY, value === "one" ? "one" : null);
 				break;
 			case "readerAdjacentPages":
 				settings.readerAdjacentPages = value === "visible" || value === "hidden" ? value : "muted";
