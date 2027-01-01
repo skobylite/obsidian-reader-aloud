@@ -1,7 +1,7 @@
 {
   "id": "reader-aloud",
   "name": "Reader Aloud",
-  "version": "1.1.0-aloud.2",
+  "version": "1.1.0-aloud.3",
   "minAppVersion": "1.13.0",
   "description": "An EPUB and Markdown note reader that reads aloud: system, OpenRouter or local voices, highlights, linked notes and an inline AI librarian. A fork of Third Mind Reader.",
   "author": "Rohan Bell; read-aloud fork by skobylite",

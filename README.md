@@ -80,7 +80,7 @@ Choose the voice source in **Settings → Reader Aloud → Read aloud**. The cho
   - **Kokoro-FastAPI**, at `http://localhost:8880/v1`. It gives exact word timing.
   - **Ollama**, at `http://localhost:11434/v1`, with the `phonon` model. It reads English only.
   - **Custom** works with any server that speaks the OpenAI `/audio/speech` format. Set the address (ending in `/v1`), the model, the voice and the audio format.
-- **OpenRouter.** Cloud voices from [OpenRouter](https://openrouter.ai). You need an OpenRouter API key, which is kept in Obsidian's secret storage, never in the plugin's data file. These voices cost money: the model picker shows an estimate for an hour of listening (about 54,000 characters), and the first time you play a paid voice the plugin tells you the price. **The text being read is sent to OpenRouter**, and from there to the model's provider.
+- **OpenRouter.** Cloud voices from [OpenRouter](https://openrouter.ai). You need an OpenRouter API key, which is kept in Obsidian's secret storage, never in the plugin's data file. These voices cost money: the model picker shows an estimate for an hour of listening (about 54,000 characters), and the first time you play a paid voice the plugin tells you the price. **The text being read is sent to OpenRouter**, and from there to the model's provider. If OpenRouter can't be reached, reading carries on with the system voice and goes back to the OpenRouter voice when it can. On a locked phone, reading pauses instead.
 
 In the voice picker, each voice has a **Play sample** button, so you can hear it before you choose it. **Test voice** in the settings plays the voice you chose.
 
