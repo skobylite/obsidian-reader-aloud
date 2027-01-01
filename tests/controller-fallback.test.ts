@@ -4477,3 +4477,135 @@ describe("g3 repair: a source change to one without a fallback clears the whole 
 		stopClean(r);
 	});
 });
+
+describe("h1 the fallback resets that a key or source change makes", () => {
+	/** Source to the system voice and back to OpenRouter; the server voice reads again. */
+	function roundTrip(r: FbRig): void {
+		r.engineRef.current = r.system;
+		r.device.update({ source: "system" });
+		r.system.start();
+		r.engineRef.current = r.server;
+		r.device.update({ source: "openrouter" });
+		assert.equal(r.c.snapshot().engine, "server");
+	}
+
+	/** A new key: a new secret id and a new fingerprint. */
+	function newKey(r: FbRig): void {
+		r.fb.config = "key-2";
+		r.device.update({ openrouterKeyId: "another-key" });
+	}
+
+	t("h1-TEST-1 hidden phone, a network failure waits for the page; the key changes; the tap reads with the server voice", () => {
+		const r = fbRig({ mobile: true });
+		play(r);
+		hide(true);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().fallbackPending, true);
+		hide(false);
+		newKey(r);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server", "a changed key tries the chosen voice");
+		assert.equal(r.c.snapshot().fallbackPending, false);
+		assert.equal(r.notes.includes(NOTICE_NETWORK), false, "no fallback Notice");
+		stopClean(r);
+	});
+
+	t("h1-TEST-2 a refused key, a reload in place, a new key, then a network failure: a probe after 60 s", async () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("auth");
+		r.system.start();
+		r.c.suspend();
+		r.c.resume();
+		await flush();
+		assert.equal(r.c.snapshot().engine, "server");
+		newKey(r);
+		r.server.start();
+		r.server.error("network");
+		r.system.start();
+		assert.equal(r.c.snapshot().engine, "system");
+		const probes = r.fb.probes.length;
+		listen(60_000);
+		assert.equal(r.fb.probes.length, probes + 1, "the new key cleared the refusal");
+		stopClean(r);
+	});
+
+	t("h1-TEST-3a hidden phone, a network failure waits for the page; source to system and back; the tap reads with the server voice", () => {
+		const r = fbRig({ mobile: true });
+		play(r);
+		hide(true);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().fallbackPending, true);
+		hide(false);
+		r.engineRef.current = r.system;
+		r.device.update({ source: "system" });
+		r.engineRef.current = r.server;
+		r.device.update({ source: "openrouter" });
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server", "the source change forgot the wait for the page");
+		assert.equal(r.c.snapshot().fallbackPending, false);
+		stopClean(r);
+	});
+
+	t("h1-TEST-3b out of credit, source to system and back, then a network failure: a probe after 60 s", () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("credit");
+		r.system.start();
+		roundTrip(r);
+		r.server.start();
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		const probes = r.fb.probes.length;
+		listen(60_000);
+		assert.equal(r.fb.probes.length, probes + 1, "the refusal went with the source change");
+		stopClean(r);
+	});
+
+	t("h1-TEST-4 a return, a key change during the next fallback, then a network failure: a probe after 60 s", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		r.server.error("network");
+		r.system.start();
+		newKey(r);
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		r.server.error("network");
+		r.system.start();
+		assert.equal(r.c.snapshot().engine, "system");
+		const probes = r.fb.probes.length;
+		listen(59_999);
+		assert.equal(r.fb.probes.length, probes, "not before 60 s");
+		listen(1);
+		assert.equal(r.fb.probes.length, probes + 1, "the key change reset the returns and the doubled wait");
+		stopClean(r);
+	});
+
+	t("h1-TEST-U1 a failed probe, source to system and back at once, a network failure: an online event probes within 15 s", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		listen(60_000);
+		assert.equal(r.fb.probes.length, 1);
+		r.fb.lastProbe.resolve("down");
+		await flush();
+		roundTrip(r);
+		r.server.start();
+		r.server.error("network");
+		r.system.start();
+		assert.equal(r.c.snapshot().engine, "system");
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 2, "the probe gap went with the source change");
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		stopClean(r);
+	});
+});
