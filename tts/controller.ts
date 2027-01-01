@@ -418,6 +418,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	private probe: { s: Session; handle: SourceProbe } | null = null;
 	/** FallbackHooks.configKey at the last check. */
 	private fbConfig = "";
+	/** deps.now() when startProbe last read the config: at most once per PROBE_GAP_MS. */
+	private fbConfigAt = -Infinity;
 
 	constructor(private readonly host: ReadAloudHost, deps: Partial<ControllerDeps> = {}) {
 		super();
@@ -1296,6 +1298,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	}
 
 	private resumePlayback(s: Session): void {
+		// Skip presses made while the system voice of a fallback was paused survive the move off it.
+		const fromFallback = !!s.fb.on;
 		if (s.fb.on || s.fb.pending || s.fb.noReturn) {
 			// A key or model changed behind the same setting, or a probe found the chosen voice again.
 			this.checkConfig(s, false);
@@ -1343,7 +1347,7 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const pos = chunkToPos(s.plan.chunks[point.index], point.char);
 		this.playNotices(s, s.plan.chunks[point.index].lang);
 		if (s.plan.key !== this.planKey(engine)) {
-			this.restartAt(pos, { play: true });
+			this.restartAt((fromFallback ? this.takeSkip(s) : null) ?? pos, { play: true });
 			return;
 		}
 		s.index = point.index;
@@ -1583,13 +1587,18 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 
 	/** A reachability check for a return; it costs no speech request. */
 	private startProbe(s: Session): void {
+		const now = this.deps.now();
+		if (this.probe || !s.fb.on || activeSession !== this || !this.alive(s)) return;
+		// A key pasted again under the same secret id counts even when no probe may run (a refused key).
+		if (now - this.fbConfigAt >= PROBE_GAP_MS && this.deps.fallback.online()) {
+			this.fbConfigAt = now;
+			if (this.checkConfig(s, true)) return;
+		}
 		const f = s.fb;
 		const on = f.on;
-		const now = this.deps.now();
-		if (this.probe || !on || on.returnDue || f.noReturn || activeSession !== this || !this.alive(s)) return;
+		if (!on || on.returnDue || f.noReturn) return;
 		if (on.cause !== "rate" && f.countedReturns >= MAX_RETURNS) return;
 		if (now < on.notBefore || now - f.lastProbeAt < PROBE_GAP_MS || !this.deps.fallback.online()) return;
-		if (this.checkConfig(s, true)) return;
 		const handle = this.deps.fallback.probe(this.env);
 		if (!handle) return;
 		f.lastProbeAt = now;
@@ -1649,11 +1658,11 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 	/* ── Moving speech ───────────────────────────────────────────────────── */
 
 	/** The one way to move speech. Paused sessions only move the pause point. */
-	private restartAt(pos: TextPos, opts: MoveOpts = {}): void {
+	private restartAt(to: TextPos, opts: MoveOpts = {}): void {
 		const s = this.session;
 		if (!s) return;
-		// A move after a good probe goes back to the chosen voice first.
-		if (s.fb.on && s.fb.on.returnDue) this.endFallback(s);
+		// A move after a good probe goes back to the chosen voice first; skip presses still land.
+		const pos = s.fb.on && s.fb.on.returnDue && this.endFallback(s) ? this.takeSkip(s) ?? to : to;
 		const play = opts.play ?? s.status !== "paused";
 		const seamless = !!opts.seamless && s.status === "playing";
 		if (play) this.hush(s);
@@ -1920,9 +1929,11 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		const turnedOn = autoTurn && !this.lastAutoTurn;
 		this.lastAutoTurn = autoTurn;
 		// A new model during a fallback: the fallback memory goes and the chosen voice is tried at once.
+		const engine = s ? s.engine : null;
 		if (s && changed) this.checkConfig(s, true);
 		// The OpenRouter model and voices are synced settings; they matter only while that source speaks.
-		if (s && changed && s.engine.kind === "server" && this.deps.device.get().source === "openrouter") {
+		// A fallback that checkConfig just moved to the server voice already speaks with them.
+		if (s && changed && s.engine === engine && s.engine.kind === "server" && this.deps.device.get().source === "openrouter") {
 			if (s.status === "paused") this.staleSound(s);
 			else {
 				this.playNotices(s, s.plan.chunks[s.index].lang);

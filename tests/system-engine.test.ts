@@ -817,3 +817,14 @@ test("R1: speak right after an unlock speaks normally", () => {
 		assert.deepEqual(events, [["start", 3], ["word", 3, 0, 6], ["end", 3]]);
 	}
 });
+
+test("R1: unlock does nothing while an utterance is current and the synth is idle (the settle wait after a cancel)", () => {
+	const { synth, engine } = setup(IOS);
+	engine.speak({ chunk: chunk(TEXT), fromChar: 0, rate: 1, volume: 1, token: 1 }, recorder().cb);
+	engine.speak({ chunk: chunk(TEXT), fromChar: 0, rate: 1, volume: 1, token: 2 }, recorder().cb);
+	assert.equal(synth.speaking, false, "our cancel left the synth idle");
+	assert.equal(synth.paused, false);
+	const spoken = synth.spoken.length;
+	engine.unlock();
+	assert.equal(synth.spoken.length, spoken, "no empty utterance over the settle wait");
+});

@@ -332,3 +332,14 @@ test("OpenRouter voice picker lists the model's voices and stores the choice in 
 	assert.equal(changed, 1);
 	picker.onClose();
 });
+
+test("B7: an OpenRouter sample that fails returns its own sentence and never falls back to the system voice", async () => {
+	const { env } = makeEnv({ source: "openrouter", openrouterKeyId: "openrouter-key" });
+	(env.app as unknown as Record<string, unknown>).secretStorage = { getSecret: (id: string) => id === "openrouter-key" ? "test-key-not-real" : null };
+	const before = synth.spoken.length;
+	const msg = await playSample(env, "A sample.", "en");
+	// Under Node there is no audio element (and the unit-test requestUrl rejects): the sample fails.
+	assert.equal(msg, "Server audio could not play.");
+	assert.equal(synth.spoken.length, before, "no system utterance");
+	stopSample();
+});

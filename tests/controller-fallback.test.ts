@@ -1006,7 +1006,7 @@ describe("fallback: lifecycle", () => {
 		stopClean(r);
 	});
 
-	t("S10 a voice sample during a fallback pauses the session and never falls back itself", async () => {
+	t("S10 a voice sample during a fallback pauses the session and leaves its fallback state alone", async () => {
 		const r = fbRig();
 		fallBackNetwork(r);
 		const env = {
@@ -1238,6 +1238,210 @@ describe("fallback: the system voice unlock (R1)", () => {
 		r.c.userToggle();
 		r.c.userToggle();
 		assert.equal(r.fb.unlocks, 1);
+		stopClean(r);
+	});
+});
+
+/* ── Review repairs ───────────────────────────────────────────────────── */
+
+/** A chunk id without its end: the same place in a plan of another engine. */
+function placeOf(id: string): string {
+	return id.split(":").slice(0, 3).join(":");
+}
+
+/** Where three 3 s skip presses made while paused land on the system voice with no return. */
+function pausedSkipTargetOnSystem(): string {
+	const r = fbRig();
+	r.host.settingsValue.skipSeconds = 3;
+	fallBackNetwork(r);
+	r.c.userToggle();
+	for (let i = 0; i < 3; i++) r.c.userSkip(1);
+	listen(350);
+	r.c.userToggle();
+	const id = r.system.last.req.chunk.id;
+	r.c.userStop();
+	return id;
+}
+
+describe("fallback: review repairs", () => {
+	t("LIFE-2 skip presses made while paused, then P within 350 ms, during a return: the server voice starts at their target", async () => {
+		const target = pausedSkipTargetOnSystem();
+		assert.notEqual(placeOf(target), placeOf(chunkId(0, 0, "a")), "the target is not the pause point");
+		const r = fbRig();
+		r.host.settingsValue.skipSeconds = 3;
+		fallBackNetwork(r);
+		listen(60_000);
+		r.c.userToggle();
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		for (let i = 0; i < 3; i++) r.c.userSkip(1);
+		listen(100);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(placeOf(r.server.last.req.chunk.id), placeOf(target));
+		const speaks = r.server.speaks.length;
+		listen(1000);
+		assert.equal(r.server.speaks.length, speaks, "the presses are not applied a second time");
+		stopClean(r);
+	});
+
+	t("LIFE-2 a speed restart with a return due inside a skip window: the server voice starts at the skip target", async () => {
+		// Where three presses of 3 s land on the system voice with no return.
+		const control = fbRig();
+		control.host.settingsValue.skipSeconds = 3;
+		fallBackNetwork(control);
+		for (let i = 0; i < 3; i++) control.c.userSkip(1);
+		listen(350);
+		const target = control.system.last.req.chunk.id;
+		control.c.userStop();
+
+		const r = fbRig();
+		r.host.settingsValue.skipSeconds = 3;
+		fallBackNetwork(r);
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		for (let i = 0; i < 3; i++) r.c.userSkip(1);
+		r.c.userNudgeRate(1);
+		listen(250);
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(placeOf(r.server.last.req.chunk.id), placeOf(target));
+		const speaks = r.server.speaks.length;
+		listen(1000);
+		assert.equal(r.server.speaks.length, speaks, "the presses are not applied a second time");
+		stopClean(r);
+	});
+
+	t("LIFE-U1 skip presses made while paused on a hidden phone survive P that parks the fallback", () => {
+		const target = pausedSkipTargetOnSystem();
+		const r = fbRig({ mobile: true });
+		r.host.settingsValue.skipSeconds = 3;
+		fallBackNetwork(r);
+		hide(true);
+		assert.equal(r.c.snapshot().status, "paused");
+		for (let i = 0; i < 3; i++) r.c.userSkip(1);
+		listen(100);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(placeOf(r.server.last.req.chunk.id), placeOf(target));
+		stopClean(r);
+	});
+
+	t("LIFE-1 a wrong key at the first play, then the key pasted again under the same id: the server voice is tried while the system voice reads", () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("auth");
+		r.system.start();
+		const speaks = r.server.speaks.length;
+		const reads = r.fb.calls.filter((c) => c === "configKey").length;
+		r.fb.config = "key-1-corrected";
+		listen(59_000);
+		assert.equal(r.server.speaks.length, speaks, "nothing before the first tick check");
+		listen(1000);
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(r.c.snapshot().fallback, false);
+		assert.equal(r.server.speaks.length, speaks + 1);
+		assert.equal(r.fb.probes.length, 0, "no probe: the server voice is tried directly");
+		assert.equal(r.fb.calls.filter((c) => c === "configKey").length - reads <= 2, true);
+		stopClean(r);
+	});
+
+	t("LIFE-1 while a refused fallback reads, the secret is read at most once per 15 s", () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("auth");
+		r.system.start();
+		listen(60_000);
+		const reads = r.fb.calls.filter((c) => c === "configKey").length;
+		listen(150_000);
+		const more = r.fb.calls.filter((c) => c === "configKey").length - reads;
+		assert.equal(more <= 10, true, `${more} reads in 150 s`);
+		assert.equal(more >= 9, true, `${more} reads in 150 s`);
+		assert.equal(r.c.snapshot().engine, "system");
+		stopClean(r);
+	});
+
+	t("TEST-1 a model change during a playing fallback asks the server voice once", () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		const speaks = r.server.speaks.length;
+		r.fb.config = "key-1-other-model";
+		r.host.settingsValue.openrouterModel = "other/model";
+		r.c.settingsChanged();
+		listen(1000);
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(r.server.speaks.length, speaks + 1);
+		stopClean(r);
+	});
+
+	t("TEST-2 D30 three rate returns, then a network failure: it still probes and returns", async () => {
+		const r = fbRig();
+		play(r);
+		for (const hold of [60_000, 120_000, 240_000]) {
+			r.server.fail({ kind: "rate", message: "", status: 429 });
+			r.system.start();
+			listen(hold);
+			r.fb.lastProbe.resolve("ok");
+			await flush();
+			r.system.end();
+			r.server.start();
+			assert.equal(r.c.snapshot().engine, "server");
+		}
+		const probes = r.fb.probes.length;
+		r.server.error("network");
+		r.system.start();
+		listen(600_000);
+		assert.equal(r.fb.probes.length, probes + 1, "a network fallback after rate returns still probes");
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		stopClean(r);
+	});
+
+	t("TEST-4 R1 read from here on a paused openrouter session on iOS unlocks once, before prime", () => {
+		const r = fbRig({ mobile: true, os: "ios" });
+		play(r);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().status, "paused");
+		const unlocks = r.fb.unlocks;
+		let primedAt = -1;
+		const prime = r.server.prime.bind(r.server);
+		r.server.prime = (): void => {
+			primedAt = r.fb.unlocks;
+			prime();
+		};
+		r.host.page = 1;
+		r.c.userReadFromHere();
+		assert.equal(r.fb.unlocks, unlocks + 1);
+		assert.equal(primedAt, unlocks + 1, "the unlock comes before prime");
+		stopClean(r);
+	});
+
+	t("TEST-5 the back-off stops at 480 s: the fifth wait is 480 s again", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		const waits = [60_000, 120_000, 240_000, 480_000, 480_000];
+		for (let i = 0; i < waits.length; i++) {
+			listen(waits[i] - 1000);
+			assert.equal(r.fb.probes.length, i, `no probe before ${waits[i]} ms`);
+			listen(1000);
+			assert.equal(r.fb.probes.length, i + 1, `a probe after ${waits[i]} ms`);
+			r.fb.lastProbe.resolve("down");
+			await flush();
+		}
+		stopClean(r);
+	});
+
+	t("TEST-6 parking a fallback on a hidden phone cancels the probe in flight", () => {
+		const r = fbRig({ mobile: true });
+		fallBackNetwork(r);
+		r.fb.goOnline();
+		assert.equal(r.fb.probes.length, 1);
+		hide(true);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().fallbackPending, true);
+		assert.equal(r.fb.lastProbe.cancelled, true);
 		stopClean(r);
 	});
 });
