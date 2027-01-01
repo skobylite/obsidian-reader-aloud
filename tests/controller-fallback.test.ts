@@ -3880,3 +3880,219 @@ describe("fallback: M2 one Notice for each different text; a changed setup start
 		stopClean(r);
 	});
 });
+
+describe("fallback: review r4 repairs, batch 1", () => {
+	/** A probe finds the server voice after 60 s of listening; it reads again at the end of the system sentence. */
+	async function returnNow(r: FbRig): Promise<void> {
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+	}
+
+	function fallbackNotes(r: FbRig): string[] {
+		return r.notes.filter((n) => n.endsWith("Reading with the system voice."));
+	}
+
+	// r4-CODE-1, r4-TEST-6: a change made after a return, while no fallback is on, forgets the texts too (M2).
+	t("r4-CODE-1 network Notice, a return, a model change, the same network failure: its text shows again", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		await returnNow(r);
+		r.fb.config = "key-1-other-model";
+		r.host.settingsValue.openrouterModel = "other/model";
+		r.c.settingsChanged();
+		r.server.start();
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	t("r4-CODE-1 network Notice, a return, a new key while the server voice reads, the same network failure: its text shows again", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		await returnNow(r);
+		r.fb.config = "key-2";
+		r.device.update({ openrouterKeyId: "another-key" });
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	t("r4-CODE-1 busy Notice, a return, the secret pasted again under the same key id, busy again: its text shows again", async () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("rate");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_BUSY]);
+		listen(60_000);
+		await returnNow(r);
+		r.fb.config = "key-1-pasted-again";
+		r.server.error("rate");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_BUSY, NOTICE_BUSY]);
+		stopClean(r);
+	});
+
+	t("r4-CODE-1 guard: network Notice, a return, nothing changed, the same network failure: no second Notice", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		await returnNow(r);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	// r4-TEST-1: the reset reached from the tick's probe (startProbe) forgets the texts.
+	t("r4-TEST-1 a key pasted again under the same id while the system voice reads, refused again: the key text again", () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("auth");
+		r.system.start();
+		r.fb.config = "key-1-corrected";
+		listen(60_000);
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.error("auth");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_KEY, NOTICE_KEY]);
+		stopClean(r);
+	});
+
+	// r4-TEST-2: the resets reached from fallBack and from resumePlayback forget the texts.
+	t("r4-TEST-2 a phone: auth parked on the lock screen, the key pasted under the same id, refused again: the key text again", () => {
+		const r = fbRig({ mobile: true });
+		play(r);
+		r.server.error("auth");
+		r.system.start();
+		hide(true);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		hide(false);
+		r.fb.config = "key-1-corrected";
+		r.server.error("auth");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_KEY, NOTICE_KEY]);
+		stopClean(r);
+	});
+
+	t("r4-TEST-2 auth, pause, the key pasted under the same id, play, refused again: the key text again", () => {
+		const r = fbRig();
+		play(r);
+		r.server.error("auth");
+		r.system.start();
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().status, "paused");
+		r.fb.config = "key-1-corrected";
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		r.server.error("auth");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_KEY, NOTICE_KEY]);
+		stopClean(r);
+	});
+
+	// r4-TEST-3: the shown texts are keyed by the text, not by the error kind or the cause.
+	t("r4-TEST-3 busy, a return, then the daily limit: the daily text shows", async () => {
+		const r = fbRig();
+		play(r);
+		r.server.fail({ kind: "rate", message: "", status: 429 });
+		r.system.start();
+		await returnNow(r);
+		r.server.fail({
+			kind: "rate", message: "The free daily limit for this voice model is used up.", status: 429, daily: true,
+		});
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_BUSY, NOTICE_DAILY]);
+		stopClean(r);
+	});
+
+	t("r4-TEST-3 a phone: auth parked on the lock screen, the server voice reads, then credit: the credit text shows", () => {
+		const r = fbRig({ mobile: true });
+		play(r);
+		r.server.error("auth");
+		r.system.start();
+		hide(true);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		hide(false);
+		r.server.error("credit");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_KEY, NOTICE_CREDIT]);
+		stopClean(r);
+	});
+
+	t("r4-TEST-3 network, a return, then a timeout: the same text, no second Notice", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		await returnNow(r);
+		r.server.error("timeout");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	// r4-TEST-4: no limit on how many different texts one session shows.
+	t("r4-TEST-4 a phone: network, a return, credit, a park, auth: all three texts show", async () => {
+		const r = fbRig({ mobile: true });
+		fallBackNetwork(r);
+		await returnNow(r);
+		r.server.error("credit");
+		r.system.start();
+		hide(true);
+		r.c.userToggle();
+		r.server.start();
+		hide(false);
+		r.server.error("auth");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_CREDIT, NOTICE_KEY]);
+		stopClean(r);
+	});
+
+	// r4-TEST-5: a source change to one without a fallback clears the shown texts too (N1).
+	t("r4-TEST-5 network Notice, the source to system and back to openrouter, the same failure: its text shows again", () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		r.engineRef.current = r.system;
+		r.device.update({ source: "system" });
+		assert.equal(r.c.snapshot().fallback, false);
+		r.engineRef.current = r.server;
+		r.device.update({ source: "openrouter" });
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	// r4-TEST-7 (N4-h): the one-tap retry branch of systemFailed keeps the Notice due and unrecorded.
+	t("r4-TEST-7 a phone: the system voice fails before it starts, the tap starts it: the Notice then, once", () => {
+		const r = fbRig({ mobile: true });
+		play(r);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.error("network");
+		assert.equal(r.c.snapshot().status, "paused");
+		assert.deepEqual(fallbackNotes(r), []);
+		r.c.userToggle();
+		r.system.start();
+		assert.equal(r.c.snapshot().status, "playing");
+		assert.deepEqual(fallbackNotes(r), [NOTICE_NETWORK]);
+		stopClean(r);
+	});
+});

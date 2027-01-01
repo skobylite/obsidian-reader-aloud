@@ -1489,7 +1489,12 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		// A key or model changed since the last fallback: its memory no longer applies.
 		this.checkConfig(s, false);
 		const f = s.fb;
-		if (!f.pending && !f.noReturn) this.fbConfig = this.deps.fallback.configKey(this.env);
+		if (!f.pending && !f.noReturn) {
+			const key = this.deps.fallback.configKey(this.env);
+			// M2: a key, secret or model changed after a return (no reset ran) forgets the texts shown too.
+			if (key !== this.fbConfig) f.noticed = [];
+			this.fbConfig = key;
+		}
 		const cause = fallbackCause(err);
 		// A failure, one that waits for the page too, starts the hold of L1 again.
 		f.stableMs = 0;
