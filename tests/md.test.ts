@@ -1675,6 +1675,8 @@ test("R-SEC-07 long paragraphs of note links, of tags with emphasis, and after a
 		const full = await best(text);
 		// Linear: about 4 times the quarter. Quadratic: about 16 times.
 		assert.ok(full < 8 * Math.max(quarter, 20), `${full} ms for ${text.slice(0, 12)}, ${quarter} ms for a quarter of it`);
+		// A wide ceiling, as in R-SEC-06: a linear but much slower conversion fails too.
+		assert.ok(full < 2000, `${full} ms for ${text.slice(0, 12)}`);
 	}
 	assert.deepEqual(spoken(await convert("See [Plan.md](Plan.md), [x](https://a.org/x), <https://b.org/y> and [m](mailto:a@b.org) and #tag [#in](https://c.org).")),
 		["See Plan, x, b.org and m and tag #in."]);

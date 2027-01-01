@@ -2975,3 +2975,80 @@ describe("fallback: review d1 repairs, batch 1", () => {
 		stopClean(r);
 	});
 });
+
+describe("fallback: review d1 repairs, batch 2", () => {
+	/** An iPhone at 2.5x whose system voice reads at 2 at most. */
+	function iphoneAt25(): FbRig {
+		const r = fbRig({ mobile: true, os: "ios" });
+		r.device.data.rate = 2.5;
+		r.system.capsValue = { ...r.system.capsValue, rate: { min: 0.5, max: 2 } };
+		return r;
+	}
+
+	t("d1-TEST-U2 iPhone at 2.5x: once the OpenRouter voice is no longer set up during a fallback, a speed above 2 saves the 2 the system voice reads at", () => {
+		const r = iphoneAt25();
+		fallBackNetwork(r);
+		r.ui.act.setRate(3);
+		listen(250);
+		assert.equal(r.device.data.rate, 2.5, "with the OpenRouter voice set up, the saved 2.5 is kept for the return");
+		r.engineRef.current = null;
+		r.ui.act.setRate(3);
+		listen(250);
+		assert.equal(r.device.data.rate, 2, "with no OpenRouter voice, the saved speed follows the system voice's range");
+		assert.equal(r.ui.state?.rate, 2);
+		assert.deepEqual(r.ui.state?.rateRange, { min: 0.5, max: 2 });
+		assert.equal(r.c.snapshot().engine, "system");
+		stopClean(r);
+	});
+
+	t("d1-TEST-U3 while the system voice stands in, the speed menu and the presses stop at the OpenRouter voice's limits, not the wider ones of the system voice", async () => {
+		const r = fbRig();
+		r.server.capsValue = { ...r.server.capsValue, rate: { min: 1, max: 2 } };
+		r.device.data.rate = 2;
+		fallBackNetwork(r);
+		assert.deepEqual(r.ui.state?.rateRange, { min: 1, max: 2 }, "the system voice reads 0.5 to 3; the menu offers the OpenRouter voice's 1 to 2");
+		r.c.userNudgeRate(1);
+		listen(250);
+		assert.equal(r.device.data.rate, 2, "Speed up stops at 2");
+		assert.equal(r.ui.state?.rate, 2);
+		assert.deepEqual(r.system.rates, [], "the system voice is not sped up");
+		r.ui.act.setRate(0.5);
+		listen(250);
+		assert.equal(r.device.data.rate, 1, "the lowest speed is 1");
+		assert.equal(r.system.last.req.rate, 1);
+		r.c.userNudgeRate(-1);
+		listen(250);
+		assert.equal(r.device.data.rate, 1, "Slow down stops at 1");
+		assert.deepEqual(r.system.rates, [1], "one change reaches the system voice");
+		r.system.start();
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		assert.equal(r.server.last.req.rate, 1);
+		assert.deepEqual(r.ui.state?.rateRange, { min: 1, max: 2 });
+		stopClean(r);
+	});
+
+	/** Where two skip presses of 1 s from the start land while the system voice stands in. */
+	function skipTargetInFallback(rate: number, systemMax: number): string {
+		const r = fbRig({ mobile: true, os: "ios" });
+		r.device.data.rate = rate;
+		r.system.capsValue = { ...r.system.capsValue, rate: { min: 0.5, max: systemMax } };
+		r.host.settingsValue.skipSeconds = 1;
+		fallBackNetwork(r);
+		r.c.userSkip(1);
+		r.c.userSkip(1);
+		listen(350);
+		const id = r.system.last.req.chunk.id;
+		stopClean(r);
+		return id;
+	}
+
+	t("d1-TEST-U4 iPhone at 2.5x: a skip while the system voice stands in estimates the distance at the 2 it reads at", () => {
+		const heard = skipTargetInFallback(2, 2);
+		assert.notEqual(skipTargetInFallback(2.5, 3), heard, "at 2.5 the same presses land further on");
+		assert.equal(skipTargetInFallback(2.5, 2), heard, "the saved 2.5 is read at 2, so the skip covers 2 s at 2");
+	});
+});
