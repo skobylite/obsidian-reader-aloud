@@ -2062,8 +2062,8 @@ export class ReadAloudController extends Component implements ReadAloudViewHooks
 		}
 		this.deviceKey = key;
 		if (!hasFallback(this.deps.device.get().source)) {
-			// A source without a fallback: nothing of the old fallback applies.
-			if (s.fb.on || s.fb.pending || s.fb.noReturn) {
+			// A source without a fallback: nothing of the old fallback applies, also after a return.
+			if (s.fb.on || s.fb.pending || s.fb.noReturn || s.fb.returns > 0 || s.fb.noticed.length > 0) {
 				this.cancelProbe();
 				this.clearTimer("stallTimer");
 				s.fb = freshFallback();

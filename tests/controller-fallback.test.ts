@@ -4269,3 +4269,106 @@ describe("fallback: review g1 repairs, batch 1", () => {
 		stopClean(r);
 	});
 });
+
+describe("g2 repair: a return, then changes outside a fallback", () => {
+	async function returnNow(r: FbRig): Promise<void> {
+		listen(60_000);
+		r.fb.lastProbe.resolve("ok");
+		await flush();
+		r.system.end();
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+	}
+
+	function sourceRoundTrip(r: FbRig): void {
+		r.engineRef.current = r.system;
+		r.device.update({ source: "system" });
+		r.system.start();
+		r.engineRef.current = r.server;
+		r.device.update({ source: "openrouter" });
+		assert.equal(r.c.snapshot().engine, "server");
+		r.server.start();
+	}
+
+	function keyReads(r: FbRig): number {
+		return r.fb.calls.filter((c) => c === "configKey").length;
+	}
+
+	t("g2-CODE-1 after a return, source to system and back, the same failure: its text shows again", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		await returnNow(r);
+		sourceRoundTrip(r);
+		r.server.error("network");
+		assert.equal(r.c.snapshot().engine, "system");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	t("g2-CODE-1 after a return, source to system and back, a network failure: the first probe comes after 60 s", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		await returnNow(r);
+		sourceRoundTrip(r);
+		r.server.error("network");
+		r.system.start();
+		const probes = r.fb.probes.length;
+		listen(60_000);
+		assert.equal(r.fb.probes.length, probes + 1, "the returns of the earlier openrouter period were cleared");
+		stopClean(r);
+	});
+
+	t("g2-CODE-U1 after a return, a model changed and changed back while paused, then play and the same failure: its text shows again", async () => {
+		const r = fbRig();
+		const first = r.host.settingsValue.openrouterModel;
+		fallBackNetwork(r);
+		await returnNow(r);
+		r.c.userToggle();
+		assert.equal(r.c.snapshot().status, "paused");
+		r.fb.config = "key-1-other"; r.host.settingsValue.openrouterModel = "other/m"; r.c.settingsChanged();
+		r.fb.config = "key-1"; r.host.settingsValue.openrouterModel = first; r.c.settingsChanged();
+		r.c.userToggle();
+		r.server.start();
+		r.server.error("network");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK, NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	t("g2-CODE-U2 a session without a fallback reads no config key on a model or device change", () => {
+		const r = fbRig({ source: "local" });
+		play(r);
+		const before = keyReads(r);
+		r.host.settingsValue.openrouterModel = "other/m"; r.c.settingsChanged();
+		r.device.update({ useStream: !r.device.data.useStream });
+		assert.equal(keyReads(r), before);
+		stopClean(r);
+	});
+
+	t("g2-CODE-U3 after a return, a change of the voices (not in the config key): the same failure shows nothing", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		await returnNow(r);
+		r.host.settingsValue.openrouterVoices = { ...(r.host.settingsValue.openrouterVoices ?? {}), en: "x" };
+		r.c.settingsChanged();
+		r.server.start();
+		r.server.error("network");
+		r.system.start();
+		assert.deepEqual(r.notes, [NOTICE_NETWORK]);
+		stopClean(r);
+	});
+
+	t("g2-TEST-U1 outside a fallback the secret is read once by a model change and not at all by a rate change", async () => {
+		const r = fbRig();
+		fallBackNetwork(r);
+		await returnNow(r);
+		const before = keyReads(r);
+		r.host.settingsValue.openrouterModel = "other/m"; r.c.settingsChanged();
+		assert.equal(keyReads(r) - before, 1, "one read for a model change");
+		const mid = keyReads(r);
+		r.device.update({ rate: r.device.data.rate + 0.1 });
+		assert.equal(keyReads(r) - mid, 0, "no read for a rate change");
+		stopClean(r);
+	});
+});
